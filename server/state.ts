@@ -518,8 +518,13 @@ export function accountsOf(state: StoredState, family: Family): StoredAccount[] 
 /** The explicit default, else the CLI's own login, else the first account. */
 export function defaultAccount(state: StoredState, family: Family): StoredAccount | undefined {
   const chosen = findAccount(state, state.defaults[family]);
-  if (chosen && chosen.family === family) return chosen;
+  if (chosen && chosen.family === family &&
+      !(family === "antigravity" && chosen.kind === "main" && !chosen.signedIn)) return chosen;
   const accounts = accountsOf(state, family);
+  if (family === "antigravity") {
+    const ready = accounts.filter((account) => account.signedIn && !account.disabled);
+    return ready.find((account) => account.kind === "main") ?? ready[0] ?? accounts[0];
+  }
   return accounts.find((account) => account.kind === "main") ?? accounts[0];
 }
 

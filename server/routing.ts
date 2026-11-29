@@ -509,8 +509,16 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // An existing Codex thread ZeroSub never routed (imported from the user's own CLI, or started
     // while ZeroSub was off) ran on the CLI login, so it belongs to that login: on any other account
     // its encrypted reasoning can't be read. Only a brand-new agent follows the default.
-    const unrouted = !input.portable && !fresh && !state.sessions[input.agentId] ? mainAccount(state, input.family) : undefined;
-    account = unrouted ?? preferred;
+    const session = state.sessions[input.agentId];
+    const unrouted = !input.portable && !fresh && !session ? mainAccount(state, input.family) : undefined;
+    if (input.family === "antigravity" && !input.portable && !fresh) {
+      // A CLI conversation may predate ZeroSub and its account row. Leave the
+      // original launch environment in place instead of opening it on a gateway.
+      const previous = session ? findAccount(state, session.accountId) : unrouted;
+      if (previous?.family !== input.family) return null;
+      account = previous;
+    }
+    account ??= unrouted ?? preferred;
     // A thread that can't move is pinned to the account it first opened on.
     if (account && !input.portable) bind = { accountId: account.id, source: "thread", at };
   }

@@ -55,9 +55,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   // Keep usage moving while the screen is open.
   useEffect(() => store.watch(VISIBLE_POLL_MS), [store]);
 
-  // An optional provider (Pi, Grok, Cursor) shows once its CLI login is registered (its CLI is there,
-  // and for Grok and Cursor a Paseo provider runs it) or an account of it was added.
-  const families = shownFamilies(state?.accounts ?? []);
+  const families = shownFamilies(state?.accounts ?? [], state?.antigravityAvailable);
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <ScrollView

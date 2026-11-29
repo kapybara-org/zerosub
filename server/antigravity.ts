@@ -49,14 +49,16 @@ export function antigravityEmail(raw: string): string | null {
   }
 }
 
-async function signedInEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
+export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
   const configDir = join(env.HOME || homedir(), ".gemini", "antigravity-cli");
   const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
-  // Use agy's current store. An SSH login and the desktop login can belong to different accounts.
-  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) {
-    return antigravityEmail(await readFile(join(configDir, "antigravity-oauth-token"), "utf8"));
+  // agy uses its file in SSH sessions and on Linux hosts without a D-Bus session bus.
+  // With a desktop keyring, a token file may belong to a different Google account.
+  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || !env.DBUS_SESSION_BUS_ADDRESS) {
+    const token = await readFile(join(configDir, "antigravity-oauth-token"), "utf8").catch(() => null);
+    return token ? antigravityEmail(token) : null;
   }
   const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
   return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
@@ -171,7 +173,7 @@ export class AntigravityAdapter implements FamilyAdapter {
     const env = spawnEnv(await this.env(home), this.family);
     const result = await run(command, ["models"], { env, timeoutMs: 20_000 });
     if (result.code !== 0 && !signedOut.test(`${result.stdout}\n${result.stderr}`)) throw new Error("Antigravity could not check the sign-in.");
-    const email = result.code === 0 ? await signedInEmail(env).catch(() => null) : null;
+    const email = result.code === 0 ? await signedInAntigravityEmail(env).catch(() => null) : null;
     return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}` };
   }
 

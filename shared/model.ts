@@ -34,9 +34,11 @@ export const OTHER_FAMILY: Record<Family, Family | null> = { claude: "codex", co
  */
 export const OPTIONAL: Record<Family, boolean> = { claude: false, codex: false, pi: true, grok: true, cursor: true, antigravity: true };
 
-/** The families the Accounts screen shows, given the accounts there are (the CLI logins registered included). */
-export function shownFamilies(accounts: readonly { family: Family }[]): Family[] {
-  return FAMILIES.filter((family) => !OPTIONAL[family] || accounts.some((account) => account.family === family));
+/** The families the Accounts screen shows. Antigravity can be set up without a CLI login. */
+export function shownFamilies(accounts: readonly { family: Family }[], antigravityAvailable = false): Family[] {
+  return FAMILIES.filter((family) =>
+    !OPTIONAL[family] || (family === "antigravity" && antigravityAvailable) || accounts.some((account) => account.family === family),
+  );
 }
 
 /**
@@ -575,6 +577,8 @@ export const StateViewSchema = z.object({
   logins: z.array(LoginViewSchema),
   /** Paseo provider IDs (including custom profiles) that route through each family. */
   providers: z.record(z.string(), FamilySchema),
+  /** Antigravity is installed and can add accounts, even before a CLI login exists. */
+  antigravityAvailable: z.boolean().optional(),
   /** Live sessions can be reopened on another account without waiting for the next session start. */
   canReopen: z.boolean(),
   /**
