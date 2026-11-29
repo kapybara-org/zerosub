@@ -57,6 +57,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
+import { normalizeAntigravityGatewayUrl } from "./antigravity";
 import { FamilyResolver } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
@@ -769,13 +770,16 @@ export class Service {
     await this.store.update((draft) => {
       let main = findAccount(draft, MAIN_ACCOUNT_ID[family]);
       if (!main) {
+        // Antigravity can run on a gateway or on an isolated login. Leave an unsigned
+        // CLI out of its account list until a probe actually finds a signed-in session.
+        if (family === "antigravity" && !identity?.signedIn) return;
         main = newAccount({ id: MAIN_ACCOUNT_ID[family], family, kind: "main", home: null });
         main.signedIn = false;
         // Kept until a sign-in names it: Pi's never does.
         main.label = `${FAMILY_LABEL[family]} (CLI login)`;
         draft.accounts.unshift(main);
       }
-      if (identity) handedOver = applyIdentity(main, identity, draft);
+      if (identity) handedOver = this.updateAccountIdentity(draft, main, identity);
       if (!main.label) main.label = `${FAMILY_LABEL[family]} (CLI login)`;
     });
     if (handedOver) this.forgetReading(MAIN_ACCOUNT_ID[family]);
@@ -795,6 +799,10 @@ export class Service {
     // sync further down would make the old one again.
     if (this.hasRecordedMoves(await this.store.read())) await this.finishRecordedMoves();
     const state = await this.store.read();
+    if (!mainAccount(state, "antigravity") && this.availability.get("antigravity")?.ok &&
+        now - (this.identityCheckedAt.get(MAIN_ACCOUNT_ID.antigravity) ?? 0) > IDENTITY_MS) {
+      void this.ensureFamily("antigravity").catch(() => undefined);
+    }
     for (const account of state.accounts) {
       // One still on record (both folders there, say) waits: its folder isn't settled.
       if (state.moves[account.id]) continue;
@@ -854,9 +862,32 @@ export class Service {
     let handedOver = false;
     await this.store.update((draft) => {
       const target = findAccount(draft, accountId);
-      if (target) handedOver = applyIdentity(target, identity, draft);
+      if (target) handedOver = this.updateAccountIdentity(draft, target, identity);
     });
     if (handedOver) this.forgetReading(accountId);
+  }
+
+  private updateAccountIdentity(state: StoredState, account: StoredAccount, identity: Identity): boolean {
+    const handedOver = applyIdentity(account, identity, state);
+    if (account.family !== "antigravity" || account.auth !== "subscription") return handedOver;
+
+    for (const paused of accountsOf(state, "antigravity")) {
+      if (!paused.pausedFor || (paused.id !== account.id && paused.pausedFor !== account.id)) continue;
+      const preferred = findAccount(state, paused.pausedFor);
+      if (preferred?.signedIn && (!preferred.identity || !paused.identity || canPairSubscription("antigravity", preferred, paused))) continue;
+      delete paused.pausedFor;
+      paused.disabled = false;
+    }
+
+    const cli = mainAccount(state, "antigravity");
+    if (!cli?.signedIn || cli.disabled) return handedOver;
+    const peer = subscriptionLoginPeer(state, cli);
+    if (!peer?.signedIn || peer.disabled) return handedOver;
+    const next = state.nextAgent.antigravity;
+    if (next && Date.parse(next.until) > Date.now() && (next.accountId === cli.id || next.accountId === peer.id)) return handedOver;
+    if (state.defaults.antigravity === cli.id) preferSubscriptionLogin(state, cli, peer, this.adapters.antigravity.portable);
+    else preferSubscriptionLogin(state, peer, cli, this.adapters.antigravity.portable);
+    return handedOver;
   }
 
   /** The CLI login now belongs to someone else, so the last reading, its refresh timing and a reset just spent were the previous person's. */
@@ -4375,6 +4406,9 @@ export class Service {
         await this.refreshUsage(account.id, true, true);
         if (account.family === "claude" || account.family === "antigravity") await this.refreshIdentity(account.id, true);
       })), USAGE_REPLY_MS);
+      if (!accountId && !mainAccount(state, "antigravity") && this.availability.get("antigravity")?.ok) {
+        void this.ensureFamily("antigravity").catch(() => undefined);
+      }
     }
     void this.prune(paseo).catch(() => undefined);
     const state = await this.store.read();
@@ -4428,7 +4462,8 @@ export class Service {
       state.accounts.map(async (account) => {
         const adapter = this.adapters[account.family];
         // A home of null is the CLI's own login; its files are only read here.
-        if (adapter.proxyState && (account.kind === "main" || account.home)) {
+        if (adapter.proxyState && (account.kind === "main" || account.home) &&
+            (account.family !== "antigravity" || account.auth === "api")) {
           const unknown = (error: unknown): ProxyState => ({ own: null, file: null, inherited: null, blocked: describe(error) });
           proxies.set(account.id, await adapter.proxyState(account.home).catch(unknown));
         }
@@ -4471,7 +4506,10 @@ export class Service {
     const pacedFamilies = new Set(
       FAMILIES.filter((family) => state.accounts.filter((other) => other.family === family && canStandIn(other, now, null, this.usage.get(other.id))).length > 1),
     );
-    const accounts: AccountView[] = state.accounts.map((account) => {
+    const visibleAccounts = state.accounts.filter((account) =>
+      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || (counts.get(account.id) ?? 0) > 0,
+    );
+    const accounts: AccountView[] = visibleAccounts.map((account) => {
       const ceiling = quotaCeilingHit(account, this.usage.get(account.id), now, null);
       const limited = isLimited(account, now) || !!ceiling;
       const proxy = proxies.get(account.id);
@@ -4524,6 +4562,7 @@ export class Service {
       agents: routes,
       logins: [...this.logins.values()].map((login) => login.view),
       providers: families,
+      antigravityAvailable: this.availability.get("antigravity")?.ok === true && Object.values(families).includes("antigravity"),
       canReopen,
       browserSignIn: this.browserSignIn,
       showComposerPill: this.prefs.showComposerPill,
@@ -4813,7 +4852,8 @@ export class Service {
       for (const agent of unpinned) {
         if (draft.bindings[agent.id]) continue;
         // A thread lives where its session ran: the CLI login when ZeroSub never routed it.
-        draft.bindings[agent.id] = { accountId: this.runningOn(draft, agent.id, family) ?? current.id, source: "thread", at };
+        const accountId = this.runningOn(draft, agent.id, family) ?? (family === "antigravity" ? undefined : current.id);
+        if (accountId) draft.bindings[agent.id] = { accountId, source: "thread", at };
       }
     });
   }
@@ -5665,7 +5705,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const main = account.kind === "main";
-      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy can only be set for Claude and Pi accounts.");
+      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy cannot be set for this account.");
       const proxy = input.trim() ? normalizeProxy(input) : null;
       const kept = main ? await adapter.proxyState?.(null).catch(() => null) : null;
       if (main && account.family === "pi" && proxy && proxy !== kept?.own) await this.refuseClearTextFollowers(account.family);
@@ -5824,11 +5864,10 @@ export class Service {
   }
 
   /**
-   * Adds a Pi account: an Anthropic API key, optionally sent to another base URL, with an optional
-   * proxy. Set up in `homes/`, then moved to where Pi accounts are kept (see `placeHomes`).
+   * Adds an isolated API account with an optional proxy.
    */
   async addApiAccount(
-    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi"; shareSessions?: boolean },
+    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi" | "antigravity"; shareSessions?: boolean },
   ): Promise<string> {
     // Pi's are an Anthropic API key and nothing else, so its form sends no kind; Claude's always says which.
     const family = input.family ?? (input.keyKind ? "claude" : "pi");
@@ -5837,7 +5876,7 @@ export class Service {
     if (!adapter.setApi) throw new Error("API accounts aren't supported here.");
     if (family === "pi" && keyKind !== "api_key") throw new Error("Pi accounts use an API key (x-api-key), not an auth token.");
     this.canShareSessions(family, input.shareSessions === true);
-    const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+    const baseUrl = apiBaseUrl(family, input.baseUrl);
     const proxy = input.proxy?.trim() ? normalizeProxy(input.proxy) : null;
     const key = input.key.trim();
     if (!key) throw new Error(family === "pi" ? "Enter the API key." : "Enter the API key or token.");
@@ -5855,8 +5894,9 @@ export class Service {
       await this.store.update((draft) => {
         draft.cleanup[home] = { family, accountId: id, why: "unfinished", at: new Date().toISOString() };
       });
-      if (proxy) await adapter.setProxy?.(home, proxy);
+      if (proxy && family !== "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.setApi(home, { ...trafficSwitches(input), keyKind, key, baseUrl });
+      if (proxy && family === "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.prepareHome(home);
       if (input.shareSessions) await adapter.shareSessions?.(home, true);
       // A proxy typed in along with the key is the user's to trust; one the account would only inherit isn't.
@@ -5896,7 +5936,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const key = input.key?.trim() || null;
-      const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+      const baseUrl = apiBaseUrl(account.family, input.baseUrl);
       // Pi's own login keeps its key in Pi's own files, which the adapter changes in place.
       if (account.kind === "main" && adapter.mainApi && adapter.setApi) {
         await adapter.setApi(null, { ...trafficSwitches(input), keyKind: "api_key", key, baseUrl });
@@ -6639,6 +6679,11 @@ function apiView(api: ApiSummary | null | undefined): AccountView["api"] {
 /** An API account's fields as the app sends them. */
 type ApiAccountInput = Partial<TrafficSwitches> & { keyKind?: ApiKeyKind; baseUrl?: string };
 
+function apiBaseUrl(family: Family, input: string | undefined): string | null {
+  if (family === "antigravity") return normalizeAntigravityGatewayUrl(input?.trim() || null);
+  return input?.trim() ? normalizeBaseUrl(input) : null;
+}
+
 /** The traffic switches in `input`, each off unless it's on. */
 function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
   return {
@@ -6762,11 +6807,12 @@ function subscriptionLoginPeer(state: StoredState, account: StoredAccount): Stor
 
 /** The two logins share a subscription. Transfer routing and known limits without changing either sign-in. */
 function preferSubscriptionLogin(state: StoredState, account: StoredAccount, peer: StoredAccount, portable: boolean): void {
+  const { family } = account;
+  const peerWasDefault = defaultAccount(state, family)?.id === peer.id;
   delete account.pausedFor;
   if (!peer.disabled) peer.pausedFor = account.id;
   peer.disabled = true;
-  const { family } = account;
-  if (defaultAccount(state, family)?.id === peer.id) state.defaults[family] = account.id;
+  if (peerWasDefault) state.defaults[family] = account.id;
   const next = state.nextAgent[family];
   if (next?.accountId === peer.id) next.accountId = account.id;
   if (portable) {

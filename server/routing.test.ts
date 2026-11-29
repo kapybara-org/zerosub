@@ -45,6 +45,32 @@ function usage(percent: number): Usage {
   };
 }
 
+describe("Antigravity with a missing or signed-out CLI login", () => {
+  const gateway = account({ id: "antigravity-gateway", family: "antigravity", auth: "api" });
+  const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, signedIn: false });
+  const input = {
+    agentId: "old", family: "antigravity" as const, now: NOW, autoSwitch: true,
+    balanceNewAgents: false, portable: false, usageOf: () => null,
+  };
+
+  it("uses the gateway for new agents and leaves an unrouted CLI conversation on its original launch environment", () => {
+    const state = stateWith([gateway]);
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })).toBeNull();
+    expect(chooseAccount(state, { ...input, reason: "import" })).toBeNull();
+  });
+
+  it("keeps older sessions on their recorded accounts and skips a signed-out CLI as the implicit default", () => {
+    const state = stateWith([cli, gateway], {
+      defaults: { ...emptyState().defaults, antigravity: cli.id },
+      sessions: { old: { accountId: gateway.id, family: "antigravity", openedAt: new Date(NOW).toISOString() } },
+    });
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
+  });
+});
+
 /** A ChatGPT plan's 5-hour and weekly windows, `[usedPercent, resetsAt]` each, parsed from what Codex sends. */
 function codexWindows(short: [number, string], weekly: [number, string] | null) {
   const limit = (windowDurationMins: number, [usedPercent, resetsAt]: [number, string]) =>
