@@ -1,16 +1,42 @@
 import { spawn } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { UsageWindow } from "../shared/model";
-import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type RedeemReply, type UsageRead } from "./adapter";
+import type { ApiSummary, UsageWindow } from "../shared/model";
+import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type RedeemReply, type UsageRead } from "./adapter";
 import { providerCommand } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
-import { readJson } from "./json-file";
+import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
+import { readJson, writeJsonAtomic } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
+import { noProxyFromEnv, NO_PROXY_KEYS, PROXY_KEYS, withRequiredNoProxy, withoutDomains } from "./proxy";
 
 const unsupported = "Isolated Antigravity accounts are supported on Linux.";
 const signedOut = /please sign in|authentication required|not signed in/i;
+
+interface GatewayAccount {
+  key?: string;
+  baseUrl?: string;
+  proxy?: string;
+}
+
+const gatewayPath = (home: string) => join(home, "zerosub-gateway.json");
+
+async function readGateway(home: string): Promise<GatewayAccount | undefined> {
+  return await readJson(gatewayPath(home)) as GatewayAccount | undefined;
+}
+
+export function normalizeAntigravityGatewayUrl(input: string | null): string {
+  if (!input) throw new Error("Enter the Gemini-compatible gateway's base URL.");
+  const value = normalizeBaseUrl(input);
+  const { protocol, hostname } = new URL(value);
+  const loopback = hostname === "localhost" || hostname === "[::1]" || (isIPv4(hostname) && hostname.startsWith("127."));
+  if (protocol === "http:" && !loopback) {
+    throw new Error("Use https:// for a gateway outside this machine.");
+  }
+  return value.replace(/\/v1beta$/, "");
+}
 
 /** Only consumer OAuth establishes a match; an enterprise identity can cover several organizations. */
 export function antigravityEmail(raw: string): string | null {
@@ -69,7 +95,62 @@ export class AntigravityAdapter implements FamilyAdapter {
     if (!home) return {};
     if (process.platform !== "linux") throw new Error(unsupported);
     // Linux agy uses an account-specific token file in SSH mode instead of the shared desktop keyring.
-    return { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
+    const env: Record<string, string> = { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
+    const gateway = await readGateway(home);
+    if (!gateway?.key || !gateway.baseUrl) return env;
+    env.AGY_LLM_GATEWAY_URL = gateway.baseUrl;
+    env.AGY_LLM_GATEWAY_API_KEY = gateway.key;
+    env.AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai";
+    const { hostname, protocol } = new URL(gateway.baseUrl);
+    if (gateway.proxy || protocol === "http:") {
+      const inherited = noProxyFromEnv(spawnEnv({}, this.family));
+      const noProxy = protocol === "http:"
+        ? withRequiredNoProxy(inherited, [hostname.replace(/^\[|\]$/g, "")])
+        : withRequiredNoProxy(withoutDomains(inherited, [hostname]));
+      if (gateway.proxy) for (const key of PROXY_KEYS) env[key] = gateway.proxy;
+      for (const key of NO_PROXY_KEYS) env[key] = noProxy;
+    }
+    return env;
+  }
+
+  async api(home: string | null): Promise<ApiSummary | null> {
+    const gateway = home ? await readGateway(home) : undefined;
+    if (!gateway?.key || !gateway.baseUrl) return null;
+    return { baseUrl: gateway.baseUrl, keyHint: gateway.key.length >= 12 ? gateway.key.slice(-4) : "" };
+  }
+
+  async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
+    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!home) throw new Error("Add a separate Antigravity account to use a gateway.");
+    if (config.keyKind !== "api_key") throw new Error("Enter a gateway API key.");
+    const baseUrl = normalizeAntigravityGatewayUrl(config.baseUrl);
+    await withHome(home, async () => {
+      await stillWanted(wanted);
+      const previous = await readGateway(home);
+      const key = config.key ?? previous?.key;
+      if (!key) throw new Error("Enter the gateway API key.");
+      if (!config.key && previous?.baseUrl !== baseUrl) throw new Error("Enter the key again to use it with a different base URL.");
+      await writeJsonAtomic(gatewayPath(home), { ...previous, key, baseUrl });
+    });
+  }
+
+  async proxyState(home: string | null): Promise<ProxyState> {
+    const gateway = home ? await readGateway(home) : undefined;
+    return {
+      own: gateway?.proxy ?? null, file: null, inherited: null,
+      blocked: gateway?.key ? null : "Set a proxy on an Antigravity gateway account.",
+    };
+  }
+
+  async setProxy(home: string | null, proxy: string | null, wanted?: () => Promise<boolean>): Promise<void> {
+    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!home) throw new Error("Set a proxy on an Antigravity gateway account.");
+    await withHome(home, async () => {
+      await stillWanted(wanted);
+      const gateway = await readGateway(home);
+      if (!gateway?.key) throw new Error("Set a proxy on an Antigravity gateway account.");
+      await writeJsonAtomic(gatewayPath(home), { ...gateway, proxy: proxy ?? undefined });
+    });
   }
 
   async available(): Promise<{ ok: boolean; detail: string | null }> {
@@ -95,6 +176,9 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async usage(home: string | null): Promise<UsageRead> {
+    if (home && (await readGateway(home))?.key) {
+      return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "The Antigravity gateway manages usage." };
+    }
     const { command } = await providerCommand(this.family);
     const result = await run(command, ["-p", "/usage", "--output-format", "json"], {
       env: spawnEnv(await this.env(home), this.family), timeoutMs: 20_000,

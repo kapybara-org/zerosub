@@ -273,7 +273,9 @@ function FamilySection({
                 ? "Sign in another ChatGPT account, or add an Azure OpenAI key"
                 : family === "claude"
                   ? "Sign in another Claude account, or add an API key or AWS Bedrock"
-                  : `Sign in another ${FAMILY_LABEL[family]} account`
+                  : family === "antigravity"
+                    ? "Sign in with Google, or add a gateway API key"
+                    : `Sign in another ${FAMILY_LABEL[family]} account`
           }
           tooltipAlign="end"
           onPress={onAdd}
@@ -566,7 +568,7 @@ function AccountCard({
       key: "api",
       icon: "KeyRound",
       label: "API settings",
-      tooltip: account.family === "pi" ? "API settings: key and base URL" : "API settings: key, base URL and traffic switches",
+      tooltip: account.family === "claude" ? "API settings: key, base URL and traffic switches" : "API settings: key and base URL",
       onPress: () => setEditingApi(true),
     },
     azure: {
@@ -875,7 +877,7 @@ function AccountCard({
         <RenameModal theme={theme} account={account} store={store} onClose={() => setRenaming(false)} />
       ) : null}
       {editingApi ? (
-        account.family === "claude" ? (
+        account.family === "claude" || account.family === "antigravity" ? (
           <ApiAccountModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
         ) : (
           <ApiKeyModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />

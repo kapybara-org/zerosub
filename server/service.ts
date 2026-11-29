@@ -57,6 +57,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
+import { normalizeAntigravityGatewayUrl } from "./antigravity";
 import { FamilyResolver } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
@@ -4428,7 +4429,8 @@ export class Service {
       state.accounts.map(async (account) => {
         const adapter = this.adapters[account.family];
         // A home of null is the CLI's own login; its files are only read here.
-        if (adapter.proxyState && (account.kind === "main" || account.home)) {
+        if (adapter.proxyState && (account.kind === "main" || account.home) &&
+            (account.family !== "antigravity" || account.auth === "api")) {
           const unknown = (error: unknown): ProxyState => ({ own: null, file: null, inherited: null, blocked: describe(error) });
           proxies.set(account.id, await adapter.proxyState(account.home).catch(unknown));
         }
@@ -5665,7 +5667,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const main = account.kind === "main";
-      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy can only be set for Claude and Pi accounts.");
+      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy cannot be set for this account.");
       const proxy = input.trim() ? normalizeProxy(input) : null;
       const kept = main ? await adapter.proxyState?.(null).catch(() => null) : null;
       if (main && account.family === "pi" && proxy && proxy !== kept?.own) await this.refuseClearTextFollowers(account.family);
@@ -5824,11 +5826,10 @@ export class Service {
   }
 
   /**
-   * Adds a Pi account: an Anthropic API key, optionally sent to another base URL, with an optional
-   * proxy. Set up in `homes/`, then moved to where Pi accounts are kept (see `placeHomes`).
+   * Adds an isolated API account with an optional proxy.
    */
   async addApiAccount(
-    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi"; shareSessions?: boolean },
+    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi" | "antigravity"; shareSessions?: boolean },
   ): Promise<string> {
     // Pi's are an Anthropic API key and nothing else, so its form sends no kind; Claude's always says which.
     const family = input.family ?? (input.keyKind ? "claude" : "pi");
@@ -5837,7 +5838,7 @@ export class Service {
     if (!adapter.setApi) throw new Error("API accounts aren't supported here.");
     if (family === "pi" && keyKind !== "api_key") throw new Error("Pi accounts use an API key (x-api-key), not an auth token.");
     this.canShareSessions(family, input.shareSessions === true);
-    const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+    const baseUrl = apiBaseUrl(family, input.baseUrl);
     const proxy = input.proxy?.trim() ? normalizeProxy(input.proxy) : null;
     const key = input.key.trim();
     if (!key) throw new Error(family === "pi" ? "Enter the API key." : "Enter the API key or token.");
@@ -5855,8 +5856,9 @@ export class Service {
       await this.store.update((draft) => {
         draft.cleanup[home] = { family, accountId: id, why: "unfinished", at: new Date().toISOString() };
       });
-      if (proxy) await adapter.setProxy?.(home, proxy);
+      if (proxy && family !== "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.setApi(home, { ...trafficSwitches(input), keyKind, key, baseUrl });
+      if (proxy && family === "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.prepareHome(home);
       if (input.shareSessions) await adapter.shareSessions?.(home, true);
       // A proxy typed in along with the key is the user's to trust; one the account would only inherit isn't.
@@ -5896,7 +5898,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const key = input.key?.trim() || null;
-      const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+      const baseUrl = apiBaseUrl(account.family, input.baseUrl);
       // Pi's own login keeps its key in Pi's own files, which the adapter changes in place.
       if (account.kind === "main" && adapter.mainApi && adapter.setApi) {
         await adapter.setApi(null, { ...trafficSwitches(input), keyKind: "api_key", key, baseUrl });
@@ -6638,6 +6640,11 @@ function apiView(api: ApiSummary | null | undefined): AccountView["api"] {
 
 /** An API account's fields as the app sends them. */
 type ApiAccountInput = Partial<TrafficSwitches> & { keyKind?: ApiKeyKind; baseUrl?: string };
+
+function apiBaseUrl(family: Family, input: string | undefined): string | null {
+  if (family === "antigravity") return normalizeAntigravityGatewayUrl(input?.trim() || null);
+  return input?.trim() ? normalizeBaseUrl(input) : null;
+}
 
 /** The traffic switches in `input`, each off unless it's on. */
 function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {

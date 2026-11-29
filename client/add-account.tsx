@@ -53,7 +53,7 @@ export function AddAccountModal({
   const [proxyDone, setProxyDone] = useState(!askProxy);
   // A new Claude account is a subscription to sign in, an API key or token, a folder that's signed
   // in already, or AWS Bedrock; a new ChatGPT one, a subscription or an Azure OpenAI key. Asked first.
-  const askMode = askProxy || (family === "codex" && !accountId);
+  const askMode = !accountId && (askProxy || family === "codex" || family === "antigravity");
   const [mode, setMode] = useState<"ask" | "subscription" | "api" | "import" | "bedrock">(askMode ? "ask" : "subscription");
   const [apiAdded, setApiAdded] = useState<string | null>(null);
   const [apiWarning, setApiWarning] = useState<string | null>(null);
@@ -129,6 +129,7 @@ export function AddAccountModal({
   }, [loginId, finished, store]);
 
   const azure = family === "codex";
+  const antigravity = family === "antigravity";
   const title = accountId
     ? "Sign in again"
     : mode === "bedrock"
@@ -136,7 +137,7 @@ export function AddAccountModal({
       : mode === "api"
       ? azure
         ? "Add Azure OpenAI account"
-        : "Add Claude API account"
+        : `Add ${antigravity ? "Antigravity" : "Claude"} API account`
       : mode === "import"
         ? "Add a signed-in folder"
         : `Add ${FAMILY_LABEL[family]} account`;
@@ -145,7 +146,7 @@ export function AddAccountModal({
     body = (
       <ModeStep
         theme={theme}
-        family={azure ? "codex" : "claude"}
+        family={azure ? "codex" : antigravity ? "antigravity" : "claude"}
         autoSwitch={state?.autoSwitch ?? true}
         paidFallback={state?.paidApiFallback ?? false}
         onSubscription={() => setMode("subscription")}
@@ -212,7 +213,7 @@ export function AddAccountModal({
         onCancel={close}
       />
     ) : (
-      <ApiAccountForm theme={theme} store={store} onDone={setApiAdded} onCancel={close} />
+      <ApiAccountForm theme={theme} store={store} family={antigravity ? "antigravity" : "claude"} onDone={setApiAdded} onCancel={close} />
     );
   } else if (!proxyDone) {
     body = (
@@ -537,7 +538,7 @@ function ModeStep({
   onCancel,
 }: {
   theme: Theme;
-  family: "claude" | "codex";
+  family: "claude" | "codex" | "antigravity";
   /** Agents move off an account at its limit by themselves only with automatic switching on. */
   autoSwitch: boolean;
   /** Paid API accounts may take work over by themselves once every subscription is out. */
@@ -551,13 +552,14 @@ function ModeStep({
 }) {
   const text = useText(theme);
   const claude = family === "claude";
+  const antigravity = family === "antigravity";
   return (
     <View style={{ gap: 12 }}>
       <Text style={text.strong}>How does this account connect?</Text>
       <Choice
         theme={theme}
-        title={claude ? "Claude subscription" : "ChatGPT subscription"}
-        detail={`Sign in with a ${claude ? "Claude Pro or Max" : "ChatGPT Plus, Pro, Team or Business"} account. Usage limits are tracked${
+        title={antigravity ? "Google sign-in" : claude ? "Claude subscription" : "ChatGPT subscription"}
+        detail={antigravity ? "Sign in with a Google account and paste the authorization code." : `Sign in with a ${claude ? "Claude Pro or Max" : "ChatGPT Plus, Pro, Team or Business"} account. Usage limits are tracked${
           autoSwitch
             ? " and agents move between accounts automatically."
             : "; turn on automatic switching to have agents move between accounts by themselves."
@@ -591,6 +593,13 @@ function ModeStep({
             onPress={onBedrock}
           />
         </>
+      ) : antigravity ? (
+        <Choice
+          theme={theme}
+          title="Gateway API key"
+          detail="Connect Antigravity to a Gemini-compatible gateway using its base URL and API key."
+          onPress={onApi}
+        />
       ) : (
         <Choice
           theme={theme}

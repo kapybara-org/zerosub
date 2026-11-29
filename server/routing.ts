@@ -488,7 +488,11 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       bind = { accountId: picked.id, source: "user", at };
     }
   }
-  if (!account && fresh && input.balanceNewAgents && accounts.length > 1) {
+  const preferred = defaultAccount(state, input.family);
+  // A gateway-only model may be absent on Google's login. Respect an explicitly chosen
+  // Antigravity gateway default before balancing across the subscription accounts.
+  const gatewayDefault = input.family === "antigravity" && preferred?.auth === "api" && state.defaults.antigravity === preferred.id;
+  if (!account && fresh && input.balanceNewAgents && accounts.length > 1 && !gatewayDefault) {
     const nearReset = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now) : undefined;
     account = nearReset ?? mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.paidFallback, pacing, input.model);
     // A banked reset is free, so it goes before a paid stand-in, as it does when a turn hits a limit.
@@ -506,7 +510,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // while ZeroSub was off) ran on the CLI login, so it belongs to that login: on any other account
     // its encrypted reasoning can't be read. Only a brand-new agent follows the default.
     const unrouted = !input.portable && !fresh && !state.sessions[input.agentId] ? mainAccount(state, input.family) : undefined;
-    account = unrouted ?? defaultAccount(state, input.family);
+    account = unrouted ?? preferred;
     // A thread that can't move is pinned to the account it first opened on.
     if (account && !input.portable) bind = { accountId: account.id, source: "thread", at };
   }
