@@ -5,7 +5,7 @@ import { preferences } from "../shared/preferences";
 import { setAgentAccount } from "../shared/rpc";
 import type { MenuEntry } from "./account-menu";
 import { forgetControlsShown, setControlShown } from "./control-visibility";
-import { agentMenu, contributePills } from "./pills";
+import { agentMenu, contributePills, pillLabel, pillTitle, usageLine } from "./pills";
 import { resetPopover } from "./reset-confirm";
 import type { StoreSnapshot, ZeroSubStore } from "./store";
 
@@ -224,6 +224,47 @@ describe("account pills", () => {
       ["Pi-ClaudeAPI-1", null],
       ["Pi-ClaudeAPI-2", null],
     ]);
+  });
+
+  it("shows an Antigravity account's Gemini 5-hour and weekly remaining on the button and in the menu", () => {
+    const now = new Date(2026, 9, 28, 15, 20).getTime();
+    const w = (id: string, label: string, usedPercent: number, resetsAt: Date | null) => ({ id, label, usedPercent, resetsAt: resetsAt?.toISOString() ?? null });
+    const usage = (windows: NonNullable<AccountView["usage"]>["windows"]) => ({ ...used(0)!, windows });
+    const cli = account("cli", {
+      family: "antigravity",
+      usage: usage([
+        w("agy-gemini-models-weekly", "Weekly · Gemini Models", 2, new Date(2026, 9, 30, 9, 0)),
+        w("agy-gemini-models-5-hour", "5-hour · Gemini Models", 7, new Date(2026, 9, 28, 18, 0)),
+        w("agy-claude-and-gpt-models-weekly", "Weekly · Claude and GPT models", 3, null),
+        w("agy-claude-and-gpt-models-5-hour", "5-hour · Claude and GPT models", 0, null),
+      ]),
+    });
+    const state = view([cli]);
+    expect(usageLine(cli, now)).toBe("5h 93% left ↻2h40m · 7d 98% left ↻1d17h");
+    // Past its reset, a window is full again.
+    const reset = { ...cli, usage: usage([w("agy-gemini-models-5-hour", "5-hour · Gemini Models", 80, new Date(2026, 9, 28, 14, 0))]) };
+    expect(pillLabel(view([reset]), reset, undefined, now)).toBe("5h 100");
+    // Signed out, the last reading may be long gone: nothing, as before.
+    expect(usageLine({ ...cli, status: "signed_out" }, now)).toBeNull();
+    expect(pillLabel(state, cli, undefined, now)).toBe("5h 93 · 7d 98");
+    expect(pillTitle(state, cli, undefined, now)).toBe(
+      [
+        "Antigravity account: cli",
+        "Weekly · Gemini Models 98% remaining · resets in 1d17h (Fri 09:00)",
+        "5-hour · Gemini Models 93% remaining · resets in 2h40m (18:00)",
+        "Weekly · Claude and GPT models 97% remaining",
+        "5-hour · Claude and GPT models 100% remaining",
+      ].join("\n"),
+    );
+    const out = account("out", {
+      family: "antigravity",
+      usage: usage([w("agy-gemini-models-weekly", "Weekly · Gemini Models", 100, null), w("agy-claude-and-gpt-models-weekly", "Weekly · Claude and GPT models", 100, null)]),
+    });
+    expect(pillLabel(view([out]), out, undefined, now)).toBe("7d 0");
+    expect(usageLine(out, now)).toBe("7d 0% left");
+    // No Gemini windows: the account's name, as before.
+    const claudeOnly = account("co", { family: "antigravity", usage: usage([w("agy-claude-and-gpt-models-weekly", "Weekly · Claude and GPT models", 3, null)]) });
+    expect(pillLabel(view([claudeOnly]), claudeOnly, undefined, now)).toBe("co");
   });
 
   it("puts each account's usage under it, with how long until each window resets", async () => {

@@ -17,6 +17,8 @@ import {
   formatResetAt,
   formatResetIn,
   isDisabled,
+  isAntigravityWindow,
+  remainingPercent,
   limitedModelPick,
   moveProblem,
   peakUsage,
@@ -405,6 +407,21 @@ describe("windowScope and limitedModelPick", () => {
     expect(limitedModelPick("work", "fable")).toContain("Fable limit");
     expect(limitedModelPick("work", "gemini")).toContain("Gemini limit");
     expect(limitedModelPick("work", "claude/gpt")).toContain("Claude / GPT limit");
+  });
+});
+
+describe("Antigravity remaining share", () => {
+  const agy = (id: string, label: string, usedPercent: number, resetsAt: string | null) => ({ id, label, usedPercent, resetsAt });
+  const now = Date.parse("2026-11-29T12:00:00Z");
+  const gWeek = agy("agy-gemini-models-weekly", "Weekly · Gemini Models", 99, "2026-12-05T01:35:14Z");
+
+  it("tells Antigravity's windows apart and counts what is left, clamped, full once past its reset", () => {
+    expect(isAntigravityWindow(gWeek)).toBe(true);
+    expect(isAntigravityWindow(agy("five_hour", "5-hour", 5, null))).toBe(false);
+    expect(remainingPercent(gWeek, now)).toBe(1);
+    expect(remainingPercent(agy("agy-x", "Weekly · X", 140, null), now)).toBe(0);
+    expect(remainingPercent(agy("agy-x", "Weekly · X", -5, null), now)).toBe(100);
+    expect(remainingPercent(agy("agy-x", "Weekly · X", 100, "2026-11-29T11:00:00Z"), now)).toBe(100);
   });
 });
 
