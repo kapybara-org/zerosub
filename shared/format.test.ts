@@ -17,6 +17,9 @@ import {
   formatResetAt,
   formatResetIn,
   isDisabled,
+  isAntigravityWindow,
+  remainingPercent,
+  limitedModelPick,
   moveProblem,
   peakUsage,
   pillText,
@@ -25,6 +28,7 @@ import {
   shortWindowLabel,
   staleNotice,
   usageSummary,
+  windowScope,
 } from "./format";
 import { FAMILIES, onAnthropicApi, type AccountView } from "./model";
 
@@ -388,6 +392,36 @@ describe("reportsUsage", () => {
     }
     // Grok and Cursor never send windows, and Pi's CLI reports none.
     for (const family of ["grok", "cursor", "pi"] as const) expect(reportsUsage({ family, auth: "subscription" })).toBe(false);
+  });
+});
+
+describe("windowScope and limitedModelPick", () => {
+  it("normalizes per-model and Antigravity model-group window labels into shared scopes", () => {
+    expect(windowScope({ id: "weekly_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: null })).toBe("fable");
+    expect(windowScope({ id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 50, resetsAt: null })).toBe("gemini");
+    expect(windowScope({ id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 100, resetsAt: null })).toBe("gemini");
+    expect(windowScope({ id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 0, resetsAt: null })).toBe("claude/gpt");
+    expect(windowScope({ id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0, resetsAt: null })).toBe("claude/gpt");
+    expect(windowScope({ id: "weekly_opus_and_sonnet_models", label: "Weekly · Opus and Sonnet models", usedPercent: 0, resetsAt: null })).toBe("opus and sonnet models");
+    expect(windowScope({ id: "five_hour_x", label: "5-hour · Something", usedPercent: 0, resetsAt: null })).toBe("five_hour_x");
+    expect(limitedModelPick("work", "fable")).toContain("Fable limit");
+    expect(limitedModelPick("work", "gemini")).toContain("Gemini limit");
+    expect(limitedModelPick("work", "claude/gpt")).toContain("Claude / GPT limit");
+  });
+});
+
+describe("Antigravity remaining share", () => {
+  const agy = (id: string, label: string, usedPercent: number, resetsAt: string | null) => ({ id, label, usedPercent, resetsAt });
+  const now = Date.parse("2026-11-29T12:00:00Z");
+  const gWeek = agy("agy-gemini-models-weekly", "Weekly · Gemini Models", 99, "2026-12-05T01:35:14Z");
+
+  it("tells Antigravity's windows apart and counts what is left, clamped, full once past its reset", () => {
+    expect(isAntigravityWindow(gWeek)).toBe(true);
+    expect(isAntigravityWindow(agy("five_hour", "5-hour", 5, null))).toBe(false);
+    expect(remainingPercent(gWeek, now)).toBe(1);
+    expect(remainingPercent(agy("agy-x", "Weekly · X", 140, null), now)).toBe(0);
+    expect(remainingPercent(agy("agy-x", "Weekly · X", -5, null), now)).toBe(100);
+    expect(remainingPercent(agy("agy-x", "Weekly · X", 100, "2026-11-29T11:00:00Z"), now)).toBe(100);
   });
 });
 

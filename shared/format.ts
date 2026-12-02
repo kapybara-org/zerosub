@@ -114,13 +114,40 @@ export function capsAccount(window: UsageWindow): boolean {
   return ACCOUNT_WINDOWS.has(window.id);
 }
 
+/** Id prefix of the windows `parseAntigravityUsage` builds. */
+const ANTIGRAVITY_WINDOW_ID = /^agy-/;
+
 /**
  * The model or surface a narrower window belongs to, lowercase: "fable" for "Weekly · Fable", else
- * the window's id. It names the key of an account's `modelLimits`.
+ * the window's id. It names the key of an account's `modelLimits`. Only Antigravity's model-group
+ * windows are grouped ("gemini", "claude/gpt"); Claude's scope names come from Anthropic and key saved limits.
  */
 export function windowScope(window: UsageWindow): string {
-  const named = window.label.match(/^Weekly\s*·\s*(.+)$/i)?.[1]?.trim();
-  return (named || window.id).toLowerCase();
+  if (!ANTIGRAVITY_WINDOW_ID.test(window.id)) {
+    const named = window.label.match(/^Weekly\s*·\s*(.+)$/i)?.[1]?.trim();
+    return (named || window.id).toLowerCase();
+  }
+  const named = window.label.match(/^(?:Weekly|\d+-(?:hour|day|minute))\s*·\s*(.+)$/i)?.[1]?.trim();
+  const group = named
+    ?.toLowerCase()
+    .replace(/\s+models$/i, "")
+    .replace(/\s+and\s+/gi, "/")
+    .trim();
+  return group || window.id.toLowerCase();
+}
+
+/** Whether `window` is one of Antigravity's model-group windows. */
+export function isAntigravityWindow(window: UsageWindow): boolean {
+  return ANTIGRAVITY_WINDOW_ID.test(window.id);
+}
+
+/**
+ * What is left in an Antigravity window, which is how `agy /usage` shows it: 100 - used, 0..100.
+ * Past its reset a window starts again, so it counts as full (see `shownWindows` in client/pills.ts).
+ */
+export function remainingPercent(window: UsageWindow, now: number): number {
+  if (window.resetsAt && Date.parse(window.resetsAt) <= now) return 100;
+  return Math.min(100, Math.max(0, 100 - window.usedPercent));
 }
 
 /** The busiest window that caps the whole account: how much room it has left for any model. */
@@ -229,9 +256,17 @@ export function limitedPick(label: string): string {
   return `${label} is at its limit, and with automatic switching on the agent would move straight off it again. Pick another account, or mark ${label} as available again on its card in Accounts if it has room.`;
 }
 
+/** A window scope for people: "claude/gpt" as "Claude/GPT" (`separator` joins the parts). */
+function scopeName(scope: string, separator: string): string {
+  return scope
+    .split("/")
+    .map((part) => (part === "gpt" ? "GPT" : part.charAt(0).toUpperCase() + part.slice(1)))
+    .join(separator);
+}
+
 /** Why an agent can't be moved onto an account whose limit for its model is reached, while others can run there. */
 export function limitedModelPick(label: string, scope: string): string {
-  const name = scope.charAt(0).toUpperCase() + scope.slice(1);
+  const name = scopeName(scope, " / ");
   return `${label} has reached its ${name} limit, so this agent's model can't run there now. Pick another account or another model.`;
 }
 

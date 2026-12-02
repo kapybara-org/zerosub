@@ -8,13 +8,16 @@ import {
   formatCredits,
   formatPercent,
   formatResetAt,
+  isAntigravityWindow,
   isDisabled,
   moveProblem,
   paceVerdict,
   pillText,
+  remainingPercent,
   reportsUsage,
   shortLabel,
   shortWindowLabel,
+  windowScope,
 } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, OTHER_FAMILY, type AccountView, type Family, type StateView } from "../shared/model";
 import { setAgentAccount } from "../shared/rpc";
@@ -313,7 +316,9 @@ export function pillLabel(state: StateView, current: AccountView, route: StateVi
   const running = route?.pendingAccountId ? state.accounts.find((account) => account.id === route.pendingAccountId) : undefined;
   const text = pillText(current, running ?? null, route?.waiting ?? (state.canReopen ? "idle" : "restart"));
   const windows = running ? [] : shownWindows(current, now);
-  return windows.length > 0 ? windows.map(({ name, percent }) => `${name} ${formatPercent(percent).slice(0, -1)}`).join(" · ") : text.label;
+  if (windows.length > 0) return windows.map(({ name, percent }) => `${name} ${formatPercent(percent).slice(0, -1)}`).join(" · ");
+  const gemini = running ? [] : geminiWindows(current, now);
+  return gemini.length > 0 ? gemini.map(({ name, remaining }) => `${name} ${formatPercent(remaining).slice(0, -1)}`).join(" · ") : text.label;
 }
 
 /**
@@ -324,17 +329,44 @@ export function pillTitle(state: StateView, current: AccountView, route: StateVi
   const running = route?.pendingAccountId ? state.accounts.find((account) => account.id === route.pendingAccountId) : undefined;
   const text = pillText(current, running ?? null, route?.waiting ?? (state.canReopen ? "idle" : "restart"));
   const windows = running ? [] : shownWindows(current, now);
-  return titleFor(text.title, windows, running ?? current, now);
+  const remaining = running ? [] : remainingLines(current, now);
+  return titleFor(text.title, windows, running ?? current, now, remaining);
 }
 
 /** The button's tooltip: the account, a line per window, and the address Anthropic sees. */
-function titleFor(first: string, windows: ReturnType<typeof shownWindows>, account: AccountView, now: number): string {
+function titleFor(first: string, windows: ReturnType<typeof shownWindows>, account: AccountView, now: number, remaining: string[]): string {
   const details = windows.map(({ name, percent, resetsAt }) => {
     const at = formatResetAt(resetsAt, now);
     return `${name} ${formatPercent(percent)}${at ? ` · resets in ${formatCountdown(resetsAt, now)} (${at})` : ""}`;
   });
   const ip = egressText(account.egress, now);
-  return [first, ...details, ...(ip ? [ip] : [])].join("\n");
+  return [first, ...details, ...remaining, ...(ip ? [ip] : [])].join("\n");
+}
+
+/**
+ * An Antigravity account's Gemini windows as what is left, 5-hour before weekly ("5h" 93, "7d" 98):
+ * the short surfaces show these, as other providers show their 5h and 7d. The 5-hour window is
+ * missing while the weekly one is used up.
+ */
+export function geminiWindows(account: AccountView, now: number): { name: string; remaining: number; resetsAt: string | null }[] {
+  if (account.status === "signed_out" || !account.usage) return [];
+  return account.usage.windows
+    .filter((usageWindow) => isAntigravityWindow(usageWindow) && windowScope(usageWindow) === "gemini")
+    .map((usageWindow) => ({
+      name: shortWindowLabel(usageWindow.label.split(" · ")[0]!),
+      remaining: remainingPercent(usageWindow, now),
+      resetsAt: usageWindow.resetsAt,
+    }))
+    .sort((a, b) => Number(a.name === "7d") - Number(b.name === "7d"));
+}
+
+/** The tooltip's line per Antigravity window: the way `agy /usage` shows it, what is left. */
+function remainingLines(account: AccountView, now: number): string[] {
+  if (account.status === "signed_out" || !account.usage) return [];
+  return account.usage.windows.filter(isAntigravityWindow).map((entry) => {
+    const at = formatResetAt(entry.resetsAt, now);
+    return `${entry.label} ${formatPercent(remainingPercent(entry, now))} remaining${at ? ` · resets in ${formatCountdown(entry.resetsAt, now)} (${at})` : ""}`;
+  });
 }
 
 /** The agent's menu: the provider's accounts, a way out when it's stuck on a limit, and the rest. */
@@ -463,7 +495,20 @@ export function usageLine(account: AccountView, now: number): string | null {
   const windows = shownWindows(account, now);
   const credits = account.status === "signed_out" ? null : (account.usage?.credits ?? null);
   const creditsText = credits ? ` · ${formatCredits(credits)}` : "";
-  if (windows.length === 0) return reportsUsage(account) ? `5h – · 7d –${creditsText}` : null;
+  if (windows.length === 0) {
+    const gemini = geminiWindows(account, now);
+    if (gemini.length > 0) {
+      return (
+        gemini
+          .map(({ name, remaining, resetsAt }) => {
+            const left = formatCountdown(resetsAt, now);
+            return `${name} ${formatPercent(remaining)} left${left ? ` ↻${left}` : ""}`;
+          })
+          .join(" · ") + creditsText
+      );
+    }
+    return reportsUsage(account) ? `5h – · 7d –${creditsText}` : null;
+  }
   return (
     windows
       .map(({ name, percent, resetsAt }) => {

@@ -7,7 +7,7 @@ import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, pa
 import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY, HAND_OFF, type AccountView, type StateView } from "../shared/model";
 import { AccountPillButton } from "./account-pill-button";
 import { watchControl } from "./control-visibility";
-import { accountName, agentMenu, pillLabel, pillTitle, usageLine } from "./pills";
+import { accountName, agentMenu, geminiWindows, pillLabel, pillTitle, usageLine } from "./pills";
 import { moveAgent, useStore, type ZeroSubStore } from "./store";
 
 /**
@@ -191,6 +191,8 @@ function detail(account: AccountView, next: boolean, lead?: string): string | un
     if (peak) parts.push(`${formatPercent(peak.usedPercent)} used`);
     const credits = account.usage?.credits;
     if (peak && credits) parts.push(formatCredits(credits));
+    const gemini = peak ? [] : geminiWindows(account, Date.now());
+    if (gemini.length > 0) parts.push(`${formatPercent(Math.min(...gemini.map(({ remaining }) => remaining)))} left`);
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }

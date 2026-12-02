@@ -175,6 +175,31 @@ describe("the accounts a composer without an agent offers", () => {
     expect(manual?.options.at(-1)).toEqual({ value: "full", label: "full", description: "Limit reached" });
   });
 
+  it("says the lowest Gemini remaining for an Antigravity account, as agy /usage does", () => {
+    const w = (id: string, label: string, usedPercent: number, resetsAt: string | null) => ({ id, label, usedPercent, resetsAt });
+    const agy = account("agy", {
+      family: "antigravity",
+      isDefault: true,
+      usage: {
+        ...used(0)!,
+        windows: [
+          w("agy-gemini-models-weekly", "Weekly · Gemini Models", 2, "2099-12-05T01:35:14Z"),
+          w("agy-gemini-models-5-hour", "5-hour · Gemini Models", 7, "2099-12-01T00:00:00Z"),
+          w("agy-claude-and-gpt-models-weekly", "Weekly · Claude and GPT models", 3, null),
+        ],
+      },
+    });
+    const spent = account("spent", { family: "antigravity", usage: { ...used(0)!, windows: [w("agy-gemini-models-weekly", "Weekly · Gemini Models", 100, null), w("agy-claude-and-gpt-models-weekly", "Weekly · Claude and GPT models", 100, null)] } });
+    const full = account("full", { family: "antigravity", status: "limited" });
+    const state = view([agy, spent, full], { autoSwitch: false, balanceNewAgents: true, providers: { antigravity: "antigravity" } });
+    expect(accountChoices(state, "antigravity", undefined)?.options.map((option) => option.description)).toEqual([
+      "The account with the most room",
+      "93% left",
+      "0% left",
+      "Limit reached",
+    ]);
+  });
+
   it("says Automatic when new agents are spread, or the default can't take one, and lists every account", () => {
     const automatic = { value: FOLLOW, label: "Automatic", description: "The account with the most room" };
     expect(accountChoices(view([main, work], { balanceNewAgents: true }), "claude", undefined)?.options).toEqual([

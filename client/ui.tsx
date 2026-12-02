@@ -2,7 +2,7 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
-import { formatPercent, formatResetIn } from "../shared/format";
+import { formatPercent, formatResetIn, isAntigravityWindow, remainingPercent } from "../shared/format";
 import type { UsageWindow } from "../shared/model";
 
 type Theme = PluginHostProps["theme"];
@@ -294,9 +294,12 @@ export function UsageBar({ theme, limit, ceiling, onCeiling }: {
     }
   };
   const colors = theme.colors;
-  const percent = Math.min(100, Math.max(0, limit.usedPercent));
-  const fill =
-    percent >= 90 ? colors.statusDanger : percent >= 70 ? colors.statusWarning : colors.statusSuccess;
+  // Antigravity reports what is left, so its bar shows that (see `remainingPercent`).
+  const remaining = isAntigravityWindow(limit);
+  const percent = remaining ? remainingPercent(limit, Date.now()) : Math.min(100, Math.max(0, limit.usedPercent));
+  const fill = remaining
+    ? percent <= 10 ? colors.statusDanger : percent <= 30 ? colors.statusWarning : colors.statusSuccess
+    : percent >= 90 ? colors.statusDanger : percent >= 70 ? colors.statusWarning : colors.statusSuccess;
   const reset = formatResetIn(limit.resetsAt);
   const bar = (
     <View pointerEvents="none" style={{ height: 6, borderRadius: 3, backgroundColor: colors.surface2, overflow: "hidden" }}>
@@ -308,7 +311,7 @@ export function UsageBar({ theme, limit, ceiling, onCeiling }: {
       <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8 }}>
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{limit.label}</Text>
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-          <Text style={{ color: colors.foreground, fontWeight: "600" }}>{formatPercent(percent)}</Text> used
+          <Text style={{ color: colors.foreground, fontWeight: "600" }}>{formatPercent(percent)}</Text> {remaining ? "remaining" : "used"}
           {reset ? ` · resets ${reset}` : ""}
         </Text>
       </View>
@@ -317,7 +320,7 @@ export function UsageBar({ theme, limit, ceiling, onCeiling }: {
           <View
             accessible
             accessibilityRole="adjustable"
-            accessibilityLabel={`${limit.label} quota maximum, ${formatPercent(percent)} used`}
+            accessibilityLabel={`${limit.label} quota maximum, ${formatPercent(percent)} ${remaining ? "remaining" : "used"}`}
             accessibilityValue={{ min: 1, max: 100, now: max, text: `${max}%` }}
             accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
             onAccessibilityAction={(event) => {
