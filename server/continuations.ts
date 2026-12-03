@@ -172,16 +172,16 @@ export class CodexContinuations {
     }
   }
 
-  continue(paseo: PaseoApi, sourceAgentId: string, target: StoredAccount, why: string, source: Source): Promise<Continuation> {
+  continue(paseo: PaseoApi, sourceAgentId: string, target: StoredAccount, why: string, source: Source, tryReload?: () => Promise<boolean>): Promise<Continuation> {
     const key = `${sourceAgentId}:${target.id}`;
     const existing = this.inFlight.get(key);
     if (existing) return existing;
-    const task = this.dispatch(paseo, sourceAgentId, target, why, source).finally(() => this.inFlight.delete(key));
+    const task = this.dispatch(paseo, sourceAgentId, target, why, source, tryReload).finally(() => this.inFlight.delete(key));
     this.inFlight.set(key, task);
     return task;
   }
 
-  private async dispatch(paseo: PaseoApi, sourceAgentId: string, target: StoredAccount, why: string, source: Source): Promise<Continuation> {
+  private async dispatch(paseo: PaseoApi, sourceAgentId: string, target: StoredAccount, why: string, source: Source, tryReload?: () => Promise<boolean>): Promise<Continuation> {
     const original = await snapshot(paseo, sourceAgentId);
     if (!original || original.archivedAt) throw new Error("The original agent is no longer available.");
     const { root, ancestors } = await findTask(paseo, await this.store.read(), original);
@@ -199,6 +199,9 @@ export class CodexContinuations {
         throw new Error("That ChatGPT account is no longer available. Enable it, sign in or wait for its limit to reset.");
       }
       const snapshots = await memberSnapshots(paseo, chain, sourceAgent);
+      if (tryReload && !reserved && (await currentTab(paseo, chain, sourceAgentId)).id === sourceAgentId && stillUsable(state, target) && await tryReload()) {
+        return { agentId: sourceAgentId, title: sourceAgent.title ?? "Codex task" };
+      }
       const destination = pickDestination(state, chain, snapshots, sourceAgent, account, reserved);
       const gathered = await gatherUpdates(paseo, state, chain, snapshots, sourceAgent, destination);
       const prompt = composePrompt(chain, destination, gathered, why, Boolean(reserved));

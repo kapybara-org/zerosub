@@ -237,9 +237,10 @@ async function setup(options: {
 }
 
 describe("Codex same-conversation failover", () => {
-  it("keeps today's new tab when the option is off", async () => {
+  it.each(["limit", "manual"] as const)("keeps the new tab for a %s switch when the option is off", async (reason) => {
     const t = await setup();
-    await t.endTurn(LIMIT);
+    if (reason === "limit") await t.endTurn(LIMIT);
+    else await t.service.setAgentAccount(t.paseo, "root", "b");
     expect(t.reopened).toEqual([]);
     expect(t.created).toHaveLength(1);
     const state = await t.store.read();
@@ -265,6 +266,24 @@ describe("Codex same-conversation failover", () => {
     });
     expect(Object.keys(state.continuations.root?.members ?? {})).toEqual(["root"]);
     expect(t.notes.at(-1)).toMatchObject({ outcome: "switched", sameConversation: true, to: "B", continued: true });
+  });
+
+  it("keeps a manual switch in this tab and waits for the next message", async () => {
+    const t = await setup({ sameConversation: true });
+    expect(await t.service.setAgentAccount(t.paseo, "root", "b")).toMatchObject({ reopened: ["root"], continuedIn: null });
+    expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+    expect(t.notes.at(-1)).toMatchObject({ reason: "manual", sameConversation: true, continued: false });
+    expect(t.sent).toEqual([]);
+    expect(t.created).toEqual([]);
+  });
+
+  it("falls back after a manual switch when the first turn cannot resume", async () => {
+    const t = await setup({ sameConversation: true, autoContinue: false });
+    await t.service.setAgentAccount(t.paseo, "root", "b");
+    await t.endTurn(DECRYPT);
+    expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+    expect(t.created).toHaveLength(1);
+    expect(t.notes.at(-1)).toMatchObject({ reason: "manual", outcome: "continued", resetsAt: null });
   });
 
   it("uses Standard before carrying on after a spend-cap switch to an account not opted into Fast", async () => {
