@@ -35,10 +35,10 @@ export function codexHandoffMode(input: {
   enabled: boolean;
   sameWorkspace: boolean;
   sessionsShared: boolean;
-  limitMessage: string;
+  limitMessage: string | null;
 }): CodexHandoff {
   if (!input.enabled || !input.sameWorkspace || !input.sessionsShared) return "new-tab";
-  if (workspaceOutOfCredits(input.limitMessage)) return "new-tab";
+  if (input.limitMessage && workspaceOutOfCredits(input.limitMessage)) return "new-tab";
   return "same-agent";
 }
 
