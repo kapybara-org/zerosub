@@ -15,6 +15,7 @@ import {
   prepareClaudeMainHome,
   pruneClaudeMainHomes,
   setShareMcpSignIns,
+  UNUSED_MAIN_KEEP_MS,
 } from "./homes";
 import { providerEnv, rememberProviderEnvs } from "./provider-env";
 import { Reopener } from "./reopen";
@@ -287,11 +288,48 @@ describe("an account's home in a config folder of its own", () => {
     expect(await readFile(join(scope, "CLAUDE.md"), "utf8")).toBe("# scope\n");
     expect((await lstat(join(scope, "projects")))?.isDirectory()).toBe(true);
 
+    await rm(other, { recursive: true });
     await pruneClaudeMainHomes(new Set(["claude-main"]), new Set([scope]));
     expect((await lstat(kept))?.isDirectory()).toBe(true);
     expect(await lstat(elsewhere).catch(() => null)).toBeNull();
     expect(await claudeMainsOnDisk()).toEqual([scope]);
-    expect(await readFile(join(other, "CLAUDE.md"), "utf8").catch(() => "none")).toBe("none");
+  });
+
+  it("keeps a folder's homes while it's missing from the config for less than a week, and signs them out before they go", async () => {
+    const home = await prepareClaudeMainHome(scope, "claude-a", null);
+    await signIn(home, "grant");
+    const loggedOut: string[] = [];
+    const logout = async (target: string) => {
+      loggedOut.push(target);
+    };
+    const start = Date.now();
+    // A read that missed the folder (its settings.json half written, the entry renamed): nothing goes.
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start);
+    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    // Used again: the week starts over.
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set([scope]), logout, start + 1_000);
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + UNUSED_MAIN_KEEP_MS);
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + UNUSED_MAIN_KEEP_MS + 2_000);
+    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(loggedOut).toEqual([]);
+    // Unused for a whole week: signed out, then gone.
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + 2 * UNUSED_MAIN_KEEP_MS);
+    expect(loggedOut).toEqual([home]);
+    expect(await lstat(home).catch(() => null)).toBeNull();
+    expect(await claudeMainsOnDisk()).toEqual([]);
+  });
+
+  it("signs a removed account's home out before deleting it, and only one signed in", async () => {
+    const signed = await prepareClaudeMainHome(scope, "claude-a", null);
+    const unsigned = await prepareClaudeMainHome(scope, "claude-b", null);
+    await signIn(signed, "grant");
+    const loggedOut: string[] = [];
+    await pruneClaudeMainHomes(new Set(), new Set([scope]), async (home) => {
+      loggedOut.push(home);
+    });
+    expect(loggedOut).toEqual([signed]);
+    expect(await lstat(signed).catch(() => null)).toBeNull();
+    expect(await lstat(unsigned).catch(() => null)).toBeNull();
   });
 
   it("refuses an account ID that isn't a plain name", () => {
@@ -418,6 +456,80 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     expect(claude.loggedOut).toEqual([claudeMainHome(scope, "claude-a")]);
     expect(await claudeMainSignedIn(scope, "claude-a")).toBe(false);
     await expect(service.startLogin("claude", "browser", "claude-a", undefined, undefined, other)).rejects.toThrow(/No Claude provider/);
+    await service.stop();
+  });
+
+  // Private steps of the service, reached as the daemon's own passes reach them.
+  type Internals = {
+    syncClaudeMainHomes(): Promise<void>;
+    nextAccount(state: unknown, agentId: string, family: string, exhausted: string): { account: StoredAccount } | undefined;
+    targetFor(state: unknown, agentId: string, family: string, current: string | undefined): string | undefined;
+    driftReason(state: unknown, agentId: string, current: string, target: string, now: number): string;
+    signedOutFor(agentId: string, accountId: string, refusal: string): Promise<boolean>;
+    finishScopeLogin(session: unknown, account: StoredAccount, identity: Identity): Promise<void>;
+    agentMains: Map<string, string>;
+  };
+  const internals = (service: Service) => service as unknown as Internals;
+
+  it("keeps every folder's sign-ins when the preference is turned on after a read with it off", async () => {
+    const { service, a, open } = await setUp(false);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    await open("agent-0", "claude-a"); // Reads the config with the preference off: no folder is routed.
+    service.setPreferences(preferences.schema.parse({ routeClaudeConfigDirs: true }));
+    await internals(service).syncClaudeMainHomes();
+    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    await service.stop();
+  });
+
+  it("fails over only to an account signed in for its folder", async () => {
+    const { service, store, a, open } = await setUp(true);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    await open("agent-1", "claude-a");
+    // claude-b and the CLI login are signed in, but not for this folder.
+    expect(internals(service).nextAccount(await store.read(), "agent-1", "claude", "claude-a")).toBeUndefined();
+    await service.stop();
+  });
+
+  it("isn't moved while no account is signed in for its folder", async () => {
+    const { service, store, open } = await setUp(true);
+    expect(await open("agent-1", "claude-a")).toBeUndefined();
+    expect(internals(service).targetFor(await store.read(), "agent-1", "claude", undefined)).toBeUndefined();
+    await service.stop();
+  });
+
+  it("takes a dead sign-in in its folder as signed out for that folder's agents only, and moves them off it", async () => {
+    const { service, store, a, b, open } = await setUp(true);
+    const homeA = await prepareClaudeMainHome(scope, "claude-a", a);
+    await signIn(homeA, "grant-a");
+    await signIn(await prepareClaudeMainHome(scope, "claude-b", b), "grant-b");
+    await open("agent-1", "claude-a");
+    await write(join(homeA, ".credentials.json"), { claudeAiOauth: dead("grant-a") });
+    expect(await internals(service).signedOutFor("agent-1", "claude-a", "OAuth token has expired")).toBe(true);
+    const state = await store.read();
+    expect(state.accounts.find((entry) => entry.id === "claude-a")?.signedIn).toBe(true);
+    expect(internals(service).driftReason(state, "agent-1", "claude-a", "claude-b", Date.now())).toBe("signed_out");
+    expect(internals(service).nextAccount(state, "agent-1", "claude", "claude-a")?.account.id).toBe("claude-b");
+    // An agent of the plain entry still runs on claude-a.
+    expect(internals(service).driftReason(state, "agent-2", "claude-a", "claude-b", Date.now())).not.toBe("signed_out");
+    await service.stop();
+  });
+
+  it("forgets an agent's folder once the agent is archived", async () => {
+    const { service, open } = await setUp(true);
+    await open("agent-1", "claude-a");
+    expect(internals(service).agentMains.has("agent-1")).toBe(true);
+    await service.onAgentArchived("agent-1");
+    expect(internals(service).agentMains.has("agent-1")).toBe(false);
+    await service.stop();
+  });
+
+  it("doesn't sign a folder's home out for a sign-in that was canceled meanwhile", async () => {
+    const { service, store, claude } = await setUp(true);
+    const account = (await store.read()).accounts.find((entry) => entry.id === "claude-a")!;
+    const session = { id: "s", family: "claude", accountId: "claude-a", home: claudeMainHome(scope, "claude-a"), handle: null, view: { step: "canceled" }, finishedAt: Date.now(), saving: false, scope };
+    const other: Identity = { signedIn: true, email: "someone-else@example.com", plan: null, organization: null, identity: "org|someone-else@example.com" };
+    await internals(service).finishScopeLogin(session, account, other);
+    expect(claude.loggedOut).toEqual([]);
     await service.stop();
   });
 });

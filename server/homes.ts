@@ -1101,8 +1101,28 @@ function claudeMainFolder(main: string): string {
   return join(mainsDir(), createHash("sha256").update(resolve(main)).digest("hex").slice(0, 16));
 }
 
-/** In each folder of `mainsDir()`: the config folder its homes are made in, as an absolute path. */
+/**
+ * In each folder of `mainsDir()`: which config folder its homes are made in (`main`, an absolute
+ * path) and, while no provider entry uses it, since when (`unusedSince`, see `pruneClaudeMainHomes`).
+ */
 const MAIN_MARKER = ".main";
+
+/** How long a config folder no provider entry uses keeps its homes, sign-ins and all. */
+export const UNUSED_MAIN_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface MainMarker {
+  main: string;
+  unusedSince?: number;
+}
+
+/** The marker of a folder of `mainsDir()`, or null when it has none or not one naming that folder. */
+async function readMainMarker(folder: string): Promise<MainMarker | null> {
+  const marker = await readJsonObject(join(folder, MAIN_MARKER));
+  const main = marker?.main;
+  if (typeof main !== "string" || !isAbsolute(main) || claudeMainFolder(main) !== folder) return null;
+  const since = marker?.unusedSince;
+  return typeof since === "number" ? { main, unusedSince: since } : { main };
+}
 
 /**
  * Where an account's home in `main`, a provider entry's own Claude config folder, goes:
@@ -1157,9 +1177,9 @@ export function prepareClaudeMainHome(main: string, accountId: string, accountHo
     await stillWanted(wanted);
     const last = lastSync.get(home);
     if (last && Date.now() - last < SYNC_TTL_MS) return home;
-    const marker = join(claudeMainFolder(main), MAIN_MARKER);
-    await mkdir(claudeMainFolder(main), { recursive: true, mode: 0o700 });
-    if ((await readFile(marker, "utf8").catch(() => null)) !== resolve(main)) await writeFile(marker, resolve(main), { mode: 0o600 });
+    const folder = claudeMainFolder(main);
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    if (!(await readMainMarker(folder))) await writeJsonAtomically(join(folder, MAIN_MARKER), { main: resolve(main) } satisfies MainMarker);
     await syncOverlay(home, { main, shareDirs: CLAUDE_SHARED_DIRS, isPrivate: claudePrivate });
     await syncClaudeGlobalConfig(home, join(main, ".claude.json"));
     await syncClaudeSettings(home, { main, account: accountHome });
@@ -1190,29 +1210,51 @@ export async function hasClaudeMainHome(main: string, accountId: string): Promis
 export async function claudeMainsOnDisk(): Promise<string[]> {
   const mains: string[] = [];
   for (const name of await readdir(mainsDir()).catch(() => [] as string[])) {
-    const main = await readFile(join(mainsDir(), name, MAIN_MARKER), "utf8").catch(() => null);
-    if (main && isAbsolute(main) && claudeMainFolder(main) === join(mainsDir(), name)) mains.push(main);
+    const marker = await readMainMarker(join(mainsDir(), name));
+    if (marker) mains.push(marker.main);
   }
   return mains;
 }
 
 /**
  * Deletes homes in other config folders (see `claudeMainHome`): those of an account not in
- * `accounts` (one removed), and, given `mains`, every home in a folder not in it (no provider entry
- * uses it any more) or in one whose folder doesn't record which it is. Their sign-ins go with them.
- * Their links go first, never followed.
+ * `accounts` (one removed), and, given `mains` (every folder provider entries use, as just read),
+ * every home in a folder that's not in it once that folder is gone from disk or has gone unused for
+ * `UNUSED_MAIN_KEEP_MS`, or in one whose folder doesn't record which it is. A folder that's missing
+ * from `mains` only now (a settings file read half-written, a provider entry renamed) keeps its homes:
+ * its marker notes since when, and a folder used again is cleared. A home signed in is signed out
+ * with `logout` first, so the sign-in is revoked rather than just forgotten. Links go first, never
+ * followed.
  */
-export async function pruneClaudeMainHomes(accounts: ReadonlySet<string>, mains?: ReadonlySet<string>): Promise<void> {
+export async function pruneClaudeMainHomes(
+  accounts: ReadonlySet<string>,
+  mains?: ReadonlySet<string>,
+  logout?: (home: string) => Promise<void>,
+  now = Date.now(),
+): Promise<void> {
   for (const name of await readdir(mainsDir()).catch(() => [] as string[])) {
     const folder = join(mainsDir(), name);
     if (!(await lstat(folder).catch(() => null))?.isDirectory()) continue;
-    const main = await readFile(join(folder, MAIN_MARKER), "utf8").catch(() => null);
-    const unused = mains !== undefined && (main === null || !mains.has(main));
+    const marker = await readMainMarker(folder);
+    let unused = false;
+    if (mains !== undefined && marker && mains.has(marker.main)) {
+      if (marker.unusedSince !== undefined) await writeJsonAtomically(join(folder, MAIN_MARKER), { main: marker.main } satisfies MainMarker);
+    } else if (mains !== undefined && marker) {
+      const gone = !(await lstat(marker.main).catch(() => null));
+      unused = gone || (marker.unusedSince !== undefined && now - marker.unusedSince >= UNUSED_MAIN_KEEP_MS);
+      if (!unused && marker.unusedSince === undefined) await writeJsonAtomically(join(folder, MAIN_MARKER), { main: marker.main, unusedSince: now } satisfies MainMarker);
+    } else {
+      unused = mains !== undefined;
+    }
     for (const accountId of await readdir(folder).catch(() => [] as string[])) {
       if (accountId.startsWith(".") || (!unused && accounts.has(accountId))) continue;
       const home = join(folder, accountId);
       await withHome(home, async () => {
         if (!(await lstat(home).catch(() => null))?.isDirectory()) return;
+        const store = await readJsonObject(join(home, CLAUDE_CREDENTIALS));
+        if (logout && holdsMcpToken(store?.claudeAiOauth)) {
+          await logout(home).catch((error: unknown) => console.warn(`[ZeroSub] could not sign out of ${home} before deleting it`, error instanceof Error ? error.message : error));
+        }
         await removeTree(home);
         lastSync.delete(home);
         lastMcpSync.delete(home);

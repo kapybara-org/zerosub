@@ -275,8 +275,12 @@ let claudeMains = false;
 /** What `claudeMainsFromConfig` said at the last `FamilyResolver.resolve` that read the config. */
 let mains: Record<string, string> | null = null;
 
-/** Sets the `routeClaudeConfigDirs` preference (see `ownClaudeMain`); a change is read at the next `resolve`. */
+/**
+ * Sets the `routeClaudeConfigDirs` preference (see `ownClaudeMain`); a change is read at the next
+ * `resolve`, and until then no folder is known, as none was read with the new value.
+ */
 export function setClaudeMains(on: boolean): void {
+  if (on !== claudeMains) mains = null;
   claudeMains = on;
 }
 

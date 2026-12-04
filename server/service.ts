@@ -846,9 +846,9 @@ export class Service {
   }
 
   /**
-   * Keeps each Claude account's homes in other config folders (see `prepareClaudeMainHome`) in step,
-   * its sign-in above all, so a token refreshed in one reaches the others before theirs runs out. Only
-   * homes already made: one is made when an agent first runs there. A removed account's go.
+   * Keeps each Claude account's homes in other config folders (see `prepareClaudeMainHome`) in step
+   * and reads which are signed in. Only homes already made: one is made when an agent first runs
+   * there. A removed account's go, and so do a folder's once no entry uses it (see `pruneClaudeMainHomes`).
    */
   private async syncClaudeMainHomes(): Promise<void> {
     const state = await this.store.read();
@@ -857,7 +857,11 @@ export class Service {
     // Folders no entry uses any more only go once the config has been read with the preference on:
     // turned off, or before the config is first read, every home and its sign-in stays.
     const configured = claudeMainDirs();
-    await pruneClaudeMainHomes(new Set(claude.map((account) => account.id)), this.prefs.routeClaudeConfigDirs && configured ? new Set(configured) : undefined);
+    await pruneClaudeMainHomes(
+      new Set(claude.map((account) => account.id)),
+      this.prefs.routeClaudeConfigDirs && configured ? new Set(configured) : undefined,
+      (home) => this.adapters.claude.logout(home),
+    );
     for (const main of await claudeMainsOnDisk()) {
       for (const account of claude) {
         if (this.moving.has(account.id) || !(await hasClaudeMainHome(main, account.id))) continue;
@@ -902,6 +906,11 @@ export class Service {
     const out = main ? this.scopeSignedOut.get(main) : undefined;
     if (!out || out.size === 0) return state;
     return { ...state, accounts: state.accounts.map((account) => (out.has(account.id) ? { ...account, signedIn: false } : account)) };
+  }
+
+  /** `state` as every choice for this agent sees it (see `scopedState`). */
+  private agentState(state: StoredState, agentId: string): StoredState {
+    return this.scopedState(state, this.agentMains.get(agentId));
   }
 
   private async refreshIdentity(accountId: string, livePlan = false): Promise<void> {
@@ -997,6 +1006,7 @@ export class Service {
     const staleSessions = Object.entries(state.sessions).filter(([id, session]) => gone.has(id) && old(session.openedAt));
     const staleBindings = Object.entries(state.bindings).filter(([id, binding]) => gone.has(id) && old(binding.at));
     const active = new Set(agents.filter((agent) => !agent.archived).map((agent) => agent.id));
+    for (const id of this.agentMains.keys()) if (gone.has(id) || (known.has(id) && !active.has(id))) this.agentMains.delete(id);
     // A hand-off that may have sent its prompt stays on record while its tab could come back. A
     // failed creation sent nothing, so it doesn't keep the task's record alive.
     const unsettled = (pending: ContinuationChain["pending"]) => pending?.stage === "sending" && known.has(pending.agentId);
@@ -1757,7 +1767,7 @@ export class Service {
       const refusal = azure ? detectAzureSignOut(turn) : bedrock ? (bedrockRefusal?.message ?? null) : adapter.detectSignOut(turn);
       const problem: Problem | null = hit
         ? { kind: "limit", hit }
-        : refusal && (await this.confirmSignedOut(accountId, refusal, bedrockRefusal?.model === true))
+        : refusal && (await this.signedOutFor(agentId, accountId, refusal, bedrockRefusal?.model === true))
           ? { kind: "signed_out" }
           : null;
       if (problem) {
@@ -1838,6 +1848,7 @@ export class Service {
   }
 
   async onAgentArchived(agentId: string): Promise<void> {
+    this.agentMains.delete(agentId);
     this.deferred.delete(agentId);
     this.alignedAt.delete(agentId);
     this.failedMoves.delete(agentId);
@@ -1871,6 +1882,19 @@ export class Service {
       detail,
       at: new Date().toISOString(),
     });
+  }
+
+  /**
+   * `confirmSignedOut` for the account a turn of this agent ran on. In a config folder of its own,
+   * a subscription account's home there signs in by itself, so that sign-in is what's read, and a dead
+   * one there signs the account out for the folder's agents only (see `scopeSignedOut`).
+   */
+  private async signedOutFor(agentId: string, accountId: string | null, refusal?: string | boolean, checked = false): Promise<boolean> {
+    const main = this.agentMains.get(agentId);
+    const state = await this.store.read();
+    const account = main ? findAccount(state, accountId) : undefined;
+    if (!main || account?.family !== "claude" || account.auth === "api") return this.confirmSignedOut(accountId, refusal, checked);
+    return (await this.checkScopeSignIns(main, state)).has(account.id);
   }
 
   /** Re-checks the account an agent was using; true when it really is signed out now. */
@@ -2165,7 +2189,7 @@ export class Service {
     // Bedrock account (with `paidApiFallback` on) only once neither is to be had.
     let move = adapter.portable ? this.nextAccount(latest, agentId, family, account.id, false) : null;
     let autoModeSkip: string | null = null;
-    let next = adapter.portable ? move?.account : mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([account.id]), false, this.pacing(now), this.agentModels.get(agentId));
+    let next = adapter.portable ? move?.account : mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([account.id]), false, this.pacing(now), this.agentModels.get(agentId));
     if (!next) {
       if (problem.kind === "limit" && problem.hit.kind === "window" && !problem.hit.scope && this.prefs.autoRedeem && !account.disabled && account.auth !== "api") {
         // Opt-in: every subscription account is out, so spend a banked reset rather than stop (or pay).
@@ -2206,7 +2230,7 @@ export class Service {
           next = undefined;
         }
       } else if (this.prefs.paidApiFallback) {
-        next = mostAvailable(await this.store.read(), family, (id) => this.usage.get(id), Date.now(), new Set([account.id]), true, undefined, this.agentModels.get(agentId));
+        next = mostAvailable(this.agentState(await this.store.read(), agentId), family, (id) => this.usage.get(id), Date.now(), new Set([account.id]), true, undefined, this.agentModels.get(agentId));
       }
     }
     if (!next) {
@@ -2703,6 +2727,7 @@ export class Service {
   ): { account: StoredAccount; pin: boolean } | undefined {
     const now = Date.now();
     const model = this.agentModels.get(agentId);
+    state = this.agentState(state, agentId);
     const routed = this.routeFor(state, agentId, family, exhausted, paid);
     if (routed && routed.account.id !== exhausted && !routed.skipped) {
       const usage = this.usage.get(routed.account.id);
@@ -2784,7 +2809,7 @@ export class Service {
         if (reason === "pacing") {
           // Turning either preference off stops a pass that's already running.
           if (!this.prefs.balanceNewAgents || !this.prefs.autoSwitch || !this.paced(findAccount(latest, accountId), now)) return;
-          const next = mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([accountId]), false, this.pacing(now), this.agentModels.get(agentId));
+          const next = mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([accountId]), false, this.pacing(now), this.agentModels.get(agentId));
           // Only to an account with room in both windows that stays under the gate with this agent.
           if (!next || headroomScore(this.usage.get(next.id), now) >= 100) continue;
           const pace = paceScore(this.usage.get(next.id), this.pendingOn(next.id, now) + 1, now);
@@ -3793,7 +3818,7 @@ export class Service {
    */
   private routeFor(state: StoredState, agentId: string, family: Family, current?: string, paid = this.paidFor(family, agentId)): RouteDecision | null {
     const now = Date.now();
-    return chooseAccount(this.scopedState(state, this.agentMains.get(agentId)), {
+    return chooseAccount(this.agentState(state, agentId), {
       agentId,
       family,
       reason: "refresh",
@@ -3841,7 +3866,11 @@ export class Service {
    * belongs where it is.
    */
   private targetFor(state: StoredState, agentId: string, family: Family, current: string | undefined): string | undefined {
-    return this.routeFor(state, agentId, family, current)?.account.id;
+    const target = this.routeFor(state, agentId, family, current)?.account.id;
+    // Not one signed out in the agent's own config folder: the agent stays where it is (its folder's own login, say).
+    const main = this.agentMains.get(agentId);
+    if (target && main && this.scopeSignedOut.get(main)?.has(target)) return undefined;
+    return target;
   }
 
   /** Names the account the agent actually reopened on in its timeline note. */
@@ -4236,6 +4265,7 @@ export class Service {
    * thread with history away from the account holding it.
    */
   private movesUnattended(state: StoredState, agent: AgentInfo, family: Family, current: string, target: string, now: number): boolean {
+    state = this.agentState(state, agent.id);
     const reason = this.driftReason(state, agent.id, current, target, now);
     const stranded = !this.adapters[family].portable && agent.hasHistory;
     // A throttled paid stand-in (Bedrock) is no reason to move: the target can only be an account
@@ -4248,6 +4278,7 @@ export class Service {
 
   /** Why an agent's session no longer runs on the account it's routed to, for its timeline note. */
   private driftReason(state: StoredState, agentId: string, current: string, target: string, now: number): SwitchRow["reason"] {
+    state = this.agentState(state, agentId);
     const from = findAccount(state, current);
     if (!from) return "removed";
     if (!from.signedIn) return "signed_out";
@@ -6695,6 +6726,7 @@ export class Service {
    * about the account itself changes.
    */
   private async finishScopeLogin(session: LoginSession, account: StoredAccount, identity: Identity): Promise<void> {
+    if (session.finishedAt) return; // Canceled meanwhile: a sign-in started since may be using the home.
     const adapter = this.adapters.claude;
     if (!identity.identity || !sameAccountIdentity("claude", account, identity)) {
       if (session.home) await adapter.logout(session.home).catch(() => undefined);
