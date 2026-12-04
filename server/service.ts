@@ -57,7 +57,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
-import { FamilyResolver } from "./families";
+import { FamilyResolver, claudeMainDirs, claudeMainOf, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
 import {
@@ -92,7 +92,7 @@ import { CodexContinuations, MESSAGE_PREFIX, UnresolvableEpochError, fitInstruct
 import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY, canUseCodexFast, codexFastChoice, standardSpeed, syncCodexSpeed, type CodexSpeedCatalog, type CodexSpeedHandle, type CodexSpeedState } from "./codex-fast";
 import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
-import { PI_ACCOUNT_FILE, codexSessionsShared, prepareClaudeHome, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
+import { PI_ACCOUNT_FILE, codexSessionsShared, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
 import { Mutex } from "./json-file";
 import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
@@ -215,6 +215,7 @@ const DEFAULT_PREFERENCES: Preferences = {
   moveAgentsOnDefaultChange: true,
   balanceNewAgents: false,
   shareMcpSignIns: false,
+  routeClaudeConfigDirs: false,
   showComposerPill: true,
   keepComposerPill: true,
   autoRedeem: false,
@@ -708,6 +709,7 @@ export class Service {
     const routingChanged = prefs.autoSwitch !== this.prefs.autoSwitch || prefs.paidApiFallback !== this.prefs.paidApiFallback;
     this.prefs = prefs;
     setShareMcpSignIns(prefs.shareMcpSignIns);
+    setClaudeMains(prefs.routeClaudeConfigDirs);
     // Whether limited accounts are skipped, and paid API accounts may stand in, decides where agents
     // belong: move them now, not at the next upkeep.
     if (routingChanged && this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
@@ -823,6 +825,7 @@ export class Service {
           .catch((error: unknown) => log(`could not refresh the home of ${account.label}`, error));
       }
     }
+    await this.syncClaudeMainHomes().catch((error: unknown) => log("could not refresh Claude homes in other config folders", error));
     await this.placeHomes().catch((error: unknown) => log("moving accounts' homes failed", error));
     await this.refreshLaunchers().catch((error: unknown) => log("could not write the shell launchers", error));
     if (this.paseo) {
@@ -830,6 +833,25 @@ export class Service {
       await this.forgetEndedSessions(this.paseo).catch((error: unknown) => log("could not check which agents closed while ZeroSub was off", error));
       void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
       await this.cleanUpHomes(this.paseo);
+    }
+  }
+
+  /**
+   * Keeps each Claude account's homes in other config folders (see `prepareClaudeMainHome`) in step,
+   * its sign-in above all, so a token refreshed in one reaches the others before theirs runs out. Only
+   * homes already made: one is made when an agent first runs there. A removed account's go.
+   */
+  private async syncClaudeMainHomes(): Promise<void> {
+    const state = await this.store.read();
+    const claude = state.accounts.filter((account) => account.family === "claude");
+    await pruneClaudeMainHomes(new Set(claude.map((account) => account.id)));
+    for (const main of claudeMainDirs()) {
+      for (const account of claude) {
+        if (this.moving.has(account.id) || !(await hasClaudeMainHome(main, account.id))) continue;
+        await prepareClaudeMainHome(main, account.id, this.homeNow(account), this.stillHas(account)).catch((error: unknown) =>
+          log(`could not refresh the home of ${account.label} in ${main}`, error),
+        );
+      }
     }
   }
 
@@ -1578,7 +1600,17 @@ export class Service {
     );
     const home = this.homeNow(account);
     const session = typeof request.cwd === "string" && request.cwd ? { cwd: request.cwd } : undefined;
-    return { ...request, env: applyEnv(await adapter.env(home, session), request.env) };
+    const patch = await adapter.env(home, session);
+    // An entry with a Claude config folder of its own runs the account from its home in that folder.
+    // One that can't be made throws, as a missing Bedrock setting does: the session isn't opened on
+    // whatever that folder itself is signed in to.
+    const main = family === "claude" ? claudeMainOf(request.provider) : null;
+    if (main) {
+      const own = await prepareClaudeMainHome(main, account.id, home, this.stillHas(account));
+      patch.CLAUDE_CONFIG_DIR = own;
+      patch.CLAUDE_SECURESTORAGE_CONFIG_DIR = own;
+    }
+    return { ...request, env: applyEnv(patch, request.env) };
   }
 
   /**

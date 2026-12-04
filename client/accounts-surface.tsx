@@ -1098,6 +1098,13 @@ function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean
             onValueChange={(shareMcpSignIns) => save({ shareMcpSignIns })}
           />
           <SettingsSwitch
+            label="Route Claude providers with their own config folder"
+            hint="Off unless you turn it on. A Claude provider whose only own setting is a CLAUDE_CONFIG_DIR (a folder with other MCP servers, say) uses your Claude accounts too: each account gets a home in that folder, with that folder's MCP servers, settings and history and the account's own sign-in. Off, such a provider runs on whatever its folder is signed in to. Not on macOS or Windows."
+            value={settings.values.routeClaudeConfigDirs}
+            disabled={settings.saving}
+            onValueChange={(routeClaudeConfigDirs) => save({ routeClaudeConfigDirs })}
+          />
+          <SettingsSwitch
             label="Use banked resets when every account is out"
             hint="Spends one of the account's banked resets instead of stopping. Resets are scarce, so this is off unless you turn it on."
             value={settings.values.autoRedeem}

@@ -65,6 +65,14 @@ export const preferences = defineSettings({
      * copied, and sign-ins already copied stay where they are.
      */
     shareMcpSignIns: z.boolean().default(false),
+    /**
+     * Off unless turned on. A Claude provider entry whose only credential setting is a
+     * `CLAUDE_CONFIG_DIR` of its own (a folder with other MCP servers, say) is routed over the same
+     * accounts as the CLI login, each account running from a home ZeroSub makes for it in that
+     * folder. Off, such an entry is left as configured, on whatever that folder is signed in to.
+     * Not on macOS or Windows.
+     */
+    routeClaudeConfigDirs: z.boolean().default(false),
     /** Show the account pill in the composer of Claude and Codex agents. */
     showComposerPill: z.boolean().default(true),
     /**

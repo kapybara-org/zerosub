@@ -129,6 +129,21 @@ Off by default. Claude Code keeps MCP servers' OAuth sign-ins (Linear, Notion, â
 - Turned off, nothing more is copied, and sign-ins already copied stay where they are.
 - Not on macOS, where Claude Code keeps these sign-ins in each account's Keychain entry, nor on Windows where it uses Credential Manager: only a `.credentials.json` file is read or written.
 
+### Claude providers with their own config folder (optional)
+
+Off by default. A Paseo provider that extends `claude` and sets its own `CLAUDE_CONFIG_DIR` (a folder per client with its own MCP servers, `CLAUDE.md` and settings, say) is left as configured: its agents run on whatever that folder is signed in to, and never switch accounts. Turn on **Route Claude providers with their own config folder** and they use your Claude accounts like any other Claude agent: the same default, the same switching at a limit, each agent on its own account.
+
+```json
+"claude-client-a": { "extends": "claude", "env": { "CLAUDE_CONFIG_DIR": "/home/me/clients/a/claude" } }
+```
+
+- It covers a provider whose `CLAUDE_CONFIG_DIR` is an absolute path to a folder that's there, and that sets nothing else that signs in or sends Claude elsewhere (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, the Bedrock, Vertex and Foundry switches). One that does is still left as configured. So is one whose folder is your CLI login's: it's routed as `claude` is.
+- Each account (your CLI login too) gets a home in that folder's place under `$PASEO_HOME/zerosub/mains/<hash of the folder>/<account>`, made the way its home under `homes/` is from `~/.claude`: everything that isn't the account's own links into the provider's folder, so agents there keep its MCP servers, skills, `CLAUDE.md` and history. Its `settings.json` is made from the folder's, with the account's own settings (its proxy, say) and then what that home saved itself on top, and its `.claude.json` is seeded and kept in step from the folder's, with the account's identity from the account's own.
+- The account's Claude sign-in (`claudeAiOauth` in `.credentials.json`) is copied into that home from the account's own, and kept the same both ways under Claude Code's lock on each file: a token Claude Code refreshes in either reaches the other as soon as an agent opens there, and every 30 seconds otherwise. A sign-out of the account signs these homes out too. Only the Claude sign-in is copied: MCP servers' sign-ins (`mcpOAuth`) stay each folder's own, and with [Share MCP sign-ins between Claude accounts](#share-mcp-sign-ins-between-claude-accounts-optional) on they're shared between a folder and its own homes only, never with another folder.
+- Usage, limits and the account's card stay the account's: a limit an agent hits in any folder counts for the account everywhere.
+- Removing an account deletes its homes in these folders too. Turned off, those providers are left as configured again; the homes stay until their account goes.
+- Linux only: on macOS Claude Code keeps a sign-in in the Keychain, and on Windows in Credential Manager, so there's no file to copy.
+
 ### Banked resets
 
 Some plans come with banked limit resets: ChatGPT's reset credits, and Claude Code's limit resets. When an account has any, its card shows how many are banked and when they expire, with a **Use reset** button. When an agent is stopped by a limit, its account button offers the reset too, and the agent carries on afterwards.
@@ -386,7 +401,7 @@ Sign-in runs the official CLIs:
 - Grok: `grok login --oauth`, or `grok login --device-auth` for the code.
 - Cursor: `cursor-agent login`.
 
-ZeroSub never implements OAuth itself and never copies an account's own sign-in to another. The one thing it can carry between accounts, if you turn it on, is MCP servers' OAuth sign-ins (see [Share MCP sign-ins between Claude accounts](#share-mcp-sign-ins-between-claude-accounts-optional)).
+ZeroSub never implements OAuth itself and never copies an account's own sign-in to another. It copies one only between that account's own homes, when a provider with its own config folder runs it (see [Claude providers with their own config folder](#claude-providers-with-their-own-config-folder-optional)). The one thing it can carry between accounts, if you turn it on, is MCP servers' OAuth sign-ins (see [Share MCP sign-ins between Claude accounts](#share-mcp-sign-ins-between-claude-accounts-optional)).
 
 ## Privacy and security
 

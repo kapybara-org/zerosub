@@ -21,7 +21,12 @@ export function rememberProviderEnvs(routed: Readonly<Record<string, Family>>, p
     const env = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as { env?: unknown }).env : undefined;
     const strings: Record<string, string> = {};
     if (routed[family] === family && env && typeof env === "object" && !Array.isArray(env)) {
-      for (const [key, value] of Object.entries(env)) if (typeof value === "string") strings[key] = value;
+      for (const [key, value] of Object.entries(env)) {
+        // A config folder of the entry's own is where its sessions' homes are made (see `ownClaudeMain`):
+        // never where ZeroSub's own calls for an account look.
+        if (family === "claude" && key === "CLAUDE_CONFIG_DIR") continue;
+        if (typeof value === "string") strings[key] = value;
+      }
     }
     envs.set(family, strings);
   }

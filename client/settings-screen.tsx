@@ -75,6 +75,13 @@ export function PreferencesScreen({ theme, host, onOpenAccounts }: PluginSurface
             disabled={settings.saving}
             onValueChange={(shareMcpSignIns) => save({ shareMcpSignIns })}
           />
+          <SettingsSwitch
+            label="Route Claude providers with their own config folder"
+            hint="Off unless you turn it on. A Claude provider whose only own setting is a CLAUDE_CONFIG_DIR (a folder with other MCP servers, say) uses your Claude accounts too: each account gets a home in that folder, with that folder's MCP servers, settings and history and the account's own sign-in. Off, such a provider runs on whatever its folder is signed in to. Not on macOS or Windows."
+            value={settings.values.routeClaudeConfigDirs}
+            disabled={settings.saving}
+            onValueChange={(routeClaudeConfigDirs) => save({ routeClaudeConfigDirs })}
+          />
         </SettingsCard>
       </SettingsSection>
       <SettingsSection title="Automatic switching">

@@ -20,6 +20,15 @@ export function homesDir(): string {
   return join(dataDir(), "homes");
 }
 
+/**
+ * Where added Claude accounts get homes in a provider entry's own Claude config folder (see
+ * `claudeMainHome`): one folder per such config folder, never in `homesDir()`, so none reads as a
+ * stray home there.
+ */
+export function mainsDir(): string {
+  return join(dataDir(), "mains");
+}
+
 /** The config directory the Claude CLI uses when `CLAUDE_CONFIG_DIR` is not set. */
 export function mainClaudeDir(): string {
   const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
