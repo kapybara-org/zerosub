@@ -1096,6 +1096,14 @@ export function shareClaudeSessions(home: string, share: boolean, wanted?: () =>
 
 // --------------------------------------------------------------------------- Claude config folders of their own
 
+/** The folder of `main`'s homes (see `claudeMainHome`). */
+function claudeMainFolder(main: string): string {
+  return join(mainsDir(), createHash("sha256").update(resolve(main)).digest("hex").slice(0, 16));
+}
+
+/** In each folder of `mainsDir()`: the config folder its homes are made in, as an absolute path. */
+const MAIN_MARKER = ".main";
+
 /**
  * Where an account's home in `main`, a provider entry's own Claude config folder, goes:
  * `mains/<hash of the folder>/<account id>` in ZeroSub's folder. The same folder always gets the
@@ -1103,88 +1111,28 @@ export function shareClaudeSessions(home: string, share: boolean, wanted?: () =>
  */
 export function claudeMainHome(main: string, accountId: string): string {
   if (!/^[\w-]+$/.test(accountId)) throw new Error(`${accountId} can't name a folder`);
-  return join(mainsDir(), createHash("sha256").update(resolve(main)).digest("hex").slice(0, 16), accountId);
+  return join(claudeMainFolder(main), accountId);
 }
 
-/** What an account's `.claude.json` says about who it is: kept the same in each of its homes. */
-const CLAUDE_IDENTITY_KEYS = ["oauthAccount", "primaryApiKey", "customApiKeyResponses"] as const;
-
 /**
- * Gives a home the account's identity in `.claude.json` from `from`, the account's own: its profile,
- * and the API keys it approved. Its caches stay its own.
+ * Gives a home the API keys the account approved (`customApiKeyResponses` in `.claude.json`), so a
+ * session on an API account doesn't stop to ask about its key. Who it's signed in as is the home's
+ * own: it signs in there itself (see `prepareClaudeMainHome`).
  */
-async function syncClaudeIdentity(home: string, from: string): Promise<void> {
+async function syncApprovedKeys(home: string, from: string): Promise<void> {
+  const key = "customApiKeyResponses";
   const source = await readJsonObject(from);
   const target = join(home, ".claude.json");
   const current = await readJsonObject(target);
-  if (!source || !current || CLAUDE_IDENTITY_KEYS.every((key) => sameJson(current[key], source[key]))) return;
+  if (!source || !current || sameJson(current[key], source[key])) return;
   await withClaudeConfigLock(target, async () => {
     const latest = await readJsonObject(target);
     if (!latest) return false;
     const next: Json = { ...latest };
-    for (const key of CLAUDE_IDENTITY_KEYS) {
-      if (key in source) next[key] = source[key];
-      else delete next[key];
-    }
+    if (key in source) next[key] = source[key];
+    else delete next[key];
     await writeJsonAtomically(target, next);
     return true;
-  });
-}
-
-/** A credential store as it is now: null when there's none, undefined when it doesn't read. */
-async function readCredentialStore(dir: string): Promise<Json | null | undefined> {
-  const file = join(dir, CLAUDE_CREDENTIALS);
-  if (!(await lstat(file).catch(() => null))) return null;
-  return (await readJsonObject(file)) ?? undefined;
-}
-
-/**
- * Rewrites `dir`'s credential store with what `edit` makes of it, under Claude Code's lock, reading
- * it again there. Nothing when it doesn't read, Claude Code is writing it now, or `edit` gives null.
- */
-async function editCredentialStore(dir: string, edit: (current: Json | null) => Json | null): Promise<void> {
-  const file = join(dir, CLAUDE_CREDENTIALS);
-  await withClaudeConfigLock(
-    join(dir, CLAUDE_STORAGE_LOCK),
-    async () => {
-      const current = await readCredentialStore(dir);
-      if (current === undefined) return false;
-      const next = edit(current);
-      if (!next) return false;
-      await writeJsonAtomically(await realpath(file).catch(() => file), next);
-      return true;
-    },
-    CLAUDE_STORAGE_STALE_MS,
-  );
-}
-
-/**
- * Keeps the account's Claude sign-in (`claudeAiOauth`) in `home`, its home in another config folder,
- * the same as in `store`, the credential store of the account's own home: a sign-in or refresh made
- * there is copied in, and a token Claude Code refreshed here (one that expires later, see
- * `fresherMcpOAuth`) goes back, so the account's other homes get it from there. A store signed out,
- * or gone, signs this home out too. Only the sign-in is copied: the store's `mcpOAuth` stays each
- * folder's own. Both sides are written under Claude Code's own lock.
- */
-async function syncClaudeLogin(home: string, store: string): Promise<void> {
-  if (resolve(store) === resolve(home)) return;
-  const source = await readCredentialStore(store);
-  if (source === undefined) return;
-  const login = source?.claudeAiOauth;
-  const own = (await readCredentialStore(home))?.claudeAiOauth;
-  if (holdsMcpToken(login) && fresherMcpOAuth(own, login)) {
-    await editCredentialStore(store, (current) =>
-      current && holdsMcpToken(current.claudeAiOauth) && fresherMcpOAuth(own, current.claudeAiOauth) ? { ...current, claudeAiOauth: own } : null,
-    );
-    return;
-  }
-  if (sameJson(login ?? null, own ?? null)) return;
-  await editCredentialStore(home, (current) => {
-    if (holdsMcpToken(login)) return { ...(current ?? {}), claudeAiOauth: login };
-    // A home without a store isn't given one only to say it's signed out.
-    if (!current || !("claudeAiOauth" in current)) return null;
-    const { claudeAiOauth: _, ...rest } = current;
-    return rest;
   });
 }
 
@@ -1193,32 +1141,44 @@ async function syncClaudeLogin(home: string, store: string): Promise<void> {
  * entry's own, and returns where it is. It's built the way the account's home in the CLI's folder is
  * (see `prepareClaudeHome`), with `main` in the CLI's folder's place: every entry but the private
  * ones linked into it, its `.claude.json` seeded and kept in step from `main`'s, its settings
- * generated from `main`'s, and MCP sign-ins shared with `main`'s store only. What makes it the
- * account comes from `accountHome`, the account's own home (null for the CLI login): its identity in
- * `.claude.json`, its overrides under this home's own, and its Claude sign-in (see
- * `syncClaudeLogin`), which is brought in step on every call, not only once the last sync is 30
- * seconds old. `wanted` as for `stillWanted`.
+ * generated from `main`'s, and MCP sign-ins shared with `main`'s store only. The account's overrides
+ * (its proxy, key or AWS Bedrock settings) come from `accountHome`, its own home (null for the CLI
+ * login), under the ones this home saved itself.
+ *
+ * Its Claude sign-in is its own, never a copy of the account's: Claude Code coordinates a token
+ * refresh only between processes that share the credential store (its `.storage-write.lock`), and
+ * keeps MCP servers' sign-ins in that same store, so copies would race each other to refresh and a
+ * shared store would mix `main`'s MCP sign-ins with every other folder's. A subscription account is
+ * signed in here once with `claude auth login` (see `Service.startLogin`), as the same account.
  */
 export function prepareClaudeMainHome(main: string, accountId: string, accountHome: string | null, wanted?: () => Promise<boolean>): Promise<string> {
   const home = claudeMainHome(main, accountId);
   return withHome(home, async () => {
     await stillWanted(wanted);
     const last = lastSync.get(home);
-    const due = !last || Date.now() - last >= SYNC_TTL_MS;
-    if (due) {
-      await mkdir(mainsDir(), { recursive: true, mode: 0o700 });
-      await syncOverlay(home, { main, shareDirs: CLAUDE_SHARED_DIRS, isPrivate: claudePrivate });
-      await syncClaudeGlobalConfig(home, join(main, ".claude.json"));
-      await syncClaudeSettings(home, { main, account: accountHome });
-    }
-    await syncClaudeIdentity(home, accountHome ? join(accountHome, ".claude.json") : mainClaudeGlobalConfig());
-    await syncClaudeLogin(home, accountHome ?? mainClaudeStorageDir());
-    if (due) {
-      await syncClaudeMcpOAuth(home, main).catch((error: unknown) => console.warn(`[ZeroSub] could not share MCP sign-ins with ${home}`, error instanceof Error ? error.message : error));
-      lastSync.set(home, Date.now());
-    }
+    if (last && Date.now() - last < SYNC_TTL_MS) return home;
+    const marker = join(claudeMainFolder(main), MAIN_MARKER);
+    await mkdir(claudeMainFolder(main), { recursive: true, mode: 0o700 });
+    if ((await readFile(marker, "utf8").catch(() => null)) !== resolve(main)) await writeFile(marker, resolve(main), { mode: 0o600 });
+    await syncOverlay(home, { main, shareDirs: CLAUDE_SHARED_DIRS, isPrivate: claudePrivate });
+    await syncClaudeGlobalConfig(home, join(main, ".claude.json"));
+    await syncClaudeSettings(home, { main, account: accountHome });
+    await syncApprovedKeys(home, accountHome ? join(accountHome, ".claude.json") : mainClaudeGlobalConfig());
+    await syncClaudeMcpOAuth(home, main).catch((error: unknown) => console.warn(`[ZeroSub] could not share MCP sign-ins with ${home}`, error instanceof Error ? error.message : error));
+    lastSync.set(home, Date.now());
     return home;
   });
+}
+
+/**
+ * Whether the account is signed in in its home in `main`: its credential store there holds a Claude
+ * sign-in with a token. Claude Code marks a sign-in whose refresh was refused by blanking its tokens
+ * (`accessToken` and `refreshToken` empty, `expiresAt` 0), which counts as not signed in here, and
+ * only here: it says nothing of the account's sign-in anywhere else.
+ */
+export async function claudeMainSignedIn(main: string, accountId: string): Promise<boolean> {
+  const store = await readJsonObject(join(claudeMainHome(main, accountId), CLAUDE_CREDENTIALS));
+  return holdsMcpToken(store?.claudeAiOauth);
 }
 
 /** Whether the account already has a home in `main` (see `claudeMainHome`). */
@@ -1226,16 +1186,30 @@ export async function hasClaudeMainHome(main: string, accountId: string): Promis
   return (await lstat(claudeMainHome(main, accountId)).catch(() => null))?.isDirectory() ?? false;
 }
 
+/** The config folders accounts have homes in (see `claudeMainHome`), as their folders in `mainsDir()` record them. */
+export async function claudeMainsOnDisk(): Promise<string[]> {
+  const mains: string[] = [];
+  for (const name of await readdir(mainsDir()).catch(() => [] as string[])) {
+    const main = await readFile(join(mainsDir(), name, MAIN_MARKER), "utf8").catch(() => null);
+    if (main && isAbsolute(main) && claudeMainFolder(main) === join(mainsDir(), name)) mains.push(main);
+  }
+  return mains;
+}
+
 /**
- * Deletes every home in other config folders (see `claudeMainHome`) of an account not in `keep`: one
- * removed, whose copy of its sign-in would otherwise stay behind. Their links go first, never followed.
+ * Deletes homes in other config folders (see `claudeMainHome`): those of an account not in
+ * `accounts` (one removed), and, given `mains`, every home in a folder not in it (no provider entry
+ * uses it any more) or in one whose folder doesn't record which it is. Their sign-ins go with them.
+ * Their links go first, never followed.
  */
-export async function pruneClaudeMainHomes(keep: ReadonlySet<string>): Promise<void> {
+export async function pruneClaudeMainHomes(accounts: ReadonlySet<string>, mains?: ReadonlySet<string>): Promise<void> {
   for (const name of await readdir(mainsDir()).catch(() => [] as string[])) {
     const folder = join(mainsDir(), name);
     if (!(await lstat(folder).catch(() => null))?.isDirectory()) continue;
+    const main = await readFile(join(folder, MAIN_MARKER), "utf8").catch(() => null);
+    const unused = mains !== undefined && (main === null || !mains.has(main));
     for (const accountId of await readdir(folder).catch(() => [] as string[])) {
-      if (keep.has(accountId)) continue;
+      if (accountId.startsWith(".") || (!unused && accounts.has(accountId))) continue;
       const home = join(folder, accountId);
       await withHome(home, async () => {
         if (!(await lstat(home).catch(() => null))?.isDirectory()) return;
@@ -1245,6 +1219,7 @@ export async function pruneClaudeMainHomes(keep: ReadonlySet<string>): Promise<v
         lastMcpKeys.delete(home);
       });
     }
+    if (unused) await rm(folder, { recursive: true, force: true });
   }
 }
 

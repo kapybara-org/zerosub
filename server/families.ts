@@ -1,8 +1,8 @@
-import { statSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { FAMILIES, type Family } from "../shared/model";
-import { mainClaudeDir } from "./paths";
+import { dataDir, mainClaudeDir } from "./paths";
 import { rememberProviderEnvs } from "./provider-env";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -84,21 +84,82 @@ export function bringsOwnAuth(family: Family, env: Record<string, unknown> | und
 }
 
 /**
+ * Whether Claude providers with a config folder of their own can be routed here: on Linux, where
+ * Claude Code keeps an account home's sign-in in a file in it. On macOS it's in the Keychain, and
+ * Windows is untested.
+ */
+export function claudeMainsSupported(): boolean {
+  return process.platform === "linux";
+}
+
+/** Account homes, as the service last saw them (see `setAccountHomes`): never a config folder of an entry's own. */
+let accountHomes: ReadonlySet<string> = new Set();
+/** Bumped when `accountHomes` changes, so `FamilyResolver` reads the config again. */
+let accountHomesVersion = 0;
+
+/** Tells which folders are accounts' homes (where each is now, and where it's moving): see `ownClaudeMain`. */
+export function setAccountHomes(homes: Iterable<string>): void {
+  const next = new Set([...homes].map((home) => resolve(home)));
+  if (next.size === accountHomes.size && [...next].every((home) => accountHomes.has(home))) return;
+  accountHomes = next;
+  accountHomesVersion += 1;
+}
+
+function realOrSame(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function isInside(path: string, folder: string): boolean {
+  const inside = relative(folder, path);
+  return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
+}
+
+/**
  * The Claude config folder a provider entry gives its sessions, when that's all it brings of its own
  * (see `OWN_AUTH_KEYS`): its `CLAUDE_CONFIG_DIR`, an absolute path to a folder that's there. With
- * `routeClaudeConfigDirs` on, ZeroSub routes such an entry over the same accounts as the CLI's, each account
- * running from a home of its own in that folder (see `prepareClaudeMainHome`), so the entry keeps
- * its MCP servers, settings and history. Null for anything else, and on macOS and Windows, where
- * Claude Code keeps a sign-in in the Keychain or Credential Manager rather than in the folder.
+ * `routeClaudeConfigDirs` on, ZeroSub routes such an entry over the same accounts as the CLI's, each
+ * account running from a home of its own in that folder (see `prepareClaudeMainHome`), so the entry
+ * keeps its MCP servers, settings and history.
+ *
+ * Never a folder that is an account's home, or holds ZeroSub's `settings.account.json` (which every
+ * account home of its own gets), or anything in ZeroSub's own folder: an entry pointing there pins
+ * that account, and is left as configured. Nor one whose `settings.json` signs in another way (one
+ * of `OWN_AUTH_KEYS` in its `env`, or an `apiKeyHelper`), or doesn't read. Null for all of these, and
+ * off Linux (see `claudeMainsSupported`).
  */
 export function ownClaudeMain(entry: Record<string, unknown> | undefined): string | null {
-  if (process.platform === "darwin" || process.platform === "win32") return null;
+  if (!claudeMainsSupported()) return null;
   const env = asRecord(entry?.env);
   const dir = env?.CLAUDE_CONFIG_DIR;
   if (typeof dir !== "string" || !isAbsolute(dir.trim())) return null;
-  if (OWN_AUTH_KEYS.claude.some((key) => key !== "CLAUDE_CONFIG_DIR" && typeof env?.[key] === "string" && env[key] !== "")) return null;
+  if (signsInOtherwise(env)) return null;
   const path = resolve(dir.trim());
-  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ? path : null;
+  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return null;
+  const real = realOrSame(path);
+  const ours = [dataDir(), realOrSame(dataDir())];
+  if ([path, real].some((candidate) => accountHomes.has(candidate) || ours.some((folder) => isInside(candidate, folder)))) return null;
+  if ([...accountHomes].some((home) => realOrSame(home) === real)) return null;
+  if (existsSync(join(path, "settings.account.json"))) return null;
+  const settingsFile = join(path, "settings.json");
+  if (existsSync(settingsFile)) {
+    let settings: Record<string, unknown> | undefined;
+    try {
+      settings = asRecord(JSON.parse(readFileSync(settingsFile, "utf8")));
+    } catch {
+      return null;
+    }
+    if (!settings || "apiKeyHelper" in settings || signsInOtherwise(asRecord(settings.env))) return null;
+  }
+  return path;
+}
+
+/** Whether `env` holds a Claude credential setting other than a config folder (see `OWN_AUTH_KEYS`). */
+function signsInOtherwise(env: Record<string, unknown> | undefined): boolean {
+  return OWN_AUTH_KEYS.claude.some((key) => key !== "CLAUDE_CONFIG_DIR" && typeof env?.[key] === "string" && env[key] !== "");
 }
 
 /** Whether ZeroSub leaves an entry of `family` as configured: it brings its own credentials (see `OWN_AUTH_KEYS`). */
@@ -211,8 +272,8 @@ export function claudeMainsFromConfig(providers: Record<string, unknown> | undef
 
 /** The `routeClaudeConfigDirs` preference; off until the service reads the preferences. */
 let claudeMains = false;
-/** What `claudeMainsFromConfig` said at the last `FamilyResolver.resolve`. */
-let mains: Record<string, string> = {};
+/** What `claudeMainsFromConfig` said at the last `FamilyResolver.resolve` that read the config. */
+let mains: Record<string, string> | null = null;
 
 /** Sets the `routeClaudeConfigDirs` preference (see `ownClaudeMain`); a change is read at the next `resolve`. */
 export function setClaudeMains(on: boolean): void {
@@ -221,22 +282,26 @@ export function setClaudeMains(on: boolean): void {
 
 /** The config folder of its own `provider` runs Claude in (see `claudeMainsFromConfig`), as last resolved. */
 export function claudeMainOf(provider: string): string | null {
-  return mains[provider] ?? null;
+  return mains?.[provider] ?? null;
 }
 
-/** Every config folder of its own a provider entry runs Claude in, as last resolved. */
-export function claudeMainDirs(): string[] {
-  return [...new Set(Object.values(mains))];
+/**
+ * Every config folder of its own a provider entry runs Claude in, as last resolved; null until the
+ * config has been read, so nothing is taken to be unused before then.
+ */
+export function claudeMainDirs(): string[] | null {
+  return mains && [...new Set(Object.values(mains))];
 }
 
 const CACHE_MS = 30_000;
 
 /** Reads provider profiles from the daemon config, cached briefly because session opens are hot. */
 export class FamilyResolver {
-  private cache: { at: number; value: Record<string, Family>; claudeMains: boolean } | null = null;
+  private cache: { at: number; value: Record<string, Family>; claudeMains: boolean; homes: number } | null = null;
 
   async resolve(paseo: PaseoApi): Promise<Record<string, Family>> {
-    if (this.cache && this.cache.claudeMains === claudeMains && Date.now() - this.cache.at < CACHE_MS) return this.cache.value;
+    const fresh = this.cache && this.cache.claudeMains === claudeMains && this.cache.homes === accountHomesVersion;
+    if (this.cache && fresh && Date.now() - this.cache.at < CACHE_MS) return this.cache.value;
     let value: Record<string, Family>;
     try {
       const { config } = await paseo.config.get();
@@ -248,7 +313,7 @@ export class FamilyResolver {
       console.warn("[ZeroSub] could not read provider config; using built-in providers only", describe(error));
       value = Object.fromEntries(BUILT_IN.map((family) => [family, family]));
     }
-    this.cache = { at: Date.now(), value, claudeMains };
+    this.cache = { at: Date.now(), value, claudeMains, homes: accountHomesVersion };
     return value;
   }
 }

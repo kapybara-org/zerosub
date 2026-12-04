@@ -57,7 +57,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
-import { FamilyResolver, claudeMainDirs, claudeMainOf, setClaudeMains } from "./families";
+import { FamilyResolver, claudeMainDirs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
 import {
@@ -92,7 +92,7 @@ import { CodexContinuations, MESSAGE_PREFIX, UnresolvableEpochError, fitInstruct
 import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY, canUseCodexFast, codexFastChoice, standardSpeed, syncCodexSpeed, type CodexSpeedCatalog, type CodexSpeedHandle, type CodexSpeedState } from "./codex-fast";
 import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
-import { PI_ACCOUNT_FILE, codexSessionsShared, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
+import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainSignedIn, claudeMainsOnDisk, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
 import { Mutex } from "./json-file";
 import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
@@ -240,6 +240,8 @@ interface LoginSession {
   finishedAt: number | null;
   /** The account is being written to the registry: its home is in use for as long as that takes. */
   saving: boolean;
+  /** Signing the account in in its home in this config folder of an entry's own (see `startLogin`). */
+  scope?: string;
 }
 
 /** A move of an account's home under way; once `committed`, the account uses `to`. */
@@ -576,6 +578,13 @@ export class Service {
   private readonly identityCheckedAt = new Map<string, number>();
   private readonly availability = new Map<Family, { ok: boolean; detail: string | null; at: number }>();
   private readonly logins = new Map<string, LoginSession>();
+  /**
+   * By config folder of a provider entry's own (see `claudeMainOf`): the subscription accounts not
+   * signed in in their home there, which routing takes as signed out for that entry's agents only.
+   */
+  private readonly scopeSignedOut = new Map<string, Set<string>>();
+  /** The config folder of its own each agent's provider entry runs Claude in, as its session last opened. */
+  private readonly agentMains = new Map<string, string>();
   private readonly loginLocks: Record<Family, Mutex> = { claude: new Mutex(), codex: new Mutex(), pi: new Mutex(), grok: new Mutex(), cursor: new Mutex(), antigravity: new Mutex() };
   /** Homes of API accounts being set up, which cleanup must leave alone. */
   private readonly creatingHomes = new Set<string>();
@@ -843,16 +852,56 @@ export class Service {
    */
   private async syncClaudeMainHomes(): Promise<void> {
     const state = await this.store.read();
+    this.noteAccountHomes(state);
     const claude = state.accounts.filter((account) => account.family === "claude");
-    await pruneClaudeMainHomes(new Set(claude.map((account) => account.id)));
-    for (const main of claudeMainDirs()) {
+    // Folders no entry uses any more only go once the config has been read with the preference on:
+    // turned off, or before the config is first read, every home and its sign-in stays.
+    const configured = claudeMainDirs();
+    await pruneClaudeMainHomes(new Set(claude.map((account) => account.id)), this.prefs.routeClaudeConfigDirs && configured ? new Set(configured) : undefined);
+    for (const main of await claudeMainsOnDisk()) {
       for (const account of claude) {
         if (this.moving.has(account.id) || !(await hasClaudeMainHome(main, account.id))) continue;
         await prepareClaudeMainHome(main, account.id, this.homeNow(account), this.stillHas(account)).catch((error: unknown) =>
           log(`could not refresh the home of ${account.label} in ${main}`, error),
         );
       }
+      await this.checkScopeSignIns(main, state);
     }
+  }
+
+  /** Tells `FamilyResolver` which folders are accounts' homes, so none is taken for a config folder of an entry's own. */
+  private noteAccountHomes(state: StoredState): void {
+    const homes: string[] = [];
+    for (const account of state.accounts) {
+      if (account.home) homes.push(account.home);
+      const now = this.homeNow(account);
+      if (now) homes.push(now);
+    }
+    for (const move of Object.values(state.moves)) homes.push(move.from, move.to);
+    setAccountHomes(homes);
+  }
+
+  /**
+   * Reads which subscription accounts aren't signed in in their home in `main` (see
+   * `scopeSignedOut`). An API or AWS Bedrock account needs no sign-in there.
+   */
+  private async checkScopeSignIns(main: string, state: StoredState): Promise<Set<string>> {
+    const out = new Set<string>();
+    for (const account of state.accounts) {
+      if (account.family === "claude" && account.auth !== "api" && !(await claudeMainSignedIn(main, account.id))) out.add(account.id);
+    }
+    this.scopeSignedOut.set(main, out);
+    return out;
+  }
+
+  /**
+   * `state` as routing sees it for an agent of an entry with a config folder of its own: an account
+   * not signed in in that folder reads as signed out, for this agent only.
+   */
+  private scopedState(state: StoredState, main: string | null | undefined): StoredState {
+    const out = main ? this.scopeSignedOut.get(main) : undefined;
+    if (!out || out.size === 0) return state;
+    return { ...state, accounts: state.accounts.map((account) => (out.has(account.id) ? { ...account, signedIn: false } : account)) };
   }
 
   private async refreshIdentity(accountId: string, livePlan = false): Promise<void> {
@@ -1478,6 +1527,7 @@ export class Service {
     abandoned?: AbortSignal,
   ): Promise<PluginSessionOpenRequest | undefined> {
     this.attach(context.paseo);
+    this.noteAccountHomes(await this.store.read());
     const family = (await this.families.resolve(context.paseo))[request.provider];
     if (!family) return undefined;
     // A family known not to work here (Cursor off Linux, with a registry made on Linux, say) gives an
@@ -1497,7 +1547,16 @@ export class Service {
     const reload = interactive ? this.reloads.get(request.agentId) : undefined;
     if (reload) reload.opens += 1;
     const ownReload = reload?.opens === 1;
-    const state = await this.store.read();
+    // An entry with a Claude config folder of its own runs each account from its home there, which
+    // has a sign-in of its own: an account not signed in there can't take this agent.
+    const main = family === "claude" ? claudeMainOf(request.provider) : null;
+    if (main) {
+      this.agentMains.set(request.agentId, main);
+      await this.checkScopeSignIns(main, await this.store.read());
+    } else {
+      this.agentMains.delete(request.agentId);
+    }
+    const state = this.scopedState(await this.store.read(), main);
     // Paseo's session_open says nothing of the model, so ask once; `routeFor` reads the same value.
     await withTimeout(this.modelOf(context.paseo, request.agentId), 3_000);
     const input: RouteInput = {
@@ -1531,6 +1590,11 @@ export class Service {
       }
     }
     if (!first) return undefined;
+    if (main && !first.account.signedIn) {
+      // Every account is out for this entry: its agent runs on whatever its folder is signed in to.
+      console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: no account is signed in in ${shownPath(main)}`);
+      return undefined;
+    }
     if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, "new agent");
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
@@ -1557,7 +1621,7 @@ export class Service {
         // The pick is claimed here, with the binding it brings, so only one session gets it: one that
         // finds it taken or changed since it decided decides again on what's there now.
         if (decision.nextPick && !samePick(draft.nextAgent[family], decision.nextPick)) {
-          decision = chooseAccount(draft, input) ?? { ...first, nextPick: undefined };
+          decision = chooseAccount(this.scopedState(draft, main), input) ?? { ...first, nextPick: undefined };
         }
         if (decision.nextPick) draft.nextAgent[family] = null;
         const { bind } = decision;
@@ -1601,10 +1665,8 @@ export class Service {
     const home = this.homeNow(account);
     const session = typeof request.cwd === "string" && request.cwd ? { cwd: request.cwd } : undefined;
     const patch = await adapter.env(home, session);
-    // An entry with a Claude config folder of its own runs the account from its home in that folder.
     // One that can't be made throws, as a missing Bedrock setting does: the session isn't opened on
     // whatever that folder itself is signed in to.
-    const main = family === "claude" ? claudeMainOf(request.provider) : null;
     if (main) {
       const own = await prepareClaudeMainHome(main, account.id, home, this.stillHas(account));
       patch.CLAUDE_CONFIG_DIR = own;
@@ -3731,7 +3793,7 @@ export class Service {
    */
   private routeFor(state: StoredState, agentId: string, family: Family, current?: string, paid = this.paidFor(family, agentId)): RouteDecision | null {
     const now = Date.now();
-    return chooseAccount(state, {
+    return chooseAccount(this.scopedState(state, this.agentMains.get(agentId)), {
       agentId,
       family,
       reason: "refresh",
@@ -4487,6 +4549,15 @@ export class Service {
       state.accounts.filter((other) => other.family === family && other.kind === "managed" && proxies.get(other.id)?.own === null).map((other) => other.label);
     const homesNow = (family: PlacedFamily) => homesDirFor(family, state[HOMES_KEY[family]]);
     const due = new Set((await this.dueMoves(state)).map((account) => account.id));
+    // Each Claude account's homes in the config folders of entries ZeroSub routes (see `claudeMainOf`).
+    const scopeHomes = new Map<string, NonNullable<AccountView["scopeHomes"]>>();
+    for (const main of this.prefs.routeClaudeConfigDirs ? (claudeMainDirs() ?? []) : []) {
+      const out = await this.checkScopeSignIns(main, state);
+      for (const account of state.accounts) {
+        if (account.family !== "claude" || account.auth === "api") continue;
+        scopeHomes.set(account.id, [...(scopeHomes.get(account.id) ?? []), { folder: main, signedIn: !out.has(account.id) }]);
+      }
+    }
     const moving = (account: StoredAccount): AccountView["moving"] => {
       const move = state.moves[account.id];
       if (!move && !due.has(account.id)) return null;
@@ -4526,6 +4597,7 @@ export class Service {
         usage: this.usage.get(account.id) ?? null,
         agentCount: counts.get(account.id) ?? 0,
         home: account.home,
+        ...(scopeHomes.has(account.id) ? { scopeHomes: scopeHomes.get(account.id) } : {}),
         auth: account.auth,
         api: apiView(apis.get(account.id)),
         // Azure and Bedrock accounts have forms of their own (see `azure`, `bedrock`).
@@ -4558,6 +4630,7 @@ export class Service {
       providers: families,
       canReopen,
       browserSignIn: this.browserSignIn,
+      claudeConfigDirs: claudeMainsSupported(),
       showComposerPill: this.prefs.showComposerPill,
       keepComposerPill: this.prefs.keepComposerPill,
       openCodeAvailable: await this.openCodeAvailable(paseo),
@@ -6396,11 +6469,17 @@ export class Service {
 
   // ------------------------------------------------------------------ RPC: sign-in
 
-  startLogin(family: Family, method: LoginMethod, accountId?: string, proxy?: string, shareSessions?: boolean): Promise<LoginView> {
-    return this.loginLocks[family].run(() => this.beginLogin(family, method, accountId, proxy, shareSessions));
+  /**
+   * Starts a sign-in: a new account's, or an existing one's again. With `scope`, a config folder a
+   * provider entry runs Claude in (see `claudeMainOf`), it signs the existing Claude account in in its
+   * home there instead, a sign-in of that home's own that has to be the same account (see
+   * `prepareClaudeMainHome`).
+   */
+  startLogin(family: Family, method: LoginMethod, accountId?: string, proxy?: string, shareSessions?: boolean, scope?: string): Promise<LoginView> {
+    return this.loginLocks[family].run(() => this.beginLogin(family, method, accountId, proxy, shareSessions, scope));
   }
 
-  private async beginLogin(family: Family, method: LoginMethod, accountId?: string, proxyInput?: string, shareSessions?: boolean): Promise<LoginView> {
+  private async beginLogin(family: Family, method: LoginMethod, accountId?: string, proxyInput?: string, shareSessions?: boolean, scope?: string): Promise<LoginView> {
     // Pi's added accounts are API keys, and its own login signs in inside Pi.
     if (family === "pi") throw new Error("Pi accounts use an Anthropic API key: add one with Add account, or change its key from its card. Sign Pi's own login in with /login inside Pi.");
     let availability = this.availability.get(family);
@@ -6418,6 +6497,12 @@ export class Service {
     if (accountId && (!existing || existing.family !== family)) throw new Error("That account no longer exists.");
     if (existing && isBedrockAccount(existing)) throw new Error(`${existing.label} uses AWS credentials. Change them from its card instead.`);
     if (existing?.auth === "api") throw new Error(`${existing.label} uses an API key. Change the key from its card instead.`);
+    const main = scope === undefined ? null : resolve(scope);
+    if (main !== null) {
+      if (family !== "claude" || !existing) throw new Error("Only an existing Claude account signs in for a provider's own config folder.");
+      if (!existing.identity) throw new Error(`ZeroSub doesn't know who ${existing.label} is signed in as yet. Refresh it, then try again.`);
+      if (!(claudeMainDirs() ?? []).includes(main)) throw new Error(`No Claude provider routed by ZeroSub uses ${shownPath(main)} as its config folder.`);
+    }
     // The CLI would sign in into the folder the account is leaving, and the sign-in go with it.
     if (existing && (this.moving.has(existing.id) || state.moves[existing.id])) {
       throw new Error(`${existing.label}'s folder is being moved. Sign it in again once that's done (its card says when).`);
@@ -6430,7 +6515,12 @@ export class Service {
     this.canShareSessions(family, share);
 
     const id = randomBytes(6).toString("hex");
-    const home = existing ? existing.home : join(homesDir(), `${family}-${id}`);
+    const home =
+      main !== null && existing
+        ? await prepareClaudeMainHome(main, existing.id, this.homeNow(existing), this.stillHas(existing))
+        : existing
+          ? existing.home
+          : join(homesDir(), `${family}-${id}`);
     const session: LoginSession = {
       id,
       family,
@@ -6439,11 +6529,13 @@ export class Service {
       handle: null,
       finishedAt: null,
       saving: false,
+      ...(main !== null ? { scope: main } : {}),
       view: {
         id,
         family,
         method,
         accountId: existing?.id ?? null,
+        ...(main !== null ? { scope: main } : {}),
         step: "starting",
         url: null,
         codeUrl: null,
@@ -6462,7 +6554,7 @@ export class Service {
         });
       }
       if (home && proxy) await this.adapters[family].setProxy?.(home, proxy);
-      if (home) await this.adapters[family].prepareHome(home, existing ? this.stillHas(existing) : undefined);
+      if (home && main === null) await this.adapters[family].prepareHome(home, existing ? this.stillHas(existing) : undefined);
       // Shared before the CLI starts, as the proxy is; an abandoned sign-in's home goes with its link.
       if (home && share) await this.adapters[family].shareSessions?.(home, true);
       const handle = await this.adapters[family].login(home, method);
@@ -6516,6 +6608,7 @@ export class Service {
     const state = await this.store.read();
     const existing = findAccount(state, session.accountId);
     if (session.accountId && !existing) return this.failLogin(session, REMOVED_WHILE_SIGNING_IN);
+    if (session.scope && existing) return this.finishScopeLogin(session, existing, identity);
     if (existing?.kind === "managed" && existing.identity && identity.identity && !sameAccountIdentity(session.family, existing, identity)) {
       // Signing an account back in must not quietly turn it into a different login.
       if (session.home) await adapter.logout(session.home).catch(() => undefined);
@@ -6594,6 +6687,25 @@ export class Service {
     session.view = { ...session.view, step: "done", accountId, message: null };
     void this.placeHomes().catch((error: unknown) => log("moving accounts' homes failed", error));
     if (accountId) void this.refreshUsage(accountId, true).catch(() => undefined);
+  }
+
+  /**
+   * Ends a sign-in of an account in its home in a config folder of an entry's own: kept only when it
+   * is the same account, as `sameAccountIdentity` tells, and signed out there again otherwise. Nothing
+   * about the account itself changes.
+   */
+  private async finishScopeLogin(session: LoginSession, account: StoredAccount, identity: Identity): Promise<void> {
+    const adapter = this.adapters.claude;
+    if (!identity.identity || !sameAccountIdentity("claude", account, identity)) {
+      if (session.home) await adapter.logout(session.home).catch(() => undefined);
+      const expected = account.email ?? account.label;
+      return this.failLogin(session, `You signed in as ${identity.email ?? "another account"}, but this is ${expected}. Sign in as ${expected}.`);
+    }
+    if (session.finishedAt) return;
+    session.finishedAt = Date.now();
+    if (session.scope) await this.checkScopeSignIns(session.scope, await this.store.read());
+    session.view = { ...session.view, step: "done", message: null };
+    console.log(`[ZeroSub] ${account.label} signed in for ${session.scope}`);
   }
 
   private failLogin(session: LoginSession, message: string): void {

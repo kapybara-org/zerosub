@@ -416,6 +416,13 @@ export const AccountViewSchema = z.object({
   usage: UsageSchema.nullable(),
   agentCount: z.number(),
   home: z.string().nullable(),
+  /**
+   * A Claude account's homes in the config folders of Claude providers ZeroSub routes that have one
+   * of their own (`routeClaudeConfigDirs`, Linux only): `folder` is the provider's `CLAUDE_CONFIG_DIR`.
+   * A subscription account signs in in each once (`zerosub.login.start` with `scope`); until then
+   * those providers' agents don't use it. Missing for other accounts and from older servers.
+   */
+  scopeHomes: z.array(z.object({ folder: z.string(), signedIn: z.boolean() })).optional(),
   auth: AuthKindSchema.default("subscription"),
   /** An added Pi account's key (reduced to a hint) and base URL, and Pi's own login's while it keeps an Anthropic key. */
   api: ApiSummarySchema.nullable().default(null),
@@ -532,6 +539,8 @@ export const LoginViewSchema = z.object({
   method: LoginMethodSchema,
   /** Set once the account exists (immediately when signing an existing account back in). */
   accountId: z.string().nullable(),
+  /** Signing a Claude account in for this config folder of a provider's own (see `AccountView.scopeHomes`). */
+  scope: z.string().optional(),
   step: LoginStepSchema,
   /** Link that completes by itself (browser callback) or the device-code page. */
   url: z.string().nullable(),
@@ -582,6 +591,8 @@ export const StateViewSchema = z.object({
    * and daemons started over SSH, where only the code sign-in works.
    */
   browserSignIn: z.boolean().default(true),
+  /** Claude providers with a config folder of their own can be routed here (`routeClaudeConfigDirs`): Linux only. */
+  claudeConfigDirs: z.boolean().optional(),
   /** Directory with a `claude-<account>.sh` script per added Claude account, to put on `PATH`. */
   launchers: z.string().nullable().default(null),
   /** Directory with a `pi-<account>.sh` script per added Pi account, to put on `PATH`. */
