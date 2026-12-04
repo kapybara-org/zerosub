@@ -11,10 +11,13 @@ import { Text } from "react-native";
 import { DEFAULT_CONTINUE_PROMPT, preferences, type Preferences } from "../shared/preferences";
 import { ComposerPillRows } from "./composer-settings";
 import { ForkDestinationRows, OpenCodeForkRows } from "./fork-settings";
+import { useStore, type ZeroSubStore } from "./store";
 
 /** Settings → Plugins → zerosub. Accounts themselves live in the sidebar surface. */
-export function PreferencesScreen({ theme, host, onOpenAccounts }: PluginSurfaceProps & { onOpenAccounts(): void }) {
+export function PreferencesScreen({ theme, host, store, onOpenAccounts }: PluginSurfaceProps & { store: ZeroSubStore; onOpenAccounts(): void }) {
   const settings = useSettings(preferences);
+  // Only offered where the host can do it (Linux), as its state says.
+  const claudeConfigDirs = useStore(store).state?.claudeConfigDirs === true;
   const multiHost = useHosts().length > 1;
   // What's typed into the follow-up box, over which saved message. The box only takes its text when
   // it's made, so it's made again once the saved one changes (restored, say, or on another device).
@@ -75,6 +78,15 @@ export function PreferencesScreen({ theme, host, onOpenAccounts }: PluginSurface
             disabled={settings.saving}
             onValueChange={(shareMcpSignIns) => save({ shareMcpSignIns })}
           />
+          {claudeConfigDirs ? (
+            <SettingsSwitch
+              label="Route Claude providers with their own config folder"
+              hint="Off unless you turn it on. A Claude provider whose only own setting is a CLAUDE_CONFIG_DIR (a folder with other MCP servers, say) uses your Claude accounts too: each account gets a home in that folder, with that folder's MCP servers, settings and history, and is signed in there once from its card. Off, such a provider runs on whatever its folder is signed in to."
+              value={settings.values.routeClaudeConfigDirs}
+              disabled={settings.saving}
+              onValueChange={(routeClaudeConfigDirs) => save({ routeClaudeConfigDirs })}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
       <SettingsSection title="Automatic switching">

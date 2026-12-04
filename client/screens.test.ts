@@ -142,7 +142,8 @@ describe("the preferences screen", () => {
       reset: vi.fn(async () => false),
     };
     paseo.settings = settings;
-    const draw = mount(PreferencesScreen, { theme, host: { label: "This Mac" }, onOpenAccounts: () => undefined } as never);
+    const store = { subscribe: () => () => undefined, getSnapshot: () => ({ state: null }) };
+    const draw = mount(PreferencesScreen, { theme, host: { label: "This Mac" }, store, onOpenAccounts: () => undefined } as never);
     // The box is uncontrolled, as Paseo's is: it shows the text it was mounted with, then what's typed.
     // A new key from one render to the next makes a new box, even a key it had before, and so does a
     // render without the box.

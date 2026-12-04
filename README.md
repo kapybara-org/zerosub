@@ -126,8 +126,27 @@ Off by default. Claude Code keeps MCP servers' OAuth sign-ins (Linear, Notion, â
 - A server it just brought in is dropped from that account's `mcp-needs-auth-cache.json`, so a new session uses it at once. A session already open may need `/mcp` to reconnect.
 - Signing out of a server on one account signs every account out of it. Claude Code revokes the tokens with the server, and they're the same tokens on every account; sign in again on any account and the new sign-in reaches the others. Signing in to a server again on one account revokes the old tokens too, so the other accounts can't use the server until the new sign-in reaches them.
 - Accounts holding the same token tend to refresh it together, near its expiry. With a server that replaces its refresh token on every refresh, one of them can be left with a spent token and need `/mcp` again; a server that treats a reused refresh token as stolen may sign every account out of it.
+- An account's home in a provider's own config folder (see [Claude providers with their own config folder](#claude-providers-with-their-own-config-folder-optional-linux)) shares them with that folder instead of your CLI login, and never with another folder.
 - Turned off, nothing more is copied, and sign-ins already copied stay where they are.
 - Not on macOS, where Claude Code keeps these sign-ins in each account's Keychain entry, nor on Windows where it uses Credential Manager: only a `.credentials.json` file is read or written.
+
+### Claude providers with their own config folder (optional, Linux)
+
+Off by default. A Paseo provider for Claude that sets its own `CLAUDE_CONFIG_DIR` (a folder per client with its own MCP servers, `CLAUDE.md` and settings, say) is left as configured: its agents run on whatever that folder is signed in to, and never switch accounts. Turn on **Route Claude providers with their own config folder** and they use your Claude accounts like any other Claude agent: the same default, the same switching at a limit, each agent on its own account. That goes for a custom provider that extends `claude` and for the built-in `claude` entry itself when its `env` sets the folder.
+
+```json
+"claude-client-a": { "extends": "claude", "env": { "CLAUDE_CONFIG_DIR": "/home/me/clients/a/claude" } }
+```
+
+- It covers a provider whose `CLAUDE_CONFIG_DIR` is an absolute path to a folder that's there and that nothing else signs in: neither the provider's `env` nor the folder's own `settings.json` (its `env`, or an `apiKeyHelper`) sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN` or the Bedrock, Vertex and Foundry switches. A folder that is an account's home (wherever it's kept, or one with ZeroSub's `settings.account.json` in it), or anything in `$PASEO_HOME/zerosub`, never counts: a provider pointing there pins that account, and is left as configured. So is every provider that doesn't qualify. One whose folder is your CLI login's is routed as `claude` is.
+- Each account (your CLI login too) gets a home in that folder's place under `$PASEO_HOME/zerosub/mains/<hash of the folder>/<account>`, made the way its home under `homes/` is from `~/.claude`: everything that isn't the account's own links into the provider's folder, so agents there keep its MCP servers, skills, `CLAUDE.md` and history. Its `settings.json` is made from the folder's, with the account's own settings (its proxy, key or AWS Bedrock settings) and then what that home saved itself on top, and its `.claude.json` is seeded and kept in step from the folder's.
+- **Each of those homes signs in by itself, once.** A subscription account's card lists the folders with whether it's signed in there, and **Sign in for this folder** runs `claude auth login` in its home there; the sign-in has to be the same account, or it's signed out there again and refused. Until then that provider's agents don't use the account, as if it were signed out for them only; with no account signed in there they run on whatever the folder is signed in to. API key and AWS Bedrock accounts need no sign-in there.
+- Why not share the account's sign-in: Claude Code keeps MCP servers' sign-ins (`mcpOAuth`) in the same `.credentials.json`, keyed by server name and URL, so folders with the same servers signed in through different OAuth clients would overwrite each other's. And Claude Code only coordinates a token refresh between processes sharing one credential store, so copies of one would race each other to refresh it. A home of its own keeps both straight: MCP sign-ins stay each folder's own, and with [Share MCP sign-ins between Claude accounts](#share-mcp-sign-ins-between-claude-accounts-optional) on they're shared between a folder and its own homes only, never with another folder or `~/.claude`.
+- A sign-in that stops working in one folder (Claude Code blanks its tokens when a refresh is refused) only needs signing in again there; it says nothing of the account anywhere else. That folder's agents fail over to an account still signed in there, as they would off a signed-out account.
+- Usage, limits and the account's card stay the account's: a limit an agent hits in any folder counts for the account everywhere.
+- Removing an account deletes its homes in these folders, signing each out first (`claude auth logout`) so the sign-in is revoked, not just forgotten. A folder no provider uses any more goes the same way with its homes, once it's gone from disk or has been unused for 7 days: a provider renamed, or a `settings.json` read half written, doesn't cost its sign-ins. Turned off, or before the config is first read with it on, those providers are left as configured and every home stays.
+- Linux only, and the switch only shows there: on macOS Claude Code keeps a sign-in in the Keychain, and Windows is untested.
+- Another plugin or script can list these homes and start their sign-ins (see [Plugin contracts](#the-zerosubstate-rpc-read-only)).
 
 ### Banked resets
 
@@ -386,7 +405,7 @@ Sign-in runs the official CLIs:
 - Grok: `grok login --oauth`, or `grok login --device-auth` for the code.
 - Cursor: `cursor-agent login`.
 
-ZeroSub never implements OAuth itself and never copies an account's own sign-in to another. The one thing it can carry between accounts, if you turn it on, is MCP servers' OAuth sign-ins (see [Share MCP sign-ins between Claude accounts](#share-mcp-sign-ins-between-claude-accounts-optional)).
+ZeroSub never implements OAuth itself and never copies an account's own sign-in to another, nor between an account's homes in other config folders, which each sign in by themselves (see [Claude providers with their own config folder](#claude-providers-with-their-own-config-folder-optional-linux)). The one thing it can carry between accounts, if you turn it on, is MCP servers' OAuth sign-ins (see [Share MCP sign-ins between Claude accounts](#share-mcp-sign-ins-between-claude-accounts-optional)).
 
 ## Privacy and security
 
@@ -438,6 +457,7 @@ Each `accounts[]` entry exposes these stable fields.
 | `family` | Provider family, such as `claude` or `codex`. |
 | `status` | The server reports `ready`, `signed_out`, `limited` or `disabled`. A signed-out account reports `signed_out` even when disabled. A provider limit or a quota ceiling can make an account `limited`. |
 | `limitedUntil` | ISO 8601 timestamp when the limit lifts, or `null` when there is no known limit end. |
+| `scopeHomes` | Claude accounts only, with **Route Claude providers with their own config folder** on: one `{ folder, signedIn }` per config folder of a provider's own that ZeroSub routes, `folder` being its `CLAUDE_CONFIG_DIR`. `signedIn: false` means that provider's agents don't use the account until it's signed in there. Missing otherwise and from older servers. |
 | `usage` | Latest reading, or `null` when unavailable. Each `usage.windows[]` entry has an `id` (a stable key such as `five_hour`), a display `label`, `usedPercent` (100 means full), and `resetsAt` (an ISO 8601 timestamp or `null` when unknown). |
 
 Each `agents[]` entry exposes these stable fields.
@@ -451,6 +471,12 @@ Each `agents[]` entry exposes these stable fields.
 | `movable` | True if the provider supports moving a conversation in place or the agent has no history yet. |
 
 On Paseo 0.16 and later, pass `metadata: {"zerosub.account": id}` at agent creation to request a starting account. ZeroSub reads the choice at creation and applies it if the account can take the agent.
+
+To sign an account in for one of those folders, call `zerosub.login.start` with the account and the folder, then follow the returned sign-in (its `url` or `codeUrl`, `zerosub.login.code` for a pasted code) until `zerosub.state` lists it under `logins` with `step: "done"` or `"failed"`. It fails when the sign-in is another account, and that sign-in is undone.
+
+```json
+{ "family": "claude", "accountId": "claude-work", "method": "code", "scope": "/home/me/clients/a/claude" }
+```
 
 Consumers accept unknown `family` values and missing optional fields. The version increases only when a stable field is renamed, removed, or changes meaning.
 

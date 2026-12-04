@@ -23,6 +23,7 @@ export function AddAccountModal({
   store,
   family,
   accountId,
+  scope,
   onClose,
 }: {
   theme: Theme;
@@ -33,6 +34,8 @@ export function AddAccountModal({
   store: ZeroSubStore;
   family: Family;
   accountId?: string;
+  /** With `accountId`: sign that Claude account in in its home in this provider's own config folder. */
+  scope?: string;
   onClose(): void;
 }) {
   const text = useText(theme);
@@ -76,6 +79,7 @@ export function AddAccountModal({
           method: next,
           proxy: askProxy && proxy.trim() ? proxy.trim() : undefined,
           shareSessions: askProxy && shareSessions ? true : undefined,
+          scope: accountId ? scope : undefined,
         });
         // The modal closed (or a newer start replaced this one) before the daemon answered.
         if (closed.current || mine !== attempt.current) {
@@ -87,7 +91,7 @@ export function AddAccountModal({
         if (!closed.current && mine === attempt.current) setStartError(describe(error));
       }
     },
-    [store, family, accountId, askProxy, proxy, shareSessions],
+    [store, family, accountId, askProxy, proxy, shareSessions, scope],
   );
 
   useEffect(() => {
@@ -130,7 +134,9 @@ export function AddAccountModal({
 
   const azure = family === "codex";
   const title = accountId
-    ? "Sign in again"
+    ? scope
+      ? `Sign in for ${scope}`
+      : "Sign in again"
     : mode === "bedrock"
       ? "Add AWS Bedrock account"
       : mode === "api"
