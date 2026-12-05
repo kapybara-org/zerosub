@@ -80,7 +80,7 @@ export function grokUsageProblem(result: { code: number | null; stdout: string; 
   if (/managed by your team/i.test(said)) return "Usage limits are managed by your team.";
   const line = said.split("\n").map((entry) => entry.replace(/^Error:\s*/i, "").trim()).find(Boolean);
   if (result.code !== 0) return line ? line.slice(0, 200) : `\`grok usage\` failed (exit ${result.code ?? "signal"}).`;
-  return "Grok usage JSON format support awaits verification. Run /usage inside Grok to check your plan.";
+  return "Grok did not report a recognized usage window. Run /usage inside Grok to check your plan.";
 }
 
 export class GrokAdapter implements FamilyAdapter {
@@ -124,12 +124,25 @@ export class GrokAdapter implements FamilyAdapter {
     return identity ?? { signedIn: false, email: null, plan: null, organization: null, identity: null };
   }
 
-  /** Invoke only Grok's own CLI; its successful JSON stays unavailable until the format is verified. */
   async usage(home: string | null): Promise<UsageRead> {
     const fetchedAt = new Date().toISOString();
     const command = (await grokBinary()) ?? "grok";
     const result = await run(command, ["usage", "--json"], { env: spawnEnv(await this.env(home), "grok"), timeoutMs: 30_000 });
-    return { fetchedAt, windows: [], error: grokUsageProblem(result), cached: false, resets: null };
+    const reading: UsageRead = { fetchedAt, windows: [], error: null, cached: false, resets: null };
+    if (result.code === 0 && !result.timedOut) {
+      let value: unknown;
+      try { value = JSON.parse(result.stdout); } catch { /* Some versions print an explanation instead. */ }
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const { status, period, usedPercent, resetsAt } = value as Record<string, unknown>;
+        if (status === "ok" && period === "weekly" && typeof usedPercent === "number" &&
+            usedPercent >= 0 && usedPercent <= 100 && typeof resetsAt === "string" &&
+            Number.isFinite(Date.parse(resetsAt))) {
+          reading.windows.push({ id: "seven_day", label: "Weekly", usedPercent, resetsAt });
+          return reading;
+        }
+      }
+    }
+    return { ...reading, error: grokUsageProblem(result) };
   }
 
   async redeemReset(): Promise<RedeemReply> {
@@ -174,7 +187,7 @@ export function readGrokLogin(output: string): { url: string; userCode: string |
     const code = output.slice(output.indexOf(device) + device.length).match(DEVICE_CODE)?.[1] ?? new URL(device).searchParams.get("user_code");
     return { url: device, userCode: code };
   }
-  const browser = firstUrl(output, /\/oauth2\/authorize/);
+  const browser = firstUrl(output, /\/oauth2\/authorize/) ?? firstUrl(output, /^https:\/\/cursor\.com\/api\/auth\/login(?:\?|$)/);
   return browser ? { url: browser, userCode: null } : null;
 }
 
