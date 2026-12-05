@@ -174,7 +174,7 @@ export function readGrokLogin(output: string): { url: string; userCode: string |
     const code = output.slice(output.indexOf(device) + device.length).match(DEVICE_CODE)?.[1] ?? new URL(device).searchParams.get("user_code");
     return { url: device, userCode: code };
   }
-  const browser = firstUrl(output, /\/oauth2\/authorize/);
+  const browser = firstUrl(output, /\/oauth2\/authorize/) ?? firstUrl(output, /^https:\/\/cursor\.com\/api\/auth\/login(?:\?|$)/);
   return browser ? { url: browser, userCode: null } : null;
 }
 

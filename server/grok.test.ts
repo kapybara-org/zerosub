@@ -248,6 +248,13 @@ describe("Grok sign-in", () => {
     expect(readGrokLogin("Starting…\n")).toBeNull();
   });
 
+  it("reads the unified Grok CLI's Cursor sign-in link without a device code", () => {
+    const url = "https://cursor.com/api/auth/login?challenge=example";
+    expect(readGrokLogin(`Open this URL in a browser to sign in:\n\n  ${url}\n`))
+      .toEqual({ url, userCode: null });
+    expect(readGrokLogin("https://cursor.com.example.org/api/auth/login")).toBeNull();
+  });
+
   it("runs `grok login`, shows what it printed, and finishes when it exits", async () => {
     // The code only in bold text, not in the link.
     const command = await fakeGrok("printf '  https://accounts.x.ai/oauth2/device\\n\\n  \\033[1mWXYZ-2345\\033[0m\\n' >&2; sleep 0.3");
