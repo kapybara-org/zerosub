@@ -209,12 +209,21 @@ async function fakeGrok(script: string): Promise<string> {
 }
 
 describe("Grok usage", () => {
-  it("invokes `grok usage --json` with the account's home, but defers interpreting successful output", async () => {
+  it("invokes Grok usage with the account's home and rejects an unknown format", async () => {
     const seen = join(root, "seen");
     await fakeGrok(`echo "$* $GROK_HOME $GROK_AUTH_PATH" > ${seen}\necho '{"unverified":"output"}'`);
     const usage = await new GrokAdapter().usage("/z/homes/grok-a");
     expect((await readFile(seen, "utf8")).trim()).toBe("usage --json /z/homes/grok-a /z/homes/grok-a/auth.json");
-    expect(usage).toMatchObject({ windows: [], error: expect.stringMatching(/format support awaits verification.*\/usage/i) });
+    expect(usage).toMatchObject({ windows: [], error: expect.stringMatching(/recognized usage window.*\/usage/i) });
+  });
+
+  it("reads the unified CLI's weekly usage and reset", async () => {
+    const resetsAt = "2026-12-05T16:47:10Z";
+    await fakeGrok(`echo '${JSON.stringify({ status: "ok", period: "weekly", usedPercent: 100, resetsAt })}'`);
+    expect(await new GrokAdapter().usage("/z/homes/grok-a")).toMatchObject({
+      windows: [{ id: "seven_day", label: "Weekly", usedPercent: 100, resetsAt }],
+      error: null,
+    });
   });
 
   it("reports usage as unavailable, with why, where `grok usage` can't read it", async () => {
