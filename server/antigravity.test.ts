@@ -1,9 +1,10 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage } from "./antigravity";
-import { familiesFromConfig } from "./families";
+import { antigravityBinary } from "./binaries";
+import { acpCommand, familiesFromConfig } from "./families";
 
 describe("Antigravity accounts", () => {
   it("routes the built-in provider and leaves independently configured homes and keys alone", () => {
@@ -18,6 +19,103 @@ describe("Antigravity accounts", () => {
     expect(families).not.toHaveProperty("key");
     expect(familiesFromConfig({ antigravity: { env: { HOME: "/other" } } }).antigravity).toBeUndefined();
     expect(familiesFromConfig({ antigravity: { command: ["agy", "acp", "--app-data-dir=/other"] } }).antigravity).toBeUndefined();
+  });
+
+  it("recognises custom ACP Antigravity profiles and leaves independently configured ones alone", () => {
+    const base = {
+      extends: "acp",
+      command: ["/home/me/.local/bin/agy", "acp", "--disable-telemetry", "--include-default-customizations=false", "--agent", "custom-agent"],
+      env: { SSH_CONNECTION: "paseo" },
+    };
+    const families = familiesFromConfig({
+      custom: base,
+      versioned: { extends: "acp", command: ["/opt/bin/agy-1.6.0", "acp", "--agent", "worker"] },
+      blankHome: { ...base, env: { HOME: "", SSH_CONNECTION: "paseo" } },
+      disabled: { ...base, enabled: false },
+      noExtends: { command: ["agy", "acp"] },
+      noAcp: { extends: "acp", command: ["agy", "--agent", "custom-agent"] },
+      otherBinary: { extends: "acp", command: ["my-agy", "acp"] },
+      geminiDir: { extends: "acp", command: ["agy", "acp", "--gemini-dir", "/other"] },
+      geminiDirEq: { extends: "acp", command: ["agy", "acp", "--gemini_dir=/other"] },
+      appDataDir: { extends: "acp", command: ["agy", "acp", "--app-data-dir", "/other"] },
+      appDataDirEq: { extends: "acp", command: ["agy", "acp", "--app_data_dir=/other"] },
+      cliDirName: { extends: "acp", command: ["agy", "acp", "--cli_dir_name", "custom"] },
+      endpoint: { extends: "acp", command: ["agy", "acp", "--cloud_code_endpoint=https://example.test"] },
+      stubby: { extends: "acp", command: ["agy", "acp", "--use_stubby_auth"] },
+      ownHome: { ...base, env: { HOME: "/other", SSH_CONNECTION: "paseo" } },
+      ownProfile: { ...base, env: { USERPROFILE: "C:\\Users\\other" } },
+      apiKey: { ...base, env: { GEMINI_API_KEY: "fixture" } },
+      googleKey: { ...base, env: { GOOGLE_API_KEY: "fixture" } },
+      adcCreds: { ...base, env: { GOOGLE_APPLICATION_CREDENTIALS: "/creds.json" } },
+      adcAuth: { ...base, env: { AGY_ADC_AUTH: "1" } },
+      gcpProject: { ...base, env: { GOOGLE_CLOUD_PROJECT: "proj" } },
+      gcpLocation: { ...base, env: { GOOGLE_CLOUD_LOCATION: "us-central1" } },
+    });
+    expect(families).toMatchObject({
+      antigravity: "antigravity",
+      custom: "antigravity",
+      versioned: "antigravity",
+      blankHome: "antigravity",
+    });
+    const ignored = [
+      "disabled", "noExtends", "noAcp", "otherBinary",
+      "geminiDir", "geminiDirEq", "appDataDir", "appDataDirEq", "cliDirName", "endpoint", "stubby",
+      "ownHome", "ownProfile", "apiKey", "googleKey", "adcCreds", "adcAuth", "gcpProject", "gcpLocation",
+    ];
+    for (const id of ignored) expect(families[id], id).toBeUndefined();
+
+    // Custom ACP profiles stay routed even when the built-in antigravity entry is disabled.
+    const builtInOff = familiesFromConfig({ antigravity: { enabled: false }, custom: base });
+    expect(builtInOff.antigravity).toBeUndefined();
+    expect(builtInOff.custom).toBe("antigravity");
+
+    expect(acpCommand("antigravity", base)).toBe("/home/me/.local/bin/agy");
+    expect(acpCommand("antigravity", { extends: "acp", command: ["cursor-agent", "acp"] })).toBeNull();
+    expect(acpCommand("cursor", base)).toBeNull();
+    expect(acpCommand("grok", base)).toBeNull();
+  });
+
+  it("resolves the agy binary from the built-in provider, falling back to custom ACP profiles and PATH", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "zerosub-agy-bin-"));
+    const prev = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    try {
+      expect(await antigravityBinary()).toBe("agy");
+
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "config.json"), JSON.stringify({
+        agents: {
+          providers: {
+            "antigravity-custom": { extends: "acp", command: ["/opt/local/bin/agy", "acp", "--agent", "custom"] },
+          },
+        },
+      }));
+      expect(await antigravityBinary()).toBe("/opt/local/bin/agy");
+
+      await writeFile(join(dir, "config.json"), JSON.stringify({
+        agents: {
+          providers: {
+            antigravity: { command: ["/usr/local/bin/agy", "acp"] },
+            "antigravity-custom": { extends: "acp", command: ["/opt/local/bin/agy", "acp", "--agent", "custom"] },
+          },
+        },
+      }));
+      expect(await antigravityBinary()).toBe("/usr/local/bin/agy");
+
+      await writeFile(join(dir, "config.json"), JSON.stringify({
+        agents: {
+          providers: {
+            antigravity: { enabled: false, command: ["/disabled/agy", "acp"] },
+            "antigravity-custom": { extends: "acp", command: ["/opt/local/bin/agy", "acp", "--agent", "custom"] },
+          },
+        },
+      }));
+      expect(await antigravityBinary()).toBe("/opt/local/bin/agy");
+    } finally {
+      if (prev === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prev;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform !== "linux")("keeps the CLI environment and isolates the added sign-in", async () => {
