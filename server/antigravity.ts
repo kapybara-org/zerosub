@@ -13,8 +13,13 @@ const unsupported = "Isolated Antigravity accounts are supported on Linux.";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
 
+function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  const flag = env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
+  return flag === "1" || flag === "true";
+}
+
 function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
+  return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
 }
 
 function tokenFile(env: NodeJS.ProcessEnv): string {
@@ -29,7 +34,7 @@ async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Pr
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
   }
-  if (isolated) return true;
+  if (isolated || forcesTokenFile(env)) return true;
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
   const result = await run("gdbus", [

@@ -48,7 +48,9 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
   ] as const)("checks the desktop keyring when it is %s", async (_label, keyring, indeterminate) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-"));
     const adapter = new AntigravityAdapter();
-    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "" });
+    vi.spyOn(adapter, "env").mockResolvedValue({
+      HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
+    });
     vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
     vi.mocked(run).mockImplementation(async (command) => command === "agy" ? failure : keyring);
     try {
@@ -60,6 +62,22 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
         await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
         await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
       }
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it("uses only the token file when the CLI login explicitly selects file storage", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-file-only-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
+    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : {
+      code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false,
+    });
+    try {
+      await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+      expect(run).toHaveBeenCalledTimes(1);
     } finally {
       await rm(home, { recursive: true });
     }
