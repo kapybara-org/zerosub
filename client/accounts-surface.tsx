@@ -12,6 +12,7 @@ import {
   removeAccount,
   renameAccount,
   setQuotaCeiling,
+  setAccountPriority,
   setAccountEnabled,
   setAccountSessionsShared,
   setDefaultAccount,
@@ -308,6 +309,7 @@ function FamilySection({
               theme={theme}
               store={store}
               paidFallback={state.paidApiFallback ?? false}
+              ranks={accounts.filter((other) => other.family !== "pi" && other.auth !== "api").length}
               compact={compact}
               onSignIn={() => onSignIn(account)}
             />
@@ -335,6 +337,7 @@ function AccountCard({
   theme,
   store,
   paidFallback,
+  ranks,
   compact,
   onSignIn,
 }: {
@@ -343,13 +346,15 @@ function AccountCard({
   store: ZeroSubStore;
   /** Paid API accounts (Azure, Bedrock) may take work over by themselves once every subscription is out. */
   paidFallback: boolean;
+  /** How many places the family's order has: its accounts that routing picks by itself. */
+  ranks: number;
   /** A phone-sized screen: the header's buttons get a row of their own, so the name keeps its room. */
   compact: boolean;
   onSignIn(): void;
 }) {
   const text = useText(theme);
   const toast = useToast();
-  const [busy, setBusy] = useState<"default" | "remove" | "clear" | "toggle" | "usage" | "next" | "sessions" | null>(null);
+  const [busy, setBusy] = useState<"default" | "remove" | "clear" | "toggle" | "usage" | "next" | "sessions" | "priority" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [editingApi, setEditingApi] = useState(false);
   const [editingProxy, setEditingProxy] = useState(false);
@@ -421,6 +426,20 @@ function AccountCard({
       setBusy(null);
     }
   }, [account, store, toast]);
+
+  const nextPriority = account.priority ? (account.priority < Math.min(ranks, 9) ? account.priority + 1 : null) : 1;
+  const changePriority = useCallback(async () => {
+    setBusy("priority");
+    try {
+      await store.rpc(setAccountPriority, { accountId: account.id, priority: nextPriority });
+      toast.show(nextPriority ? `${account.label} is now number ${nextPriority} in the order` : `${account.label} has no place in the order`, { variant: "success" });
+      await store.refresh();
+    } catch (error) {
+      toast.error(describe(error));
+    } finally {
+      setBusy(null);
+    }
+  }, [account, nextPriority, store, toast]);
 
   const nextAgent = useCallback(async () => {
     setBusy("next");
@@ -536,6 +555,16 @@ function AccountCard({
       tooltip: "Make default: new agents start on this account",
       busy: busy === "default",
       onPress: () => void makeDefault(),
+    },
+    priority: {
+      key: "priority",
+      icon: "ListOrdered",
+      label: account.priority ? `Order: number ${account.priority}` : "Set its place in the order",
+      tooltip: `Order: when ZeroSub picks an account by itself, one with room and a lower number goes first. ${
+        nextPriority ? `Click to make it number ${nextPriority}` : "Click to take it out of the order"
+      }`,
+      busy: busy === "priority",
+      onPress: () => void changePriority(),
     },
     toggle: {
       key: "toggle",
@@ -686,6 +715,7 @@ function AccountCard({
 
       <View style={[{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }, faded]}>
         {account.isDefault ? <Badge theme={theme} label="Default" tone="accent" /> : null}
+        {account.priority ? <Badge theme={theme} label={`Order ${account.priority}`} /> : null}
         {disabled ? <Badge theme={theme} label="Disabled" /> : null}
         {plan ? <Badge theme={theme} label={plan} /> : null}
         {azure ? (

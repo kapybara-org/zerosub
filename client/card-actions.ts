@@ -1,7 +1,7 @@
 import { FAMILY_LABEL, type AccountView } from "../shared/model";
 import { egressText, isDisabled } from "../shared/format";
 
-export type CardActionKey = "clear" | "next" | "default" | "toggle" | "fast" | "usage" | "api" | "azure" | "bedrock" | "proxy" | "sessions" | "rename" | "remove";
+export type CardActionKey = "clear" | "next" | "default" | "priority" | "toggle" | "fast" | "usage" | "api" | "azure" | "bedrock" | "proxy" | "sessions" | "rename" | "remove";
 
 /** Which buttons an account's card shows, in order. The card gives each its icon, label and handler. */
 export function cardActions(
@@ -15,6 +15,8 @@ export function cardActions(
   // A pick waiting here can always be canceled, whatever has become of the account since.
   if (account.nextAgentUntil || (!signedOut && !disabled)) keys.push("next");
   if (!account.isDefault && !signedOut && !disabled) keys.push("default");
+  // Only accounts routing picks by itself have a place in the order: no Pi or API-key account.
+  if (account.family !== "pi" && account.auth !== "api") keys.push("priority");
   // No Pi account stands in for another, so a disabled one would still be used (see the server's
   // `setAccountEnabled`). One disabled before can still be enabled.
   if (account.family !== "pi" || disabled) keys.push("toggle");

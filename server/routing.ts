@@ -270,9 +270,16 @@ export function paceView(usage: Usage | null | undefined, pending: number, now: 
  * its week still full, say, or ChatGPT credits keep it going. With `pacing`, an account that has used
  * `WEEK_NEARLY_USED_PERCENT` of its week ranks behind the rest, like one past the 5-hour gate.
  *
+ * The user's order (`StoredAccount.priority`) comes before the gate and the room left: of the accounts
+ * without a full window, the lowest number wins, and unnumbered ones follow. With no numbers set the
+ * order is the one above.
+ *
  * With `paidFallback` (the `paidApiFallback` preference), a usable paid API account (`isPaidStandIn`)
  * is chosen once no subscription account can stand in; without it, never.
  */
+/** `StoredAccount.priority` of an account without one: after every numbered account. */
+const UNRANKED = 10;
+
 export function mostAvailable(
   state: StoredState,
   family: Family,
@@ -293,7 +300,9 @@ export function mostAvailable(
     const score = headroomScore(usage, now);
     const pace = pacing ? paceScore(usage, pacing.pendingOf(account.id), now) : undefined;
     return [
-      score >= 100 ? 2 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
+      score >= 100 ? 1 : 0,
+      account.priority ?? UNRANKED,
+      (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
       pace ? pace.score : score,
       account.id === preferred ? 0 : 1,
       account.kind === "main" ? 0 : 1,
@@ -317,7 +326,7 @@ export function mostAvailable(
  * banked reset it can spend right now. With `autoRedeem` on, a new agent opens on it rather than on
  * a paid stand-in: its first turn hits the limit and spends the reset, as it would with paid fallback
  * off. Signed-out, disabled and budget-limited accounts never count, nor does any API account.
- * Preferred: the default, then the CLI login, then the most resets left.
+ * Preferred: the user's order (`priority`), the default, then the CLI login, then the most resets left.
  */
 export function withBankedReset(
   state: StoredState,
@@ -336,6 +345,7 @@ export function withBankedReset(
       return !quotaCeilingHit(account, usage, now, null) && !!resets && resets.available > 0 && resets.usableNow;
     })
     .sort((a, b) =>
+      (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED) ||
       (a.id === preferred ? 0 : 1) - (b.id === preferred ? 0 : 1) ||
       (a.kind === "main" ? 0 : 1) - (b.kind === "main" ? 0 : 1) ||
       left(b) - left(a))[0];
