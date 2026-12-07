@@ -50,6 +50,11 @@ export const StoredAccountSchema = z.object({
    */
   modelLimits: z.record(z.string(), z.object({ until: z.string(), at: z.string(), source: z.enum(["turn", "reading"]) })).default({}),
   quotaCeilings: z.record(z.string(), z.number().int().min(1).max(99)).optional(),
+  /**
+   * The user's order for this account among its family's: when routing picks an account by itself, one
+   * with room and a lower number goes first, whatever the others have left. Unnumbered accounts come after.
+   */
+  priority: z.number().int().min(1).max(9).optional(),
   /** Last UTC calendar day on which ZeroSub may enable Fast on this ChatGPT login. */
   codexFastUntil: z.iso.date().optional(),
   createdAt: z.string(),

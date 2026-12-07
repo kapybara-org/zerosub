@@ -46,6 +46,12 @@ export const setQuotaCeiling = defineRpc({
   output: z.object({ ok: z.literal(true) }),
 });
 
+export const setAccountPriority = defineRpc({
+  name: "zerosub.accounts.priority",
+  input: z.object({ accountId: z.string(), priority: z.number().int().min(1).max(9).nullable() }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
 export const setCodexFastUntil = defineRpc({
   name: "zerosub.accounts.codex-fast-until",
   input: z.object({ accountId: z.string(), until: CodexFastUntilSchema }),

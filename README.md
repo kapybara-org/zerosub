@@ -69,6 +69,18 @@ Turn on **Spread new agents across accounts** to select an account from its usag
 
 With **Automatic switching** on too, ZeroSub also moves Claude agents that have been idle for an hour or more off an account projected to reach 80% of its 5-hour window. They go only to an account with room in both windows that stays under 80% of its 5-hour window with them and has used under 90% of its week. A pass moves at most 3 agents, and the next reading moves more. Agents used within the last hour stay put, and so do agents idle for more than a day. Their next turn would cost more on another account, which has none of the conversation cached yet. Agents you put on an account yourself stay too, and so do ChatGPT agents, since their threads can't change accounts.
 
+### Put accounts in an order
+
+When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. To use your accounts in a fixed order instead, give them numbers with the **Order** button on each card (the numbered list icon, under **…**). Each press moves the account one place down, 1, 2, 3, and after the last place takes it out of the order; the card shows **Order 1**, **Order 2** and so on, and Accounts lists the cards in that order, unnumbered ones last.
+
+- Of the accounts that can take the agent, the lowest number wins, whatever the others have left. Say Team is 1, Work is 2 and Personal is 3: Personal is only used once Team and Work are both at their limit.
+- Accounts without a number come after the numbered ones and are ranked by room as before. With no numbers at all nothing changes.
+- An account whose window is full still ranks last, number or not, and limits, quota maximums and disabled accounts work as before.
+- The default still comes first for new agents, and an account you pick for an agent, or for the next new agent, still wins.
+- The order also decides which account spends a banked reset when every account is out.
+- Agents already on an account stay there. Moving a conversation to another account makes its next turn cost more, since that account has none of it cached.
+- With **Spread new agents across accounts** on, the order wins too: spreading only chooses between accounts with the same number.
+
 ### The Account control in the message box
 
 On Paseo 0.16 and later, the message box of an agent that doesn't exist yet has an **Account** control, named for the agent's provider (**Claude account**, **ChatGPT account** and so on): in a new agent's tab and on the New workspace screen. Both the app and the host need Paseo 0.16: the choice travels in the new agent's metadata, which an older host doesn't take, so with one the control isn't shown. Like the account button, it shows once the provider has more than one account, and the account button's preference turns it off too.

@@ -323,6 +323,33 @@ describe("mostAvailable", () => {
     expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-work");
   });
 
+  it("follows the user's order before the room left, and keeps the last account for when the others are out", () => {
+    const personal = account({ id: "claude-main", kind: "main", home: null, priority: 3 });
+    const team1 = account({ id: "claude-team1", priority: 1 });
+    const team2 = account({ id: "claude-team2", priority: 2 });
+    const state = stateWith([personal, team1, team2], { defaults: { claude: "claude-team1", codex: null, pi: null } });
+    const room: Record<string, number> = { "claude-main": 0, "claude-team1": 70, "claude-team2": 85 };
+    const usageOf = (id: string) => usage(room[id]!);
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-team1");
+    // Team 1 at its limit: Team 2 next, though it is past the 5-hour gate and Personal is unused.
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(["claude-team1"]))?.id).toBe("claude-team2");
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(["claude-team1", "claude-team2"]))?.id).toBe("claude-main");
+  });
+
+  it("puts accounts without a number after the numbered ones", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null });
+    const work = account({ id: "claude-work", priority: 2 });
+    const state = stateWith([main, work], { defaults: { claude: "claude-main", codex: null, pi: null } });
+    expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 60 : 0), NOW)?.id).toBe("claude-work");
+  });
+
+  it("still skips a numbered account whose window is full", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null, priority: 2 });
+    const work = account({ id: "claude-work", priority: 1 });
+    const state = stateWith([main, work]);
+    expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 100 : 50), NOW)?.id).toBe("claude-main");
+  });
+
   it("never picks a signed-out account", () => {
     const main = account({ id: "claude-main", kind: "main", home: null, signedIn: false });
     const state = stateWith([main]);

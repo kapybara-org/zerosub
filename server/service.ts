@@ -4489,6 +4489,7 @@ export class Service {
         nextAgentUntil: nextPickUntil(state, account.id, account.family, now),
         limitedUntil: isLimited(account, now) ? account.limitedUntil : ceiling?.resetsAt ?? null,
         quotaCeilings: account.quotaCeilings,
+        ...(account.priority ? { priority: account.priority } : {}),
         codexFastUntil: account.codexFastUntil,
         ceilingHit: !!ceiling,
         usage: this.usage.get(account.id) ?? null,
@@ -5017,6 +5018,15 @@ export class Service {
       account.quotaCeilings = ceilings;
     });
     if (this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
+  }
+
+  async setPriority(accountId: string, priority: number | null): Promise<void> {
+    await this.store.update((draft) => {
+      const account = findAccount(draft, accountId);
+      if (!account) throw new Error("That account no longer exists.");
+      if (priority === null) delete account.priority;
+      else account.priority = priority;
+    });
   }
 
   async setCodexFastUntil(paseo: PaseoApi, accountId: string, until: string): Promise<void> {
