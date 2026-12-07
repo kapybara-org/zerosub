@@ -36,6 +36,11 @@ export function cardActions(
   return keys;
 }
 
+/** A family's cards as the user ordered them: numbered accounts by number, then the rest as they were. */
+export function inOrder<T extends Pick<AccountView, "priority">>(accounts: readonly T[]): T[] {
+  return [...accounts].sort((a, b) => (a.priority ?? 10) - (b.priority ?? 10));
+}
+
 /** How many buttons a wide card keeps beside the account's name; the rest open from "…" under it. */
 export const INLINE_CARD_ACTIONS = 3;
 

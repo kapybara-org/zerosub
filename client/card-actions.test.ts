@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AccountView } from "../shared/model";
-import { cardActions, claudeCardDetails, offersSignOut, removeText, splitCardActions } from "./card-actions";
+import { cardActions, inOrder, claudeCardDetails, offersSignOut, removeText, splitCardActions } from "./card-actions";
 
 type CardAccount = Parameters<typeof cardActions>[0];
 
@@ -187,5 +187,12 @@ describe("a wide card's buttons beside the name", () => {
   it("are all of them when one more than three would take the place of \"…\"", () => {
     expect(splitCardActions(["next", "default", "rename", "remove"])).toEqual({ inline: ["next", "default", "rename", "remove"], more: [] });
     expect(splitCardActions(["rename"])).toEqual({ inline: ["rename"], more: [] });
+  });
+});
+
+describe("inOrder", () => {
+  it("puts numbered accounts first by number and keeps the rest as they were", () => {
+    const accounts = [{ id: "personal", priority: 3 }, { id: "a" }, { id: "team1", priority: 1 }, { id: "b" }, { id: "team2", priority: 2 }];
+    expect(inOrder(accounts).map((account) => account.id)).toEqual(["team1", "team2", "personal", "a", "b"]);
   });
 });

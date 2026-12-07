@@ -71,7 +71,7 @@ With **Automatic switching** on too, ZeroSub also moves Claude agents that have 
 
 ### Put accounts in an order
 
-When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. To use your accounts in a fixed order instead, give them numbers with the **Order** button on each card (the numbered list icon, under **…**). Each press moves the account one place down, 1, 2, 3, and after the last place takes it out of the order; the card shows **Order 1**, **Order 2** and so on.
+When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. To use your accounts in a fixed order instead, give them numbers with the **Order** button on each card (the numbered list icon, under **…**). Each press moves the account one place down, 1, 2, 3, and after the last place takes it out of the order; the card shows **Order 1**, **Order 2** and so on, and Accounts lists the cards in that order, unnumbered ones last.
 
 - Of the accounts that can take the agent, the lowest number wins, whatever the others have left. Say Team is 1, Work is 2 and Personal is 3: Personal is only used once Team and Work are both at their limit.
 - Accounts without a number come after the numbered ones and are ranked by room as before. With no numbers at all nothing changes.
