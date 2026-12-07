@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UsageWindow } from "../shared/model";
@@ -10,7 +10,34 @@ import { readJson } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 
 const unsupported = "Isolated Antigravity accounts are supported on Linux.";
-const signedOut = /please sign in|authentication required|not signed in/i;
+const signInPrompt = /please sign in|authentication required|not signed in/i;
+const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
+
+function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
+}
+
+function tokenFile(env: NodeJS.ProcessEnv): string {
+  return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+}
+
+/** A failed lookup leaves the presence of a sign-in unknown. */
+async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
+  try {
+    await lstat(tokenFile(env));
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  if (isolated) return true;
+  // The CLI login can fall back between the file and desktop keyring.
+  // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
+  const result = await run("gdbus", [
+    "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
+    "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
+  ], { env, timeoutMs: 3_000 });
+  return result.code === 0 && !result.timedOut && result.stdout.trim() === "(@ao [], @ao [])";
+}
 
 /** Only consumer OAuth establishes a match; an enterprise identity can cover several organizations. */
 export function antigravityEmail(raw: string): string | null {
@@ -29,8 +56,8 @@ async function signedInEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
   const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // Use agy's current store. An SSH login and the desktop login can belong to different accounts.
-  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) {
-    return antigravityEmail(await readFile(join(configDir, "antigravity-oauth-token"), "utf8"));
+  if (usesTokenFile(env)) {
+    return antigravityEmail(await readFile(tokenFile(env), "utf8"));
   }
   const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
   return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
@@ -89,7 +116,14 @@ export class AntigravityAdapter implements FamilyAdapter {
     const { command } = await providerCommand(this.family);
     const env = spawnEnv(await this.env(home), this.family);
     const result = await run(command, ["models"], { env, timeoutMs: 20_000 });
-    if (result.code !== 0 && !signedOut.test(`${result.stdout}\n${result.stderr}`)) throw new Error("Antigravity could not check the sign-in.");
+    if (result.code !== 0 || result.timedOut) {
+      // agy can print the sign-in prompt when it cannot refresh an existing token offline.
+      const output = stripAnsi(`${result.stdout}\n${result.stderr}`);
+      if (result.timedOut || result.code === null ||
+          (!invalidGrant.test(output) && !(signInPrompt.test(output) && await signInStoreIsEmpty(env, home !== null)))) {
+        throw new Error("Antigravity could not check the sign-in.");
+      }
+    }
     const email = result.code === 0 ? await signedInEmail(env).catch(() => null) : null;
     return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}` };
   }

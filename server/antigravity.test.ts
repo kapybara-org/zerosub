@@ -1,9 +1,70 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage } from "./antigravity";
+import { providerCommand } from "./binaries";
 import { familiesFromConfig } from "./families";
+import { run } from "./process";
+
+vi.mock("./binaries", () => ({ providerCommand: vi.fn() }));
+vi.mock("./process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./process")>(),
+  run: vi.fn(),
+}));
+
+describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () => {
+  const prompt = "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.";
+  const failure = { code: 1, stdout: "", stderr: prompt, timedOut: false };
+
+  it("only takes the sign-in prompt as signed out when the SSH token file is absent", async () => {
+    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(run).mockResolvedValue(failure);
+    const adapter = new AntigravityAdapter();
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-identity-"));
+    try {
+      await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
+      const directory = join(home, ".gemini", "antigravity-cli");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "antigravity-oauth-token"), JSON.stringify({
+        auth_method: "consumer",
+        token: { refresh_token: "fixture", expiry: "2000-01-01T00:00:00Z" },
+      }));
+      await expect(adapter.identity(home)).rejects.toThrow("could not check the sign-in");
+      vi.mocked(run).mockResolvedValue({ ...failure, stderr: 'oauth2: "invalid_grant" "Bad Request"' });
+      await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
+      vi.mocked(run).mockResolvedValue({ ...failure, timedOut: true });
+      await expect(adapter.identity(home)).rejects.toThrow("could not check the sign-in");
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.each([
+    ["empty", { code: 0, stdout: "(@ao [], @ao [])\n", stderr: "", timedOut: false }, false],
+    ["unlocked entry", { code: 0, stdout: "([objectpath '/item'], @ao [])", stderr: "", timedOut: false }, true],
+    ["locked entry", { code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false }, true],
+    ["unavailable", { code: 1, stdout: "", stderr: "Service unavailable", timedOut: false }, true],
+  ] as const)("checks the desktop keyring when it is %s", async (_label, keyring, indeterminate) => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "" });
+    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(run).mockImplementation(async (command) => command === "agy" ? failure : keyring);
+    try {
+      if (indeterminate) await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      else {
+        await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+        const directory = join(home, ".gemini", "antigravity-cli");
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
+        await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      }
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+});
 
 describe("Antigravity accounts", () => {
   it("routes the built-in provider and leaves independently configured homes and keys alone", () => {
