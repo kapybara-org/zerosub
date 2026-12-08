@@ -3,7 +3,7 @@ import * as paseoClient from "@getpaseo/plugin/client";
 import * as paseoUi from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { View } from "react-native";
-import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, paceVerdict, pillText } from "../shared/format";
+import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, paceVerdict, pillText, selectionNote } from "../shared/format";
 import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY, HAND_OFF, type AccountView, type StateView } from "../shared/model";
 import { AccountPillButton } from "./account-pill-button";
 import { watchControl } from "./control-visibility";
@@ -62,9 +62,6 @@ export interface AccountChoices {
   /** The control's name, which Paseo shows as its label and tooltip and heads its list with: "Claude account". */
   title: string;
 }
-
-/** Beside an agent's account in its list, when the agent started there because the account's weekly reset was near. */
-export const WEEKLY_RESET_NOTE = "Weekly reset was near";
 
 /** The option that names no account: the agent starts, or goes back to, where the default sends it. */
 export const FOLLOW = "follow";
@@ -131,7 +128,7 @@ export function agentChoices(state: StateView, agentId: string): AccountChoices 
   // limit. Short, as a list cuts a description to one line. On this account it stands in place of
   // pacing's verdict, which the others keep; without pacing the usage comes after it.
   const options: AccountOption[] = [
-    { value: current.id, label, description: detail(current, next(current), route.selectionReason === "weekly_reset" ? WEEKLY_RESET_NOTE : undefined) },
+    { value: current.id, label, description: detail(current, next(current), selectionNote(route.selectionReason)) },
   ];
   // Codex threads can't change accounts in place and continue in the task's tab for the account;
   // Grok conversations stay on theirs, so the others aren't offered.

@@ -5337,6 +5337,11 @@ describe("the account button's reason row", () => {
     });
     expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_reset" });
 
+    await store.update((draft) => {
+      draft.bindings[AGENT]!.selectionReason = "weekly_room";
+    });
+    expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_room" });
+
     // Moved off it for now, so the account the menu shows wasn't picked for its reset.
     await store.update((draft) => {
       draft.accounts.find((entry) => entry.id === HELLO)!.limitedUntil = inFuture();
@@ -5422,7 +5427,7 @@ describe("pending placements", () => {
         { paseo } as never,
       );
       expect(logged.mock.calls.map((call) => String(call[0]))).toContainEqual(
-        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h/),
+        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h \S+ week room /),
       );
     } finally {
       logged.mockRestore();

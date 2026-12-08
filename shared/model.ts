@@ -496,8 +496,11 @@ export const AgentRouteSchema = z.object({
    * provider limit there doesn't move it. Absent from servers that don't support the option.
    */
   allowLimited: z.boolean().optional(),
-  /** The agent started on this account because its weekly reset was near, and is still on it. */
-  selectionReason: z.literal("weekly_reset").optional(),
+  /**
+   * Why the agent started on this account, while it's still on it: `weekly_reset`, its weekly reset
+   * was near; `weekly_room`, more of its week would reset unused than any other account's.
+   */
+  selectionReason: z.enum(["weekly_reset", "weekly_room"]).optional(),
   /**
    * Whether the Account control can show in this agent's composer: its metadata holds its ID (see
    * `AGENT_METADATA_KEY`), or is being given it. False for an agent from before the control that

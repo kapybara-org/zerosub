@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel } from "./routing";
+import { canStandIn, chooseAccount, fiveHourGated, weeklyRoomScore, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel } from "./routing";
 import { emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -295,6 +295,108 @@ describe("chooseAccount", () => {
 
   it("returns null when the family has no accounts", () => {
     expect(chooseAccount(emptyState(), { ...base, reason: "create", usageOf: () => null })).toBeNull();
+  });
+});
+
+describe("weekly room (new Claude agents while spreading)", () => {
+  const north = account({ id: "north", kind: "main" });
+  const south = account({ id: "south" });
+  const east = account({ id: "east" });
+  const hours = (count: number) => new Date(NOW + count * 3_600_000).toISOString();
+  /** A Claude reading: the 5-hour window, then the account-wide week at `weekly`% used resetting in `resetIn` hours. */
+  const claude = (fiveHour: number, weekly: number, resetIn: number, patch: Partial<Usage> = {}): Usage => ({
+    ...usage(fiveHour),
+    windows: [
+      { id: "five_hour", label: "5-hour", usedPercent: fiveHour, resetsAt: hours(3) },
+      { id: "seven_day", label: "Weekly", usedPercent: weekly, resetsAt: hours(resetIn) },
+    ],
+    ...patch,
+  });
+  const spread = (readings: Record<string, Usage | null>, extra: Partial<Parameters<typeof chooseAccount>[1]> = {}) =>
+    chooseAccount(stateWith([north, south, east]), {
+      ...base, balanceNewAgents: true, reason: "create", usageOf: (id) => readings[id], ...extra,
+    });
+
+  it("starts a new agent where the most of a week would reset unused, and says so", () => {
+    // By pace alone north wins: its 5-hour window is quieter and it isn't ahead of its week. But south
+    // has half its week left and 10 hours to use it, 5% an hour, against north's 1.3% and east's 0.8%.
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 10), east: claude(30, 20, 100) });
+    expect(decision?.account.id).toBe("south");
+    expect(decision?.bind).toMatchObject({ accountId: "south", source: "balance", selectionReason: "weekly_room" });
+  });
+
+  it("says headroom when the weekly room agrees with the usual pick", () => {
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 150), east: claude(30, 20, 100) });
+    expect(decision?.bind).toMatchObject({ accountId: "north", selectionReason: "headroom" });
+  });
+
+  it("keeps the 5-hour gate first: an account past it never wins on its week", () => {
+    // south has the most week at risk but is past the gate; of the rest, east's week is (2% an hour).
+    const decision = spread({ north: claude(10, 20, 60), south: claude(85, 50, 10), east: claude(30, 40, 30) });
+    expect(decision?.account.id).toBe("east");
+    expect(decision?.bind?.selectionReason).toBe("weekly_room");
+  });
+
+  it("asks for 20% of the week left before an account counts", () => {
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 85, 2), east: claude(30, 20, 100) });
+    expect(decision?.account.id).toBe("north");
+    expect(decision?.bind?.selectionReason).toBe("headroom");
+  });
+
+  it("counts agents just placed against the week left", () => {
+    const readings = { north: claude(10, 20, 60), south: claude(10, 78, 10), east: claude(30, 20, 100) };
+    expect(spread(readings)?.account.id).toBe("south");
+    // Two agents just placed on south take 2% of its week each, leaving it under 20%.
+    expect(spread(readings, { pendingOf: (id) => id === "south" ? 2 : 0 })?.account.id).toBe("north");
+  });
+
+  it("floors the hours to a reset at one 5-hour window, so a reset minutes away doesn't win outright", () => {
+    // Unfloored, south's 25% over 10 minutes is 150% an hour. Floored, it's 5% an hour, under east's 7.5%.
+    expect(weeklyRoomScore(claude(10, 75, 1 / 6), 0, NOW)).toBe(5);
+    const decision = spread({ north: claude(10, 20, 60), south: claude(10, 75, 1 / 6), east: claude(10, 40, 8) });
+    expect(decision?.account.id).toBe("east");
+  });
+
+  it("uses a cached or old reading while its weekly reset is still ahead", () => {
+    const cached = claude(0, 50, 10, { cached: true, fetchedAt: hours(-20) });
+    expect(spread({ north: claude(10, 20, 60), south: cached, east: claude(30, 20, 100) })?.account.id).toBe("south");
+  });
+
+  it("leaves the pick to the usual ranking while any account has no weekly reading to score", () => {
+    const passed = claude(40, 50, -1);
+    const fiveHourOnly = usage(40);
+    for (const unknown of [null, passed, fiveHourOnly]) {
+      const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 10), east: unknown });
+      expect(decision?.account.id).toBe("north");
+      expect(decision?.bind?.selectionReason).toBe("headroom");
+    }
+  });
+
+  it("scores the account-wide week, never one model's", () => {
+    const opusRoom = claude(10, 90, 10);
+    opusRoom.windows.push({ id: "seven_day_opus", label: "Weekly · Opus", usedPercent: 0, resetsAt: hours(10) });
+    expect(weeklyRoomScore(opusRoom, 0, NOW)).toBe(0);
+    expect(spread({ north: claude(10, 20, 60), south: opusRoom, east: claude(30, 20, 100) })?.account.id).toBe("north");
+  });
+
+  it("leaves ChatGPT accounts to the near weekly reset rule and the usual ranking", () => {
+    const quiet = account({ id: "codex-quiet", family: "codex" });
+    const busy = account({ id: "codex-busy", family: "codex" });
+    const reading = (fiveHour: number, weekly: number, reset: string): Usage => ({
+      ...usage(fiveHour), windows: codexWindows([fiveHour, "2026-09-23T16:00:00Z"], [weekly, reset]),
+    });
+    // busy's week resets in 46 hours with half of it left: outside the one-day rule, so headroom decides.
+    const decision = chooseAccount(stateWith([quiet, busy]), {
+      ...base, family: "codex", portable: false, balanceNewAgents: true, reason: "create",
+      usageOf: (id) => id === quiet.id ? reading(10, 20, "2026-09-30T10:00:00Z") : reading(40, 50, "2026-09-25T10:00:00Z"),
+    });
+    expect(decision?.bind).toMatchObject({ accountId: quiet.id, selectionReason: "headroom" });
+  });
+
+  it("changes nothing while spreading is off", () => {
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 10), east: claude(30, 20, 100) }, { balanceNewAgents: false });
+    expect(decision?.account.id).toBe("north");
+    expect(decision?.bind).toBeNull();
   });
 });
 
@@ -970,7 +1072,9 @@ describe("pacing", () => {
       ...base, now: PNOW, balanceNewAgents, reason: "create", usageOf, pendingOf: () => 5,
     });
     expect(decision(false)?.account.id).toBe("claude-main");
-    expect(decision(true)?.account.id).toBe("claude-spare");
+    // Five agents just placed on each put every account past the 5-hour gate, so the week decides:
+    // work has 40% left of a week that resets in a day.
+    expect(decision(true)?.account.id).toBe("claude-work");
   });
 });
 

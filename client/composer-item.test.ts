@@ -399,6 +399,12 @@ describe("the accounts a running agent's composer offers", () => {
     expect(agentChoices(running([main, work]), "agent-1")!.options[0]!.description).toBe("42% used");
   });
 
+  it("says by the agent's account when the agent started there because its week would reset unused", () => {
+    const room = agentChoices(running([main, work], { selectionReason: "weekly_room" }), "agent-1")!;
+    expect(room.options[0]).toEqual({ value: "main", label: "main", description: "Week would reset unused · 42% used" });
+    expect(room.options[1]!.description).toBe("7% used");
+  });
+
   it("says the weekly-reset note on the agent's own account while spreading, and pacing's verdict on the others", () => {
     const pacedMain = account("main", { isDefault: true, usage: used(72), pace: paced({ fiveHourUsed: 72, fiveHourProjected: 91, gated: true }) });
     const pacedWork = account("work", { usage: used(7), pace: paced({ fiveHourUsed: 7, fiveHourProjected: 12, weeklyUsed: 20 }) });

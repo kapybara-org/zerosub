@@ -553,7 +553,7 @@ describe("the account button's reason row", () => {
   beforeEach(() => void vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function routed(selectionReason?: "weekly_reset"): StateView {
+  function routed(selectionReason?: "weekly_reset" | "weekly_room"): StateView {
     const state = view([account("work", { family: "codex", isDefault: true }), account("home", { family: "codex" })], {}, "codex");
     return { ...state, agents: state.agents.map((route) => ({ ...route, pinned: true, movable: false, selectionReason })) };
   }
@@ -562,6 +562,13 @@ describe("the account button's reason row", () => {
     const pill = await harness(routed("weekly_reset"), "codex");
     expect(pill.items()).toContainEqual(
       expect.objectContaining({ id: "selection-reason", title: "Started here: weekly reset was near", disabled: true }),
+    );
+  });
+
+  it("says when an agent started on its account because its week would reset unused", async () => {
+    const pill = await harness(routed("weekly_room"), "codex");
+    expect(pill.items()).toContainEqual(
+      expect.objectContaining({ id: "selection-reason", title: "Started here: week would reset unused", disabled: true }),
     );
   });
 
