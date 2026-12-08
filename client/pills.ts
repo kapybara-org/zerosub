@@ -13,6 +13,7 @@ import {
   paceVerdict,
   pillText,
   reportsUsage,
+  selectionNote,
   shortLabel,
   shortWindowLabel,
 } from "../shared/format";
@@ -412,10 +413,11 @@ function menuEntries(
       behavior: { kind: "popover", Content: openCodeForkPopover(store, agent.id) },
     });
   }
-  if (route?.selectionReason === "weekly_reset") {
+  const note = selectionNote(route?.selectionReason);
+  if (note) {
     items.push({
       kind: "item", id: "selection-reason",
-      title: "Started here: weekly reset was near",
+      title: `Started here: ${note.toLowerCase()}`,
       icon: "Info", disabled: true, behavior: { kind: "action", onPress() {} },
     });
   }

@@ -365,3 +365,13 @@ export function paceVerdict(pace: PaceView, next: boolean): string {
   }
   return "Room to spare";
 }
+
+/** Beside an agent's account in its list, when the agent started there because the account's weekly reset was near. */
+export const WEEKLY_RESET_NOTE = "Weekly reset was near";
+/** Beside an agent's account in its list, when the agent started there because more of its week would reset unused. */
+export const WEEKLY_ROOM_NOTE = "Week would reset unused";
+
+/** Why the agent started on its account, in the few words its list and its account button's menu say. */
+export function selectionNote(reason: AgentRoute["selectionReason"]): string | undefined {
+  return reason === "weekly_reset" ? WEEKLY_RESET_NOTE : reason === "weekly_room" ? WEEKLY_ROOM_NOTE : undefined;
+}
