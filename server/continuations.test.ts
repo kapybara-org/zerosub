@@ -137,12 +137,26 @@ it("continues an Antigravity chat on the selected account without changing its o
   expect(t.created).toHaveLength(1);
   const request = t.created[0]!;
   expect(request.config.provider).toBe("antigravity/synthetic-model");
-  expect(request.prompt).toContain('your Antigravity account "B"');
-  expect(request.prompt).toContain("Repair the build; preserve the public API.");
+  expect(request.prompt).toBeUndefined();
+  expect(t.sent).toHaveLength(1);
+  expect(t.sent[0]?.id).toBe(request.agentId);
+  expect(t.sent[0]?.text).toContain('your Antigravity account "B"');
+  expect(t.sent[0]?.text).toContain("Repair the build; preserve the public API.");
   const state = await t.store.read();
   expect(state.bindings.root?.accountId).toBe("a");
   expect(state.bindings[result.continuedIn!.agentId]?.accountId).toBe("b");
   expect(t.notes.at(-1)?.row).toMatchObject({ family: "antigravity", outcome: "continued" });
+});
+
+it("does not send Antigravity history to a tab opened on the wrong account", async () => {
+  const t = await setup("antigravity");
+  t.create.mockImplementationOnce(async (request) => {
+    await t.store.update((draft) => {
+      draft.sessions[request.agentId!] = { accountId: "a", family: "antigravity", openedAt: "now" };
+    });
+  });
+  await expect(t.service().setAgentAccount(t.paseo, "root", "b")).rejects.toThrow("not ready on B");
+  expect(t.sent).toHaveLength(0);
 });
 
 it("automatically continues an Antigravity chat after its model hits a quota", async () => {
@@ -155,7 +169,7 @@ it("automatically continues an Antigravity chat after its model hits a quota", a
     outcome: { kind: "failed", error: { message: "The quota has been exceeded." } },
   } as never, { paseo: t.paseo } as never);
   expect(t.created).toHaveLength(1);
-  expect(t.created[0]!.prompt).toContain("its Antigravity account");
+  expect(t.sent[0]?.text).toContain("its Antigravity account");
   const state = await t.store.read();
   expect(state.accounts[0]?.modelLimits).toHaveProperty("synthetic-model");
   expect(state.accounts[0]?.limitedUntil).toBeNull();

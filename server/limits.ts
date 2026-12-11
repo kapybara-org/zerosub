@@ -131,7 +131,19 @@ export function detectCodexLimit(event: TurnEvent, now: Date = new Date()): Limi
   return null;
 }
 
-export function detectAntigravityLimit(event: TurnEvent): LimitHit | null {
+export function detectAntigravityLimit(event: TurnEvent, now = new Date()): LimitHit | null {
+  // ACP can surface this exact provider notice as the final reply.
+  const individual = /^(?:(?:RESOURCE_EXHAUSTED \(code 429\)|error):\s*)?Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in ((?:\d+[hms])+)[.!]?$/i;
+  for (const text of notices(event, true)) {
+    const line = firstLine(text);
+    const match = individual.exec(line);
+    if (!match) continue;
+    const seconds = [...match[1]!.matchAll(/(\d+)([hms])/gi)].reduce(
+      (sum, [, count, unit]) => sum + Number(count) * (unit?.toLowerCase() === "h" ? 3600 : unit?.toLowerCase() === "m" ? 60 : 1), 0,
+    );
+    const reset = new Date(now.getTime() + seconds * 1000);
+    return { message: line, kind: "window", resetsAt: Number.isFinite(reset.getTime()) ? reset.toISOString() : null };
+  }
   const message = notices(event, false).find((text) => /(?:^|:\s*)The quota has been exceeded\.?$/i.test(firstLine(text)));
   return message ? { message: firstLine(message), kind: "window", resetsAt: null } : null;
 }

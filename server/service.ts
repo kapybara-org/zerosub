@@ -2189,7 +2189,7 @@ export class Service {
         : `its ${FAMILY_LABEL[family]} account (${account.label}) was signed out`) +
       (paid ? ` and every other ChatGPT account is out too, so it moved to Azure OpenAI (${next.label}, a paid API billed per token)` : "");
     try {
-      const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto");
+      const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto", endedAt);
       this.switchGuard.note(agentId, now);
       await this.appendRow(paseo, agentId, {
         ...base,
@@ -3674,13 +3674,17 @@ export class Service {
     why: string,
     timeline: readonly AgentTimelineItem[] | undefined,
     source: "auto" | "user",
+    endedAt?: number,
   ): Promise<Continuation> {
     if (target.family === "codex") return this.continuations.continue(paseo, agentId, target, why, source);
-    return continueInNewAgent({
+    if (endedAt !== undefined && !(await this.untouchedSince(paseo, agentId, endedAt))) {
+      throw new Error("The original chat was used or closed after the quota error.");
+    }
+    const items = timeline ?? (await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 500 })).entries.map((entry) => entry.item);
+    const continuation = await continueInNewAgent({
       paseo,
       sourceAgentId: agentId,
-      timeline,
-      why,
+      deferPrompt: true,
       previous: FAMILY_LABEL[target.family],
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: target.id,
@@ -3694,6 +3698,20 @@ export class Service {
         });
       },
     });
+    const created = await waitForCreated(paseo, continuation.agentId);
+    const state = await this.store.read();
+    const current = findAccount(state, target.id);
+    if (!created || !ready(created) || created.lastUserMessageAt ||
+        !current?.signedIn || current.disabled || current.identity !== target.identity ||
+        state.sessions[continuation.agentId]?.accountId !== target.id ||
+        state.bindings[continuation.agentId]?.accountId !== target.id) {
+      throw new Error(`The new tab is not ready on ${target.label}. No conversation context was sent.`);
+    }
+    if (endedAt !== undefined && !(await this.untouchedSince(paseo, agentId, endedAt))) {
+      throw new Error("The original chat was used or closed during the switch. No conversation context was sent.");
+    }
+    await paseo.agents.ref(continuation.agentId).send(continuationPrompt(buildTranscript(items), why, FAMILY_LABEL[target.family]));
+    return continuation;
   }
 
   // ------------------------------------------------------------------ reopening sessions
