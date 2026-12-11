@@ -10,7 +10,7 @@ describe("Antigravity accounts", () => {
   it("recognizes the CLI's individual quota reply and reads its reset countdown", () => {
     const hit = detectAntigravityLimit({
       outcome: { kind: "completed" },
-      timeline: [{ type: "assistant_message", text: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 40h32m16s." }],
+      timeline: [{ type: "assistant_message", text: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 40h32m16s." }],
     }, new Date("2026-12-11T00:00:00Z"));
     expect(hit).toMatchObject({ kind: "window", resetsAt: "2026-12-12T16:32:16.000Z" });
     expect(detectAntigravityLimit({

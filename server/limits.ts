@@ -133,7 +133,7 @@ export function detectCodexLimit(event: TurnEvent, now: Date = new Date()): Limi
 
 export function detectAntigravityLimit(event: TurnEvent, now = new Date()): LimitHit | null {
   // ACP can surface this exact provider notice as the final reply.
-  const individual = /^(?:(?:RESOURCE_EXHAUSTED \(code 429\)|error):\s*)?Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in ((?:\d+[hms])+)[.!]?$/i;
+  const individual = /^(?:⚠️?\s*)?(?:(?:RESOURCE_EXHAUSTED \(code 429\)|error):\s*)?Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in ((?:\d+[hms])+)[.!]?$/i;
   for (const text of notices(event, true)) {
     const line = firstLine(text);
     const match = individual.exec(line);
