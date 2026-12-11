@@ -583,6 +583,11 @@ describe("a running agent's control, as the account button shows it", () => {
     const chatgpt = [account("a", { family: "codex", isDefault: true }), account("b", { family: "codex" })];
     const thread = agentFace(running(chatgpt, { family: "codex", accountId: "a", movable: false, pinned: true }), "agent-1")!;
     expect(thread.entries.map((entry) => entry.label)).toEqual(["a", "Continue on b", "Manage accounts…"]);
+    const agy = running([account("a", { family: "antigravity" }), account("b", { family: "antigravity" })],
+      { family: "antigravity", accountId: "a", movable: false });
+    expect(agentChoices(agy, "agent-1")?.options.map((option) => option.label)).toContain("Switch to b");
+    expect(agentFace(agy, "agent-1")?.entries.map((entry) => entry.label)).toContain("Switch to b");
+
   });
 
   it("names a ChatGPT agent's provider in the pill's tooltip and on the list, as the account button does", () => {

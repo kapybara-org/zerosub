@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UsageWindow } from "../shared/model";
-import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type RedeemReply, type UsageRead } from "./adapter";
+import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
 import { providerCommand } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
+import { detectAntigravityLimit } from "./limits";
 import { readJson } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 
@@ -58,6 +59,70 @@ export function parseAntigravityUsage(output: string): UsageWindow[] {
     windows.set(id, { id, label: `${span} · ${group}`, usedPercent: 100 - left, resetsAt: Number.isFinite(resets) ? new Date(resets).toISOString() : null });
   }
   return [...windows.values()];
+}
+
+/** Paseo's Antigravity provider wraps the native conversation ID in its persistence token. */
+export function antigravityConversationId(sessionId: string): string | null {
+  if (!sessionId.startsWith("plugin:")) return sessionId;
+  try {
+    const value = JSON.parse(sessionId.slice("plugin:".length)) as { version?: number; data?: { conversationId?: unknown; sessionId?: unknown } } | null;
+    const id = value?.data?.conversationId ?? value?.data?.sessionId;
+    return value?.version === 1 && typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Snapshot a single conversation without sharing either login's profile. */
+export async function copyAntigravityConversation(id: string, from: string | null, to: string | null): Promise<boolean> {
+  if (process.platform !== "linux" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
+  if ((from ?? homedir()) === (to ?? homedir())) return false;
+  const directory = join(to ?? homedir(), ".gemini", "antigravity-cli", "conversations");
+  const src = join(from ?? homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`);
+  const dest = join(directory, `${id}.db`);
+  const source = await conversationFile(src);
+  if (!source?.isFile()) return false;
+  const existing = await conversationFile(dest);
+  const wal = await conversationFile(src + "-wal");
+  const freshness = Math.max(source.mtimeMs, wal?.mtimeMs ?? 0);
+  if (existing && (!existing.isFile() || existing.mtimeMs > freshness)) return false;
+  if (await conversationInUse(dest)) return false;
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const temporary = await mkdtemp(join(directory, ".zerosub-"));
+  try {
+    const backup = join(temporary, "conversation.db");
+    const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
+    if (result.code !== 0) return false;
+    await chmod(backup, 0o600);
+    await utimes(backup, source.atime, new Date(Math.floor(freshness)));
+    if (await conversationInUse(dest)) return false;
+    if (existing) {
+      const latest = await lstat(dest);
+      if (latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
+      await rename(backup, dest);
+    } else {
+      await link(backup, dest);
+    }
+    return true;
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+async function conversationFile(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function conversationInUse(path: string): Promise<boolean> {
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    if (await conversationFile(path + suffix)) return true;
+  }
+  return false;
 }
 
 export class AntigravityAdapter implements FamilyAdapter {
@@ -118,7 +183,7 @@ export class AntigravityAdapter implements FamilyAdapter {
     return { outcome: "none", message: "Antigravity has no banked resets in ZeroSub.", left: null };
   }
 
-  detectLimit(): null { return null; }
+  detectLimit(event: TurnEvent) { return detectAntigravityLimit(event); }
   detectSignOut(): null { return null; }
 }
 

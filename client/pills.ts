@@ -367,7 +367,7 @@ function menuEntries(
   const items: MenuEntry[] = accounts.map((account, index) => ({
     kind: "item",
     id: `account-${index}`,
-    title: account.id === current.id || movable || stays ? accountName(state, account, now) : `Continue on ${account.label}`,
+    title: account.id === current.id || movable || stays ? accountName(state, account, now) : family === "antigravity" ? `Switch to ${account.label}` : `Continue on ${account.label}`,
     detail: usageLine(account, now),
     icon: account.id === current.id ? "CircleCheck" : movable || stays ? "Circle" : "ArrowRightLeft",
     // With automatic switching on, an account at its limit would only pass the agent on (the server refuses it too).

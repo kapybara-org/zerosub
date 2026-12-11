@@ -138,7 +138,7 @@ export function agentChoices(state: StateView, agentId: string): AccountChoices 
   const stays = !route.movable && !HAND_OFF[route.family];
   for (const account of accounts) {
     if (stays || account === current || !takesAgents(state, account)) continue;
-    options.push({ value: account.id, label: route.movable ? account.label : `Continue on ${account.label}`, description: detail(account, next(account)) });
+    options.push({ value: account.id, label: route.movable ? account.label : route.family === "antigravity" ? `Switch to ${account.label}` : `Continue on ${account.label}`, description: detail(account, next(account)) });
   }
   if (route.pinned && route.movable) {
     const fallback = accounts.find((account) => account.isDefault);
@@ -170,7 +170,7 @@ export function agentFace(
     if (!account || (account === current && route.pendingAccountId)) return { id: option.value, label: option.label };
     const name = accountName(state, account, now);
     const usage = usageLine(account, now);
-    return { id: option.value, label: account === current || route.movable ? name : `Continue on ${name}`, ...(usage ? { description: usage } : {}) };
+    return { id: option.value, label: account === current || route.movable ? name : route.family === "antigravity" ? `Switch to ${name}` : `Continue on ${name}`, ...(usage ? { description: usage } : {}) };
   });
   return { icon: choices.icon, value: { id: choices.value, label: pillLabel(state, current, route, now) }, tooltip: pillTitle(state, current, route, now), entries, choices };
 }
