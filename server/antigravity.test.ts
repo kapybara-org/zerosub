@@ -1,5 +1,6 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -29,6 +30,23 @@ describe("Antigravity accounts", () => {
         execFileSync("sqlite3", [db(from), "CREATE TABLE history (message); INSERT INTO history VALUES ('first');"]);
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
         expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\n");
+        // An untouched installed snapshot must not look newer than its own source.
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
+        execFileSync("sqlite3", [db(from), "PRAGMA journal_mode=WAL;"]);
+        const writer = spawn("sqlite3", ["-batch", db(from)]);
+        const exited = once(writer, "exit");
+        try {
+          const written = once(writer.stdout, "data");
+          writer.stdin.write("INSERT INTO history VALUES ('from WAL'); SELECT 'written';\n");
+          expect(String((await written)[0])).toContain("written");
+          const stale = new Date(Date.now() - 10000);
+          await utimes(db(from), stale, stale);
+          expect(await copyAntigravityConversation(id, from, to)).toBe(true);
+          expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\nfrom WAL\n");
+        } finally {
+          writer.stdin.end();
+          await exited;
+        }
         const newer = new Date(Date.now() + 1000);
         await utimes(db(to), newer, newer);
         expect(await copyAntigravityConversation(id, from, to)).toBe(false);

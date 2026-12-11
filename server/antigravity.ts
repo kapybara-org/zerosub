@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UsageWindow } from "../shared/model";
@@ -80,11 +80,12 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   const directory = join(to ?? homedir(), ".gemini", "antigravity-cli", "conversations");
   const src = join(from ?? homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`);
   const dest = join(directory, `${id}.db`);
-  const source = await lstat(src);
-  if (!source.isFile()) return false;
+  const source = await conversationFile(src);
+  if (!source?.isFile()) return false;
   const existing = await conversationFile(dest);
   const wal = await conversationFile(src + "-wal");
-  if (existing && (!existing.isFile() || existing.mtimeMs > Math.max(source.mtimeMs, wal?.mtimeMs ?? 0))) return false;
+  const freshness = Math.max(source.mtimeMs, wal?.mtimeMs ?? 0);
+  if (existing && (!existing.isFile() || existing.mtimeMs > freshness)) return false;
   if (await conversationInUse(dest)) return false;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = await mkdtemp(join(directory, ".zerosub-"));
@@ -93,6 +94,7 @@ export async function copyAntigravityConversation(id: string, from: string | nul
     const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
     if (result.code !== 0) return false;
     await chmod(backup, 0o600);
+    await utimes(backup, source.atime, new Date(Math.floor(freshness)));
     if (await conversationInUse(dest)) return false;
     if (existing) {
       const latest = await lstat(dest);

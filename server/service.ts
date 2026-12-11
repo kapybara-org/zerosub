@@ -3735,10 +3735,11 @@ export class Service {
     if (result?.outcome === "failed" && result.timedOut) {
       throw new Error("Paseo did not confirm the Antigravity reload. Check the original tab before retrying.");
     }
-    if (result?.outcome === "reopened" || (await this.store.read()).sessions[agentId]?.accountId !== from.id) {
+    if (result?.outcome === "reopened" || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
       const restored = await this.reopenAgent(paseo, agentId, { sameConversation: true });
       const original = restored.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
-      if (original?.runtimeInfo?.sessionId !== sessionId || (await this.store.read()).sessions[agentId]?.accountId !== from.id) {
+      if (restored.outcome === "deferred") this.deferred.delete(agentId);
+      if (original?.runtimeInfo?.sessionId !== sessionId || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
         throw new Error("Paseo could not restore the original Antigravity session. Check that tab before retrying.");
       }
     }
