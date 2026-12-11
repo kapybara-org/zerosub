@@ -1659,6 +1659,10 @@ export class Service {
         return;
       }
       const hit = azure ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
+      if (hit && family === "antigravity") {
+        const model = await this.modelOf(context.paseo, agentId);
+        if (model && model !== "default") hit.scope = model;
+      }
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
       const refusal = azure ? detectAzureSignOut(turn) : bedrock ? (bedrockRefusal?.message ?? null) : adapter.detectSignOut(turn);
       const problem: Problem | null = hit
@@ -2181,8 +2185,8 @@ export class Service {
     const paid = isPaidStandIn(next, this.prefs.paidApiFallback);
     const why =
       (reason === "limit"
-        ? `its ChatGPT account (${account.label}) reached its usage limit`
-        : `its ChatGPT account (${account.label}) was signed out`) +
+        ? `its ${FAMILY_LABEL[family]} account (${account.label}) reached its usage limit`
+        : `its ${FAMILY_LABEL[family]} account (${account.label}) was signed out`) +
       (paid ? ` and every other ChatGPT account is out too, so it moved to Azure OpenAI (${next.label}, a paid API billed per token)` : "");
     try {
       const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto");
@@ -3677,6 +3681,7 @@ export class Service {
       sourceAgentId: agentId,
       timeline,
       why,
+      previous: FAMILY_LABEL[target.family],
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: target.id,
       bind: async (newAgentId) => {
@@ -4946,7 +4951,7 @@ export class Service {
             paseo,
             agentId,
             target,
-            `you moved the work to your ChatGPT account "${target.label}"`,
+            `you moved the work to your ${FAMILY_LABEL[family]} account "${target.label}"`,
             undefined,
             "user",
           ));

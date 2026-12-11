@@ -131,6 +131,11 @@ export function detectCodexLimit(event: TurnEvent, now: Date = new Date()): Limi
   return null;
 }
 
+export function detectAntigravityLimit(event: TurnEvent): LimitHit | null {
+  const message = notices(event, false).find((text) => /(?:^|:\s*)The quota has been exceeded\.?$/i.test(firstLine(text)));
+  return message ? { message: firstLine(message), kind: "window", resetsAt: null } : null;
+}
+
 /** A turn that failed because the account's login is no longer valid. */
 export function detectClaudeSignOut(event: TurnEvent): string | null {
   for (const text of notices(event, true)) if (CLAUDE_SIGNED_OUT.test(firstLine(text))) return firstLine(text);

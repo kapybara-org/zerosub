@@ -12,6 +12,7 @@ import type { FamilyResolver } from "./families";
 import { preferences } from "../shared/preferences";
 import type { SwitchRow } from "../shared/timeline";
 import { absentPi } from "./fakes.test-support";
+import { AntigravityAdapter } from "./antigravity";
 
 type PaseoApi = PluginHookContext["paseo"];
 type Create = Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
@@ -34,18 +35,18 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
-async function setup() {
+async function setup(family: "codex" | "antigravity" = "codex") {
   const path = join(dir, "state.json");
   let store = new StateStore(path);
   const accounts = ["a", "b", "c"].map((id) => StoredAccountSchema.parse({
-    id, family: "codex", label: id.toUpperCase(), kind: "managed", home: join(dir, id),
+    id, family, label: id.toUpperCase(), kind: "managed", home: join(dir, id),
     identity: `chatgpt|${id}`, email: `${id}@example.invalid`, createdAt: "2026-10-01T00:00:00Z",
   }));
   await store.update((draft) => {
     draft.accounts = accounts;
-    draft.defaults.codex = "a";
+    draft.defaults[family] = "a";
     draft.bindings.root = { accountId: "a", source: "thread", at: "now" };
-    draft.sessions.root = { accountId: "a", family: "codex", openedAt: "now" };
+    draft.sessions.root = { accountId: "a", family, openedAt: "now" };
   });
   const agents = new Map<string, Snapshot>();
   const timelines = new Map<string, Entry[]>();
@@ -53,7 +54,7 @@ async function setup() {
   let clock = 0;
   function addAgent(id: string, values: Partial<Snapshot> = {}) {
     const agent = {
-      id, provider: "codex", model: "synthetic-model", title: "Fix the build", cwd: dir, workspaceId: "workspace-1",
+      id, provider: family, model: "synthetic-model", title: "Fix the build", cwd: dir, workspaceId: "workspace-1",
       status: "idle", currentModeId: "full-access", thinkingOptionId: "high", labels: {},
       features: [{ type: "toggle", id: "fast_mode", value: true, label: "Fast" }],
       archivedAt: null, lastUserMessageAt: "2026-10-01T00:00:00Z", pendingPermissions: [], ...values,
@@ -81,7 +82,7 @@ async function setup() {
     // Assert the real routing prerequisite: pre-binding exists before create can open a session.
     expect(binding.accountId).toBeTruthy();
     addAgent(request.agentId!, { labels: request.labels, title: request.title, currentModeId: request.config.modeId ?? null, lastUserMessageAt: null });
-    await store.update((draft) => { draft.sessions[request.agentId!] = { accountId: binding.accountId, family: "codex", openedAt: "now" }; });
+    await store.update((draft) => { draft.sessions[request.agentId!] = { accountId: binding.accountId, family, openedAt: "now" }; });
     if (request.prompt) add(request.agentId!, { type: "user_message", text: request.prompt, clientMessageId: request.clientMessageId });
   });
   const send = vi.fn(async (id: string, text: string, options?: { messageId?: string }) => {
@@ -121,14 +122,46 @@ async function setup() {
     detectSignOut: () => null, env: async (home: string) => ({ CODEX_HOME: home }), prepareHome: async () => {},
     redeemReset: async () => ({ outcome: "reset", message: "Synthetic reset", left: 0 }),
   } as unknown as FamilyAdapter;
-  const service = () => {
-    const made = new Service({ codex: adapter, claude: adapter, pi: absentPi() }, store, { resolve: async () => ({ codex: "codex" }) } as unknown as FamilyResolver);
+  const service = (antigravity = new AntigravityAdapter()) => {
+    const made = new Service({ codex: adapter, claude: adapter, pi: absentPi(), antigravity }, store, { resolve: async () => ({ [family]: family }) } as unknown as FamilyResolver);
     services.push(made);
     return made;
   };
   const restart = () => { store = new StateStore(path); return new CodexContinuations(store); };
   return { path, get store() { return store; }, accounts, agents, addAgent, timelines, epochs, add, created, sent, notes, create, send, refetch, paseo, switchTo, manager, service, restart };
 }
+
+it("continues an Antigravity chat on the selected account without changing its original binding", async () => {
+  const t = await setup("antigravity");
+  const result = await t.service().setAgentAccount(t.paseo, "root", "b");
+  expect(t.created).toHaveLength(1);
+  const request = t.created[0]!;
+  expect(request.config.provider).toBe("antigravity/synthetic-model");
+  expect(request.prompt).toContain('your Antigravity account "B"');
+  expect(request.prompt).toContain("Repair the build; preserve the public API.");
+  const state = await t.store.read();
+  expect(state.bindings.root?.accountId).toBe("a");
+  expect(state.bindings[result.continuedIn!.agentId]?.accountId).toBe("b");
+  expect(t.notes.at(-1)?.row).toMatchObject({ family: "antigravity", outcome: "continued" });
+});
+
+it("automatically continues an Antigravity chat after its model hits a quota", async () => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  await service.onTurnEnded({
+    agent: t.agents.get("root"), turnId: "quota-turn", timeline: [],
+    outcome: { kind: "failed", error: { message: "The quota has been exceeded." } },
+  } as never, { paseo: t.paseo } as never);
+  expect(t.created).toHaveLength(1);
+  expect(t.created[0]!.prompt).toContain("its Antigravity account");
+  const state = await t.store.read();
+  expect(state.accounts[0]?.modelLimits).toHaveProperty("synthetic-model");
+  expect(state.accounts[0]?.limitedUntil).toBeNull();
+  expect(state.bindings[t.created[0]!.agentId!]?.accountId).toBe("b");
+  expect(t.notes.at(-1)?.row).toMatchObject({ reason: "limit", outcome: "continued" });
+});
 
 describe("Codex account continuations", () => {
   it("starts a hand-off from ZeroSub's Fast at Standard and names its account for the create hook", async () => {

@@ -3,9 +3,10 @@ import { mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UsageWindow } from "../shared/model";
-import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type RedeemReply, type UsageRead } from "./adapter";
+import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
 import { providerCommand } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
+import { detectAntigravityLimit } from "./limits";
 import { readJson } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 
@@ -118,7 +119,7 @@ export class AntigravityAdapter implements FamilyAdapter {
     return { outcome: "none", message: "Antigravity has no banked resets in ZeroSub.", left: null };
   }
 
-  detectLimit(): null { return null; }
+  detectLimit(event: TurnEvent) { return detectAntigravityLimit(event); }
   detectSignOut(): null { return null; }
 }
 
