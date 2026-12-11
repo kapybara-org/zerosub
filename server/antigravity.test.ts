@@ -2,11 +2,18 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, parseAntigravityUsage } from "./antigravity";
 import { familiesFromConfig } from "./families";
 import { detectAntigravityLimit } from "./limits";
 
 describe("Antigravity accounts", () => {
+  it("reads the native conversation ID from Paseo's versioned persistence token", () => {
+    const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
+    expect(antigravityConversationId(`plugin:${JSON.stringify({ version: 1, data: { conversationId: id } })}`)).toBe(id);
+    expect(antigravityConversationId(`plugin:${JSON.stringify({ version: 1, data: { sessionId: id } })}`)).toBe(id);
+    expect(antigravityConversationId("plugin:invalid")).toBeNull();
+    expect(antigravityConversationId('plugin:{"version":2,"data":{"conversationId":"unknown"}}')).toBeNull();
+  });
   it("recognizes the CLI's individual quota reply and reads its reset countdown", () => {
     const hit = detectAntigravityLimit({
       outcome: { kind: "completed" },

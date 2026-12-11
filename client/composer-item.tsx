@@ -138,7 +138,7 @@ export function agentChoices(state: StateView, agentId: string): AccountChoices 
   const stays = !route.movable && !HAND_OFF[route.family];
   for (const account of accounts) {
     if (stays || account === current || !takesAgents(state, account)) continue;
-    options.push({ value: account.id, label: route.movable ? account.label : `Continue on ${account.label}`, description: detail(account, next(account)) });
+    options.push({ value: account.id, label: route.movable ? account.label : route.family === "antigravity" ? `Switch to ${account.label}` : `Continue on ${account.label}`, description: detail(account, next(account)) });
   }
   if (route.pinned && route.movable) {
     const fallback = accounts.find((account) => account.isDefault);

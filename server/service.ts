@@ -97,6 +97,7 @@ import { Mutex } from "./json-file";
 import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
 import { equivalentMode, withinMode } from "./modes";
+import { antigravityConversationId, copyAntigravityConversation } from "./antigravity";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
@@ -2171,7 +2172,16 @@ export class Service {
       return this.moveOff(paseo, agentId, family, account.id, row, endedAt);
     }
 
-    // A ChatGPT thread can't move to another account; carry the work on in a new agent there.
+    if (family === "antigravity" && await this.untouchedSince(paseo, agentId, endedAt) &&
+        await this.switchAntigravityInPlace(paseo, agentId, account, next, "auto")) {
+      this.switchGuard.note(agentId, now);
+      const continued = this.prefs.autoContinue && await this.untouchedSince(paseo, agentId, endedAt);
+      await this.appendRow(paseo, agentId, { ...base, to: next.label, reason, outcome: "switched", sameConversation: true, continued });
+      if (continued) await this.carryOn(paseo, agentId, endedAt);
+      return;
+    }
+
+    // If the native session cannot move, carry the work on in a new agent.
     if (!this.prefs.autoContinue || !HAND_OFF[family]) {
       await this.appendRow(paseo, agentId, {
         ...base,
@@ -3667,6 +3677,54 @@ export class Service {
     );
   }
 
+  private async switchAntigravityInPlace(
+    paseo: PaseoApi, agentId: string, from: StoredAccount, to: StoredAccount, source: "auto" | "user",
+  ): Promise<boolean> {
+    const before = await snapshot(paseo, agentId);
+    const sessionId = before?.runtimeInfo?.sessionId;
+    if (!before || !sessionId || !ready(before) || before.status === "closed") return false;
+    const nativeId = antigravityConversationId(sessionId);
+    if (!nativeId) return false;
+    const copied = await copyAntigravityConversation(nativeId, this.homeNow(from), this.homeNow(to)).catch((error: unknown) => {
+      log(`could not snapshot Antigravity conversation for ${agentId}`, error);
+      return false;
+    });
+    if (!copied) return false;
+    const current = await snapshot(paseo, agentId);
+    if (!current || !ready(current) || current.lastUserMessageAt !== before.lastUserMessageAt) {
+      throw new Error("The original chat changed during the switch. Try again when it is idle.");
+    }
+    let previous: Binding | undefined;
+    const switched: Binding = { accountId: to.id, source, at: new Date().toISOString() };
+    await this.store.update((draft) => {
+      const target = findAccount(draft, to.id);
+      if (!target?.signedIn || target.disabled || target.identity !== to.identity ||
+          this.runningOn(draft, agentId, "antigravity") !== from.id) {
+        throw new Error("The Antigravity account changed during the switch. Check Accounts and try again.");
+      }
+      previous = draft.bindings[agentId];
+      draft.bindings[agentId] = switched;
+    });
+    const result = await this.reopenAgent(paseo, agentId, { sameConversation: true });
+    const after = await snapshot(paseo, agentId);
+    if (result.outcome === "reopened" && after?.runtimeInfo?.sessionId === sessionId &&
+        (await this.store.read()).sessions[agentId]?.accountId === to.id) return true;
+
+    this.deferred.delete(agentId);
+    await this.store.update((draft) => {
+      if (!sameBinding(draft.bindings[agentId], switched)) return;
+      if (previous) draft.bindings[agentId] = previous;
+      else draft.bindings[agentId] = { accountId: from.id, source: "thread", at: new Date().toISOString() };
+    });
+    if (result.outcome === "failed" && result.timedOut) {
+      throw new Error("Paseo did not confirm the Antigravity reload. Check the original tab before retrying.");
+    }
+    if (result.outcome === "reopened" || result.outcome === "failed") {
+      await this.reopenAgent(paseo, agentId, { sameConversation: true });
+    }
+    return false;
+  }
+
   private async continueElsewhere(
     paseo: PaseoApi,
     agentId: string,
@@ -4965,6 +5023,16 @@ export class Service {
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
         const from = findAccount(state, current)?.label ?? null;
         const handoff = (async (): Promise<ReopenSummary> => {
+          const original = findAccount(state, current);
+          if (family === "antigravity" && original && await this.withSwitch(agentId, () =>
+            this.switchAntigravityInPlace(paseo, agentId, original, target, "user"))) {
+            await this.appendRow(paseo, agentId, {
+              family, from, to: target.label, reason: "manual", resetsAt: null,
+              continued: false, continuedIn: null, toFamily: null, toProvider: null,
+              outcome: "switched", sameConversation: true, detail: null, at: new Date().toISOString(),
+            });
+            return { ...emptySummary(), reopened: [agentId] };
+          }
           const continuation = await this.withSwitch(agentId, () => this.continueElsewhere(
             paseo,
             agentId,
