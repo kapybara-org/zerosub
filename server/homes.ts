@@ -1,5 +1,6 @@
 import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ApiKeyKind, ApiSummary, Family, TrafficSwitches } from "../shared/model";
 import { AZURE_FILE, isAzureHome, syncAzureConfig } from "./azure";
@@ -1181,12 +1182,17 @@ export async function codexSqliteHome(): Promise<string | null> {
 
 // --------------------------------------------------------------------------- Grok
 
+// Linux Grok includes these sources in its sandbox plan and rejects retargetable paths.
+const GROK_POLICY_SOURCES: readonly string[] = [
+  "hooks", "hooks-paths", "config.toml", "trusted_folders.toml", "sandbox.toml", "bundled", "bundles",
+];
+
 /**
  * Per-account entries in a Grok home: the login (`auth.json`, or a file `GROK_AUTH_PATH` names there),
  * MCP sign-ins, what Grok fetched for this account (settings, model list, experiments, the team's
  * managed config and requirements), and the running processes' own state: locks, sockets, the leader,
- * logs, crash reports and trace uploads (sent with this account's login). The rest, sessions included,
- * is shared, so an agent reopens on another account with its conversation.
+ * logs, crash reports and trace uploads (sent with this account's login). Linux also keeps real
+ * copies of the sandbox policy sources. The rest, including sessions, is shared.
  */
 const GROK_PRIVATE = new Set([
   "auth.json",
@@ -1208,9 +1214,31 @@ const GROK_PRIVATE = new Set([
   ".metadata_version",
 ]);
 
+const GROK_POLICY_COPIES = ".zerosub-grok-policy.json";
+
+async function grokPolicyFingerprint(path: string): Promise<string> {
+  const entry = await lstat(path);
+  const hash = createHash("sha256");
+  hash.update(JSON.stringify(entry.mode));
+  if (entry.isSymbolicLink()) {
+    hash.update(await readlink(path));
+  } else if (entry.isDirectory()) {
+    for (const name of (await readdir(path)).sort()) {
+      hash.update(JSON.stringify([name, await grokPolicyFingerprint(join(path, name))]));
+    }
+  } else if (entry.isFile()) {
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+  } else {
+    throw new Error(`Unsupported Grok policy source: ${path}`);
+  }
+  return hash.digest("hex");
+}
+
 export function grokPrivate(name: string): boolean {
   return (
     GROK_PRIVATE.has(name) ||
+    name === GROK_POLICY_COPIES ||
+    (process.platform === "linux" && GROK_POLICY_SOURCES.includes(name)) ||
     isTemporary(name) ||
     /auth|credential|token|secret/i.test(name) ||
     name.startsWith("leader") ||
@@ -1219,10 +1247,60 @@ export function grokPrivate(name: string): boolean {
 }
 
 export async function prepareGrokHome(home: string, force = false): Promise<void> {
-  const last = lastSync.get(home);
-  if (!force && last && Date.now() - last < SYNC_TTL_MS) return;
-  await syncOverlay(home, { main: mainGrokHome(), shareDirs: ["sessions"], isPrivate: grokPrivate });
-  lastSync.set(home, Date.now());
+  await withHome(home, async () => {
+    const last = lastSync.get(home);
+    if (!force && last && Date.now() - last < SYNC_TTL_MS) return;
+    const main = mainGrokHome();
+    await syncOverlay(home, { main, shareDirs: ["sessions"], isPrivate: grokPrivate });
+    if (process.platform === "linux") {
+      const manifest = join(home, GROK_POLICY_COPIES);
+      const copies = await readJsonObject(manifest) ?? {};
+      for (const name of GROK_POLICY_SOURCES) {
+        const source = await realpath(join(main, name)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (!source) continue;
+        const target = join(home, name);
+        const entry = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        if (entry?.isSymbolicLink()) {
+          // Keep account-specific links; only convert the link made by the old overlay.
+          if (resolve(home, await readlink(target)) !== source) continue;
+        } else if (entry) {
+          const previous = copies[name];
+          if (typeof previous !== "string" || await grokPolicyFingerprint(target) !== previous) continue;
+          if (await grokPolicyFingerprint(source) === previous) continue;
+        }
+
+        const temporary = join(home, `.${randomBytes(6).toString("hex")}.tmp`);
+        try {
+          await cp(source, temporary, { recursive: true, verbatimSymlinks: true });
+          const fingerprint = await grokPolicyFingerprint(temporary);
+          if (entry && (entry.isDirectory() || (await lstat(temporary)).isDirectory())) {
+            const backup = `${temporary}.previous`;
+            await rename(target, backup);
+            try {
+              await rename(temporary, target);
+            } catch (error) {
+              await rename(backup, target);
+              throw error;
+            }
+            await rm(backup, { force: true, recursive: true });
+          } else {
+            await rename(temporary, target);
+          }
+          copies[name] = fingerprint;
+          await writeJsonAtomically(manifest, copies);
+        } finally {
+          await rm(temporary, { recursive: true, force: true });
+        }
+      }
+    }
+    lastSync.set(home, Date.now());
+  });
 }
 
 // --------------------------------------------------------------------------- Cursor
