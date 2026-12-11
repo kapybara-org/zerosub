@@ -170,7 +170,7 @@ export function agentFace(
     if (!account || (account === current && route.pendingAccountId)) return { id: option.value, label: option.label };
     const name = accountName(state, account, now);
     const usage = usageLine(account, now);
-    return { id: option.value, label: account === current || route.movable ? name : `Continue on ${name}`, ...(usage ? { description: usage } : {}) };
+    return { id: option.value, label: account === current || route.movable ? name : route.family === "antigravity" ? `Switch to ${name}` : `Continue on ${name}`, ...(usage ? { description: usage } : {}) };
   });
   return { icon: choices.icon, value: { id: choices.value, label: pillLabel(state, current, route, now) }, tooltip: pillTitle(state, current, route, now), entries, choices };
 }

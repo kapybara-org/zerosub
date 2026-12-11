@@ -142,7 +142,7 @@ export function detectAntigravityLimit(event: TurnEvent, now = new Date()): Limi
       (sum, [, count, unit]) => sum + Number(count) * (unit?.toLowerCase() === "h" ? 3600 : unit?.toLowerCase() === "m" ? 60 : 1), 0,
     );
     const reset = new Date(now.getTime() + seconds * 1000);
-    return { message: line, kind: "window", resetsAt: Number.isFinite(reset.getTime()) ? reset.toISOString() : null };
+    return { message: line, kind: "window", resetsAt: seconds > 0 && Number.isFinite(reset.getTime()) ? reset.toISOString() : null };
   }
   const message = notices(event, false).find((text) => /(?:^|:\s*)The quota has been exceeded\.?$/i.test(firstLine(text)));
   return message ? { message: firstLine(message), kind: "window", resetsAt: null } : null;

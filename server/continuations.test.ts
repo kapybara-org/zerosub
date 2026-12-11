@@ -13,6 +13,7 @@ import { preferences } from "../shared/preferences";
 import type { SwitchRow } from "../shared/timeline";
 import { absentPi } from "./fakes.test-support";
 import { AntigravityAdapter } from "./antigravity";
+import * as antigravity from "./antigravity";
 
 type PaseoApi = PluginHookContext["paseo"];
 type Create = Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
@@ -130,6 +131,48 @@ async function setup(family: "codex" | "antigravity" = "codex") {
   const restart = () => { store = new StateStore(path); return new CodexContinuations(store); };
   return { path, get store() { return store; }, accounts, agents, addAgent, timelines, epochs, add, created, sent, notes, create, send, refetch, paseo, switchTo, manager, service, restart };
 }
+
+it.each(["manual", "automatic", "rollback"] as const)("handles an Antigravity same-tab %s switch", async (mode) => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  const root = t.agents.get("root")!;
+  const sessionId = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
+  root.runtimeInfo = { provider: "antigravity", sessionId };
+  const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockResolvedValue(true);
+  const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+  const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+    ...ref(id),
+    async reload() {
+      const agentId = typeof id === "string" ? id : id.id;
+      await service.onSessionOpen({ agentId, workspaceId: root.workspaceId ?? null, provider: "antigravity", cwd: dir, reason: "refresh", purpose: "interactive", env: {} }, { paseo: t.paseo } as never);
+      const account = (await t.store.read()).sessions[agentId]?.accountId;
+      root.runtimeInfo = { provider: "antigravity", sessionId: mode === "rollback" && account === "b" ? "changed" : sessionId };
+    },
+  } as ReturnType<typeof ref>));
+  try {
+    if (mode === "automatic") {
+      root.status = "running";
+      setTimeout(() => { root.status = "idle"; }, 30);
+      await service.onTurnEnded({
+        agent: root, turnId: "quota-turn", timeline: [],
+        outcome: { kind: "failed", error: { message: "The quota has been exceeded." } },
+      } as never, { paseo: t.paseo } as never);
+      expect(t.sent.at(-1)?.id).toBe("root");
+    } else {
+      const result = await service.setAgentAccount(t.paseo, "root", "b");
+      expect(result.reopened).toEqual(mode === "rollback" ? [] : ["root"]);
+    }
+    expect(copy).toHaveBeenCalledWith(sessionId, join(dir, "a"), join(dir, "b"));
+    expect((await t.store.read()).sessions.root?.accountId).toBe(mode === "rollback" ? "a" : "b");
+    expect(t.created).toHaveLength(mode === "rollback" ? 1 : 0);
+    expect(root.runtimeInfo.sessionId).toBe(sessionId);
+  } finally {
+    refs.mockRestore();
+    copy.mockRestore();
+  }
+});
 
 it("continues an Antigravity chat on the selected account without changing its original binding", async () => {
   const t = await setup("antigravity");

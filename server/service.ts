@@ -1662,7 +1662,7 @@ export class Service {
       const hit = azure ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
       if (hit && family === "antigravity") {
         const model = await this.modelOf(context.paseo, agentId);
-        if (model && model !== "default") hit.scope = model;
+        if (model && model.toLowerCase() !== "default") hit.scope = model;
       }
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
       const refusal = azure ? detectAzureSignOut(turn) : bedrock ? (bedrockRefusal?.message ?? null) : adapter.detectSignOut(turn);
@@ -2172,12 +2172,20 @@ export class Service {
       return this.moveOff(paseo, agentId, family, account.id, row, endedAt);
     }
 
-    if (family === "antigravity" && await this.untouchedSince(paseo, agentId, endedAt) &&
-        await this.switchAntigravityInPlace(paseo, agentId, account, next, "auto")) {
-      this.switchGuard.note(agentId, now);
-      const continued = this.prefs.autoContinue && await this.untouchedSince(paseo, agentId, endedAt);
-      await this.appendRow(paseo, agentId, { ...base, to: next.label, reason, outcome: "switched", sameConversation: true, continued });
-      if (continued) await this.carryOn(paseo, agentId, endedAt);
+    try {
+      if (family === "antigravity" && await this.untouchedSince(paseo, agentId, endedAt) &&
+          await this.switchAntigravityInPlace(paseo, agentId, account, next, "auto")) {
+        this.switchGuard.note(agentId, now);
+        const continued = this.prefs.autoContinue && await this.untouchedSince(paseo, agentId, endedAt);
+        await this.appendRow(paseo, agentId, { ...base, to: next.label, reason, outcome: "switched", sameConversation: true, continued });
+        if (continued) await this.carryOn(paseo, agentId, endedAt);
+        return;
+      }
+    } catch (error) {
+      log(`could not switch ${agentId} on ${next.label}`, error);
+      await this.appendRow(paseo, agentId, {
+        ...base, to: next.label, reason, outcome: "stayed", detail: describe(error),
+      });
       return;
     }
 
@@ -3680,9 +3688,11 @@ export class Service {
   private async switchAntigravityInPlace(
     paseo: PaseoApi, agentId: string, from: StoredAccount, to: StoredAccount, source: "auto" | "user",
   ): Promise<boolean> {
-    const before = await snapshot(paseo, agentId);
-    const sessionId = before?.runtimeInfo?.sessionId;
-    if (!before || !sessionId || !ready(before) || before.status === "closed") return false;
+    const initial = await snapshot(paseo, agentId);
+    if (!initial || initial.archivedAt || initial.status === "closed") return false;
+    const before = await waitForSource(paseo, initial, source);
+    const sessionId = before.runtimeInfo?.sessionId;
+    if (!sessionId || before.status === "closed") return false;
     const nativeId = antigravityConversationId(sessionId);
     if (!nativeId) return false;
     const copied = await copyAntigravityConversation(nativeId, this.homeNow(from), this.homeNow(to)).catch((error: unknown) => {
@@ -3691,7 +3701,7 @@ export class Service {
     });
     if (!copied) return false;
     const current = await snapshot(paseo, agentId);
-    if (!current || !ready(current) || current.lastUserMessageAt !== before.lastUserMessageAt) {
+    if (!current || !ready(current) || current.status === "closed" || current.lastUserMessageAt !== before.lastUserMessageAt) {
       throw new Error("The original chat changed during the switch. Try again when it is idle.");
     }
     let previous: Binding | undefined;
@@ -3705,22 +3715,32 @@ export class Service {
       previous = draft.bindings[agentId];
       draft.bindings[agentId] = switched;
     });
-    const result = await this.reopenAgent(paseo, agentId, { sameConversation: true });
-    const after = await snapshot(paseo, agentId);
-    if (result.outcome === "reopened" && after?.runtimeInfo?.sessionId === sessionId &&
-        (await this.store.read()).sessions[agentId]?.accountId === to.id) return true;
-
-    this.deferred.delete(agentId);
-    await this.store.update((draft) => {
-      if (!sameBinding(draft.bindings[agentId], switched)) return;
-      if (previous) draft.bindings[agentId] = previous;
-      else draft.bindings[agentId] = { accountId: from.id, source: "thread", at: new Date().toISOString() };
-    });
-    if (result.outcome === "failed" && result.timedOut) {
+    let result: ReopenResult | undefined;
+    let landed = false;
+    try {
+      result = await this.reopenAgent(paseo, agentId, { settle: source === "auto", sameConversation: true });
+      const after = result.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
+      landed = after?.runtimeInfo?.sessionId === sessionId &&
+        (await this.store.read()).sessions[agentId]?.accountId === to.id;
+      if (landed) return true;
+    } finally {
+      if (!landed) {
+        this.deferred.delete(agentId);
+        await this.store.update((draft) => {
+          if (!sameBinding(draft.bindings[agentId], switched)) return;
+          draft.bindings[agentId] = previous ?? { accountId: from.id, source: "thread", at: new Date().toISOString() };
+        });
+      }
+    }
+    if (result?.outcome === "failed" && result.timedOut) {
       throw new Error("Paseo did not confirm the Antigravity reload. Check the original tab before retrying.");
     }
-    if (result.outcome === "reopened" || result.outcome === "failed") {
-      await this.reopenAgent(paseo, agentId, { sameConversation: true });
+    if (result?.outcome === "reopened" || (await this.store.read()).sessions[agentId]?.accountId !== from.id) {
+      const restored = await this.reopenAgent(paseo, agentId, { sameConversation: true });
+      const original = restored.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
+      if (original?.runtimeInfo?.sessionId !== sessionId || (await this.store.read()).sessions[agentId]?.accountId !== from.id) {
+        throw new Error("Paseo could not restore the original Antigravity session. Check that tab before retrying.");
+      }
     }
     return false;
   }
@@ -3759,7 +3779,7 @@ export class Service {
     const created = await waitForCreated(paseo, continuation.agentId);
     const state = await this.store.read();
     const current = findAccount(state, target.id);
-    if (!created || !ready(created) || created.lastUserMessageAt ||
+    if (!created || !ready(created) || created.status !== "idle" || created.lastUserMessageAt ||
         !current?.signedIn || current.disabled || current.identity !== target.identity ||
         state.sessions[continuation.agentId]?.accountId !== target.id ||
         state.bindings[continuation.agentId]?.accountId !== target.id) {
@@ -5018,14 +5038,13 @@ export class Service {
       }
       if (info.hasHistory) {
         const binding = state.bindings[agentId];
-        const current = binding?.source === "thread" ? binding.accountId : this.runningOn(state, agentId, family);
+        const current = binding?.source === "thread" ? binding.accountId : state.sessions[agentId]?.accountId ?? binding?.accountId ?? this.runningOn(state, agentId, family);
         if (current === target.id) return emptySummary();
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
         const from = findAccount(state, current)?.label ?? null;
-        const handoff = (async (): Promise<ReopenSummary> => {
+        const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
           const original = findAccount(state, current);
-          if (family === "antigravity" && original && await this.withSwitch(agentId, () =>
-            this.switchAntigravityInPlace(paseo, agentId, original, target, "user"))) {
+          if (family === "antigravity" && original && await this.switchAntigravityInPlace(paseo, agentId, original, target, "user")) {
             await this.appendRow(paseo, agentId, {
               family, from, to: target.label, reason: "manual", resetsAt: null,
               continued: false, continuedIn: null, toFamily: null, toProvider: null,
@@ -5033,14 +5052,14 @@ export class Service {
             });
             return { ...emptySummary(), reopened: [agentId] };
           }
-          const continuation = await this.withSwitch(agentId, () => this.continueElsewhere(
+          const continuation = await this.continueElsewhere(
             paseo,
             agentId,
             target,
             `you moved the work to your ${FAMILY_LABEL[family]} account "${target.label}"`,
             undefined,
             "user",
-          ));
+          );
           await this.appendRow(paseo, agentId, {
             family,
             from,
@@ -5056,7 +5075,7 @@ export class Service {
             at: new Date().toISOString(),
           });
           return { ...emptySummary(), continuedIn: continuation };
-        })();
+        });
         if (await settles(handoff, replyBy - Date.now())) return handoff;
         // Creating the other tab outlasts the RPC: it finishes in the background, and says if it can't.
         handoff.catch(async (error: unknown) => {

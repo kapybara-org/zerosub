@@ -82,24 +82,18 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   const dest = join(directory, `${id}.db`);
   const source = await lstat(src);
   if (!source.isFile()) return false;
-  const existing = await lstat(dest).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return null;
-  });
-  if (existing && (!existing.isFile() || existing.mtimeMs > source.mtimeMs)) return false;
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    if (await lstat(dest + suffix).then(() => true, (error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return false;
-    })) return false;
-  }
+  const existing = await conversationFile(dest);
+  const wal = await conversationFile(src + "-wal");
+  if (existing && (!existing.isFile() || existing.mtimeMs > Math.max(source.mtimeMs, wal?.mtimeMs ?? 0))) return false;
+  if (await conversationInUse(dest)) return false;
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = await mkdtemp(join(directory, ".zerosub-"));
   try {
     const backup = join(temporary, "conversation.db");
-    const result = await run("sqlite3", ["-readonly", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
+    const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
     if (result.code !== 0) return false;
     await chmod(backup, 0o600);
+    if (await conversationInUse(dest)) return false;
     if (existing) {
       const latest = await lstat(dest);
       if (latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
@@ -111,6 +105,22 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
+}
+
+async function conversationFile(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function conversationInUse(path: string): Promise<boolean> {
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    if (await conversationFile(path + suffix)) return true;
+  }
+  return false;
 }
 
 export class AntigravityAdapter implements FamilyAdapter {
