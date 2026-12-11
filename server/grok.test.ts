@@ -80,7 +80,7 @@ describe("recognising Grok providers", () => {
 });
 
 describe("prepareGrokHome", () => {
-  it("shares sessions, config and skills but keeps the login and what Grok fetched for the account", async () => {
+  it("shares sessions and skills but keeps the login and what Grok fetched for the account", async () => {
     const main = join(root, "grok");
     const home = join(root, "paseo", "zerosub", "homes", "grok-a");
     process.env.GROK_HOME = main;
@@ -125,8 +125,14 @@ describe("prepareGrokHome", () => {
     expect(await readFile(join(home, "config.toml"), "utf8")).toBe("account settings");
     expect(await readFile(join(main, "config.toml"), "utf8")).toBe("config.toml");
     await writeFile(join(main, "sandbox.toml"), "new native settings");
+    await writeFile(join(home, "trusted_folders.toml"), "account-specific trust");
+    await writeFile(join(main, "trusted_folders.toml"), "new native trust");
+    await writeFile(join(main, "hooks", "run"), "changed hook", { mode: 0o700 });
     await prepareGrokHome(home, true);
-    expect(await readFile(join(home, "sandbox.toml"), "utf8")).toBe("sandbox.toml");
+    expect(await readFile(join(home, "sandbox.toml"), "utf8")).toBe("new native settings");
+    expect(await readFile(join(home, "trusted_folders.toml"), "utf8")).toBe("account-specific trust");
+    expect(await readFile(join(home, "hooks", "run"), "utf8")).toBe("changed hook");
+    expect((await lstat(join(home, "hooks", "run"))).mode & 0o100).toBe(0o100);
   });
 
   it("keeps anything that looks like a login private, whatever Grok calls it later", () => {

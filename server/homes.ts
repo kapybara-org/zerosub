@@ -1,5 +1,6 @@
 import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ApiKeyKind, ApiSummary, Family, TrafficSwitches } from "../shared/model";
 import { AZURE_FILE, isAzureHome, syncAzureConfig } from "./azure";
@@ -1213,9 +1214,30 @@ const GROK_PRIVATE = new Set([
   ".metadata_version",
 ]);
 
+const GROK_POLICY_COPIES = ".zerosub-grok-policy.json";
+
+async function grokPolicyFingerprint(path: string): Promise<string> {
+  const entry = await lstat(path);
+  const hash = createHash("sha256");
+  hash.update(JSON.stringify(entry.mode));
+  if (entry.isSymbolicLink()) {
+    hash.update(await readlink(path));
+  } else if (entry.isDirectory()) {
+    for (const name of (await readdir(path)).sort()) {
+      hash.update(JSON.stringify([name, await grokPolicyFingerprint(join(path, name))]));
+    }
+  } else if (entry.isFile()) {
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+  } else {
+    throw new Error(`Unsupported Grok policy source: ${path}`);
+  }
+  return hash.digest("hex");
+}
+
 export function grokPrivate(name: string): boolean {
   return (
     GROK_PRIVATE.has(name) ||
+    name === GROK_POLICY_COPIES ||
     (process.platform === "linux" && GROK_POLICY_SOURCES.includes(name)) ||
     isTemporary(name) ||
     /auth|credential|token|secret/i.test(name) ||
@@ -1231,6 +1253,8 @@ export async function prepareGrokHome(home: string, force = false): Promise<void
     const main = mainGrokHome();
     await syncOverlay(home, { main, shareDirs: ["sessions"], isPrivate: grokPrivate });
     if (process.platform === "linux") {
+      const manifest = join(home, GROK_POLICY_COPIES);
+      const copies = await readJsonObject(manifest) ?? {};
       for (const name of GROK_POLICY_SOURCES) {
         const source = await realpath(join(main, name)).catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return null;
@@ -1242,13 +1266,34 @@ export async function prepareGrokHome(home: string, force = false): Promise<void
           if (error.code === "ENOENT") return null;
           throw error;
         });
-        // Keep account-specific files and links; only convert the link made by the old overlay.
-        if (entry && (!entry.isSymbolicLink() || resolve(home, await readlink(target)) !== source)) continue;
+        if (entry?.isSymbolicLink()) {
+          // Keep account-specific links; only convert the link made by the old overlay.
+          if (resolve(home, await readlink(target)) !== source) continue;
+        } else if (entry) {
+          const previous = copies[name];
+          if (typeof previous !== "string" || await grokPolicyFingerprint(target) !== previous) continue;
+          if (await grokPolicyFingerprint(source) === previous) continue;
+        }
+
         const temporary = join(home, `.${randomBytes(6).toString("hex")}.tmp`);
         try {
           await cp(source, temporary, { recursive: true, verbatimSymlinks: true });
-          if (entry) await unlink(target);
-          await rename(temporary, target);
+          const fingerprint = await grokPolicyFingerprint(temporary);
+          if (entry && (entry.isDirectory() || (await lstat(temporary)).isDirectory())) {
+            const backup = `${temporary}.previous`;
+            await rename(target, backup);
+            try {
+              await rename(temporary, target);
+            } catch (error) {
+              await rename(backup, target);
+              throw error;
+            }
+            await rm(backup, { force: true, recursive: true });
+          } else {
+            await rename(temporary, target);
+          }
+          copies[name] = fingerprint;
+          await writeJsonAtomically(manifest, copies);
         } finally {
           await rm(temporary, { recursive: true, force: true });
         }
