@@ -151,6 +151,12 @@ const WINDOW_LIMIT_MS = 60 * 60_000;
 const BUDGET_LIMIT_MS = 3 * 60 * 60_000;
 /** A fresh limit isn't second-guessed by usage readings for this long. */
 const LIMIT_TRUST_MS = 15 * 60_000;
+/**
+ * A limit message surfacing on a turn that ran on an account the agent was just moved onto
+ * (auto-switch resume) is likely a replay of the previous account's limit text, not a new
+ * limit on the destination. Skip attribution for bindings set within this window.
+ */
+const RESUME_ATTRIBUTION_GRACE_MS = 60_000;
 const LOGIN_TTL_MS = 15 * 60_000;
 const LOGIN_GRACE_MS = 3_000;
 const REMOVED_WHILE_SIGNING_IN = "That account was removed while you were signing in, so it wasn't added back.";
@@ -1934,13 +1940,16 @@ export class Service {
   private async noteLimit(accountId: string, problem: Problem, agentId: string): Promise<void> {
     if (problem.kind !== "limit") return;
     const { hit } = problem;
+    const now = Date.now();
     if (hit.kind === "window" && hit.scope) {
       this.rememberScope(agentId, hit.scope);
-      await this.markModelLimited(accountId, hit.scope, hit.resetsAt ?? new Date(Date.now() + WINDOW_LIMIT_MS).toISOString(), "turn");
+      if (await this.justAutoMoved(agentId, accountId, now)) return;
+      await this.markModelLimited(accountId, hit.scope, hit.resetsAt ?? new Date(now + WINDOW_LIMIT_MS).toISOString(), "turn");
       return;
     }
     if (hit.kind === "window" && this.recentlyRedeemed(accountId)) return;
-    await this.markLimited(accountId, hit.resetsAt ?? new Date(Date.now() + (hit.kind === "budget" ? BUDGET_LIMIT_MS : WINDOW_LIMIT_MS)).toISOString(), hit.kind, "turn");
+    if (await this.justAutoMoved(agentId, accountId, now)) return;
+    await this.markLimited(accountId, hit.resetsAt ?? new Date(now + (hit.kind === "budget" ? BUDGET_LIMIT_MS : WINDOW_LIMIT_MS)).toISOString(), hit.kind, "turn");
   }
 
   /** Returns what's left to do outside the account's lock: trying a reload that didn't land again (see `moveOff`). */
@@ -1981,28 +1990,35 @@ export class Service {
     if (problem.kind === "limit") {
       const { hit } = problem;
       resetsAt = hit.resetsAt ?? new Date(now + (hit.kind === "budget" ? BUDGET_LIMIT_MS : WINDOW_LIMIT_MS)).toISOString();
+      // A turn that ran on an account the agent was just resumed onto can replay the previous
+      // account's limit text: the notice came from that move, not from this account. A fresh
+      // reading, not the notice, says whether this account is limited (see `refreshUsage`).
+      const replayed = await this.justAutoMoved(agentId, account.id, now);
       if (hit.kind === "window" && hit.scope) {
         // One model's own window: only agents on that model are kept off the account, and the
         // account keeps its place for every other model.
         this.rememberScope(agentId, hit.scope);
-        await this.markModelLimited(account.id, hit.scope, resetsAt, "turn");
+        if (!replayed) await this.markModelLimited(account.id, hit.scope, resetsAt, "turn");
         await withTimeout(this.refreshUsage(account.id, true), 12_000);
         const exact = this.resetFromUsage(account.id, hit.scope);
-        if (exact && Date.parse(exact) > now) {
+        if (!replayed && exact && Date.parse(exact) > now) {
           resetsAt = exact;
           await this.markModelLimited(account.id, hit.scope, exact, "turn");
         }
         console.log(`[ZeroSub] ${account.label} hit its ${hit.scope} limit (agent ${agentId}): ${hit.message}`);
       } else {
-        await this.markLimited(account.id, resetsAt, hit.kind, "turn");
+        if (!replayed) await this.markLimited(account.id, resetsAt, hit.kind, "turn");
         if (hit.kind === "window") {
           // The notice is the freshest word on usage: show that window full until a new reading lands.
-          const shown = this.usage.get(account.id);
-          if (shown) this.setUsage(account.id, showLimit(shown, hit.resetsAt));
-          // The account was just used, so its token is fresh: ask for the exact reset time.
+          if (!replayed) {
+            const shown = this.usage.get(account.id);
+            if (shown) this.setUsage(account.id, showLimit(shown, hit.resetsAt));
+          }
+          // The account was just used, so its token is fresh: ask for the exact reset time. A replayed
+          // notice relies on this alone: the reading marks the account only if a window is truly full.
           await withTimeout(this.refreshUsage(account.id, true), 12_000);
           const exact = this.resetFromUsage(account.id);
-          if (exact && Date.parse(exact) > now) {
+          if (!replayed && exact && Date.parse(exact) > now) {
             resetsAt = exact;
             await this.markLimited(account.id, exact, "window", "turn");
           }
@@ -2346,6 +2362,22 @@ export class Service {
 
   private recentlyRedeemed(accountId: string): boolean {
     return Date.now() - (this.lastRedeemAt.get(accountId) ?? 0) < RESET_GRACE_MS;
+  }
+
+  /**
+   * Returns true when the agent was just auto-switched onto `accountId` within
+   * `RESUME_ATTRIBUTION_GRACE_MS`. A limit message surfacing on such a turn is likely a replay of
+   * the previous account's limit text carried in the resume context, not a new limit on this account.
+   */
+  private async justAutoMoved(agentId: string, accountId: string, now: number): Promise<boolean> {
+    const state = await this.store.read();
+    const binding = state.bindings[agentId];
+    return (
+      binding !== undefined &&
+      binding.accountId === accountId &&
+      binding.source === "auto" &&
+      now - Date.parse(binding.at) < RESUME_ATTRIBUTION_GRACE_MS
+    );
   }
 
   /**
