@@ -4,7 +4,7 @@ import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
-import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, staleNotice, usageSummary } from "../shared/format";
+import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, paidStandIn, staleNotice, usageSummary } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, shownFamilies, type AccountView, type Family, type StateView } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import {
@@ -29,7 +29,7 @@ import { PaceSection } from "./pace";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
 import { Badge, Button, Card, IconButton, UsageBar, useText, type TooltipAlign } from "./ui";
-import { cardActions, splitCardActions, claudeCardDetails, offersSignOut, removeText, type CardActionKey } from "./card-actions";
+import { cardActions, splitCardActions, claudeCardDetails, offersSignOut, openAiCardDetails, removeText, type CardActionKey } from "./card-actions";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -364,7 +364,7 @@ function AccountCard({
   const [editingBedrock, setEditingBedrock] = useState(false);
   const details = bedrock
     ? [bedrockCardDetails(account), claudeCardDetails(account)].filter(Boolean).join(" · ")
-    : (piCardDetails(account) ?? claudeCardDetails(account) ?? azureCardDetails(account));
+    : (piCardDetails(account) ?? claudeCardDetails(account) ?? azureCardDetails(account) ?? openAiCardDetails(account));
   const [confirmRemove, setConfirmRemove] = useState(false);
   // A wide card's buttons past the first few, shown under the name (see `splitCardActions`).
   const [moreActions, setMoreActions] = useState(false);
@@ -736,7 +736,9 @@ function AccountCard({
         ) : api ? (
           <Text style={text.small}>
             {[
-              "Billed per use · used only as the default or when picked for an agent",
+              paidFallback && paidStandIn(account)
+                ? "Billed per use · used by itself only when every subscription account is out, or as the default or when picked for an agent"
+                : "Billed per use · used only as the default or when picked for an agent",
               account.api?.disableNonessentialTraffic
                 ? "nonessential traffic off"
                 : [account.api?.disableTelemetry ? "telemetry off" : null, account.api?.disableErrorReporting ? "error reporting off" : null].filter(Boolean).join(", ") || null,

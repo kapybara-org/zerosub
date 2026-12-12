@@ -27,6 +27,7 @@ import {
   type BedrockSource,
   type BedrockSummary,
   ANTHROPIC_API,
+  OPENAI_API_IDENTITY,
   isAzureAccount,
   isBedrockAccount,
   type AgentRoute,
@@ -5824,24 +5825,26 @@ export class Service {
   }
 
   /**
-   * Adds a Pi account: an Anthropic API key, optionally sent to another base URL, with an optional
-   * proxy. Set up in `homes/`, then moved to where Pi accounts are kept (see `placeHomes`).
+   * Adds an API-key account: a Claude or Pi one (an Anthropic API key, optionally sent to another
+   * base URL, with an optional proxy), or a ChatGPT one (an OpenAI API key, always to OpenAI's API).
+   * Set up in `homes/`, then moved to where the family's accounts are kept (see `placeHomes`).
    */
   async addApiAccount(
-    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi"; shareSessions?: boolean },
+    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "codex" | "pi"; shareSessions?: boolean },
   ): Promise<string> {
     // Pi's are an Anthropic API key and nothing else, so its form sends no kind; Claude's always says which.
     const family = input.family ?? (input.keyKind ? "claude" : "pi");
     const keyKind = input.keyKind ?? "api_key";
     const adapter = this.adapters[family];
     if (!adapter.setApi) throw new Error("API accounts aren't supported here.");
-    if (family === "pi" && keyKind !== "api_key") throw new Error("Pi accounts use an API key (x-api-key), not an auth token.");
+    if (family !== "claude" && keyKind !== "api_key") throw new Error(`${FAMILY_LABEL[family]} accounts use an API key, not an auth token.`);
     this.canShareSessions(family, input.shareSessions === true);
     const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
     const proxy = input.proxy?.trim() ? normalizeProxy(input.proxy) : null;
+    if (proxy && !adapter.setProxy) throw new Error(`${FAMILY_LABEL[family]} accounts can't have a proxy of their own.`);
     const key = input.key.trim();
     if (!key) throw new Error(family === "pi" ? "Enter the API key." : "Enter the API key or token.");
-    const identity = apiIdentity(baseUrl, keyDigest(key));
+    const identity = apiIdentity(family, baseUrl, keyDigest(key));
     const duplicate = accountsOf(await this.store.read(), family).find((account) => sameApiIdentity(account.identity, identity));
     if (duplicate) throw new Error(`That key is already added as "${duplicate.label}".`);
 
@@ -5907,7 +5910,7 @@ export class Service {
       if (isBedrockAccount(account)) throw new Error(`${account.label} is an AWS Bedrock account: change its credentials from its own settings.`);
       if (account.auth !== "api" || !account.home || !adapter.setApi) throw new Error(`${account.label} signs in with a subscription, not an API key.`);
       // A kept key stays on its base URL (the adapter refuses to move it), so its identity holds.
-      const identity = key ? apiIdentity(baseUrl, keyDigest(key)) : null;
+      const identity = key ? apiIdentity(account.family, baseUrl, keyDigest(key)) : null;
       if (identity) {
         const duplicate = accountsOf(await this.store.read(), account.family).find((entry) => entry.id !== account.id && sameApiIdentity(entry.identity, identity));
         if (duplicate) throw new Error(`That key is already added as "${duplicate.label}".`);
@@ -6004,7 +6007,7 @@ export class Service {
         );
       }
     }
-    const identity = apiIdentity(baseUrl, keyDigest(key));
+    const identity = apiIdentity("pi", baseUrl, keyDigest(key));
     let account: StoredAccount | undefined;
     await this.store.update((draft) => {
       if (draft.accounts.some((entry) => entry.home && resolve(entry.home) === home)) throw new Error(`${shown} is already added.`);
@@ -6684,13 +6687,19 @@ function paidFallbackNote(account: StoredAccount): string {
   if (isAzureAccount(account)) {
     return `Every ChatGPT subscription account is out, so this runs on ${account.label}: Azure OpenAI, a paid API billed per token. New agents go back to a ChatGPT account once one has room.`;
   }
+  if (account.family === "codex") {
+    return `Every ChatGPT subscription account is out, so this runs on ${account.label}: an OpenAI API key, billed per use. New agents go back to a ChatGPT account once one has room.`;
+  }
   return `Every Claude subscription account is out, so this runs on ${account.label}: an API key, billed per use. It moves back to a Claude account once one has room.`;
 }
 
-/** What tells an API key's account from another: where the key goes, and a short hash of the key. */
-/** Anthropic's API, which a blank base URL means too. */
-
-function apiIdentity(baseUrl: string | null, digest: string): string {
+/**
+ * What tells an API key's account from another: where the key goes, and a short hash of the key.
+ * A Claude or Pi key with a blank base URL, or Anthropic's, goes to `anthropic`; a ChatGPT one
+ * always goes to OpenAI's API (`OPENAI_API_IDENTITY`).
+ */
+function apiIdentity(family: Family, baseUrl: string | null, digest: string): string {
+  if (family === "codex") return `${OPENAI_API_IDENTITY}|${digest}`;
   return `api|${baseUrl === null || baseUrl === ANTHROPIC_API ? "anthropic" : baseUrl}|${digest}`;
 }
 

@@ -2,8 +2,8 @@ import { openExternalUrl, type PluginSurfaceProps } from "@getpaseo/plugin/clien
 import { copyText, Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { formatPlan } from "../shared/format";
-import { FAMILY_LABEL, onAnthropicApi, type AccountView, type Family, type LoginMethod, type LoginView } from "../shared/model";
+import { formatPlan, paidStandIn } from "../shared/format";
+import { FAMILY_LABEL, type AccountView, type Family, type LoginMethod, type LoginView } from "../shared/model";
 import { cancelLogin, importAccount, startLogin, submitLoginCode } from "../shared/rpc";
 import { ApiAccountForm } from "./api-account";
 import { AzureAccountForm } from "./azure-account";
@@ -54,7 +54,7 @@ export function AddAccountModal({
   // A new Claude account is a subscription to sign in, an API key or token, a folder that's signed
   // in already, or AWS Bedrock; a new ChatGPT one, a subscription or an Azure OpenAI key. Asked first.
   const askMode = askProxy || (family === "codex" && !accountId);
-  const [mode, setMode] = useState<"ask" | "subscription" | "api" | "import" | "bedrock">(askMode ? "ask" : "subscription");
+  const [mode, setMode] = useState<"ask" | "subscription" | "api" | "openai" | "import" | "bedrock">(askMode ? "ask" : "subscription");
   const [apiAdded, setApiAdded] = useState<string | null>(null);
   const [apiWarning, setApiWarning] = useState<string | null>(null);
   const [imported, setImported] = useState<string | null>(null);
@@ -133,7 +133,9 @@ export function AddAccountModal({
     ? "Sign in again"
     : mode === "bedrock"
       ? "Add AWS Bedrock account"
-      : mode === "api"
+      : mode === "openai"
+        ? "Add OpenAI API account"
+        : mode === "api"
       ? azure
         ? "Add Azure OpenAI account"
         : "Add Claude API account"
@@ -152,6 +154,7 @@ export function AddAccountModal({
         onApi={() => setMode("api")}
         onImport={() => setMode("import")}
         onBedrock={() => setMode("bedrock")}
+        onOpenAi={() => setMode("openai")}
         onCancel={close}
       />
     );
@@ -172,7 +175,7 @@ export function AddAccountModal({
     ) : (
       <ImportStep theme={theme} store={store} onDone={setImported} onCancel={close} />
     );
-  } else if (mode === "api" || mode === "bedrock") {
+  } else if (mode === "api" || mode === "openai" || mode === "bedrock") {
     const added = apiAdded ? state?.accounts.find((entry) => entry.id === apiAdded) : undefined;
     body = apiAdded ? (
       <>
@@ -180,7 +183,7 @@ export function AddAccountModal({
         <Text style={text.body}>
           {added?.label ?? "The account"} is ready. Make it the default, or pick it for an agent from the account button in
           the message box;{" "}
-          {(azure || mode === "bedrock" || (added?.family === "claude" && onAnthropicApi(added.api?.baseUrl))) && state?.paidApiFallback
+          {added && paidStandIn(added) && state?.paidApiFallback
             ? `ZeroSub moves agents onto it by itself only when every ${azure ? "ChatGPT" : "Claude"} subscription account is out.`
             : "ZeroSub never moves agents onto it by itself."}
         </Text>
@@ -200,6 +203,8 @@ export function AddAccountModal({
         }}
         onCancel={close}
       />
+    ) : mode === "openai" ? (
+      <ApiAccountForm theme={theme} store={store} family="codex" onDone={setApiAdded} onCancel={close} />
     ) : azure ? (
       <AzureAccountForm
         theme={theme}
@@ -534,6 +539,7 @@ function ModeStep({
   onApi,
   onImport,
   onBedrock,
+  onOpenAi,
   onCancel,
 }: {
   theme: Theme;
@@ -547,6 +553,8 @@ function ModeStep({
   onImport(): void;
   /** Offered for Claude only. */
   onBedrock(): void;
+  /** An OpenAI API key; offered for ChatGPT only. */
+  onOpenAi(): void;
   onCancel(): void;
 }) {
   const text = useText(theme);
@@ -592,14 +600,24 @@ function ModeStep({
           />
         </>
       ) : (
-        <Choice
-          theme={theme}
-          title="Azure OpenAI (API key)"
-          detail={`Codex on your Azure OpenAI resource, with its endpoint and key. Billed per token; ${
-            paidFallback ? "used by itself only when every ChatGPT subscription account is out, or when you choose it." : "used only when you choose it."
-          }`}
-          onPress={onApi}
-        />
+        <>
+          <Choice
+            theme={theme}
+            title="OpenAI API key"
+            detail={`Codex on OpenAI's API with your API key. Billed per use; ${
+              paidFallback ? "used by itself only when every ChatGPT subscription account is out, or when you choose it." : "used only when you choose it."
+            }`}
+            onPress={onOpenAi}
+          />
+          <Choice
+            theme={theme}
+            title="Azure OpenAI (API key)"
+            detail={`Codex on your Azure OpenAI resource, with its endpoint and key. Billed per token; ${
+              paidFallback ? "used by itself only when every ChatGPT subscription account is out, or when you choose it." : "used only when you choose it."
+            }`}
+            onPress={onApi}
+          />
+        </>
       )}
       <Row>
         <Button theme={theme} label="Cancel" tooltip="Close without adding an account" tooltipAlign="end" onPress={onCancel} />

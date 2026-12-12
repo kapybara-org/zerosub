@@ -313,8 +313,11 @@ describe("account state for the app", () => {
     expect(canStandIn(key(null), true)).toBe(true);
     expect(canStandIn(key("https://api.anthropic.com"), true)).toBe(true);
     expect(canStandIn(key("https://gw.example.com"), true)).toBe(false);
-    // A ChatGPT key that isn't Azure's never stands in.
-    expect(paidStandIn({ ...key(null), family: "codex" })).toBe(false);
+    // A ChatGPT account on an OpenAI API key stands in too; one whose key couldn't be read doesn't.
+    expect(paidStandIn({ ...key(null), family: "codex" })).toBe(true);
+    expect(canStandIn({ ...key(null), family: "codex" })).toBe(false);
+    expect(canStandIn({ ...key(null), family: "codex" }, true)).toBe(true);
+    expect(paidStandIn({ ...ready, family: "codex", auth: "api" })).toBe(false);
     expect(paidStandIn({ family: "claude", auth: "subscription", azure: null, bedrock: null, api: null })).toBe(false);
     expect(canStandIn({ ...ready, status: "limited" })).toBe(false);
     expect(canStandIn({ ...ready, status: "disabled" })).toBe(false);

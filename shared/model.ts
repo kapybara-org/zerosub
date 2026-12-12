@@ -186,6 +186,9 @@ export type TrafficSwitches = z.infer<typeof TrafficSwitchesSchema>;
 /** Anthropic's own API, where a Claude API key goes when its base URL is left empty. */
 export const ANTHROPIC_API = "https://api.anthropic.com";
 
+/** How a ChatGPT (Codex) API-key account's identity starts: `api|openai|<hash>`. Its key always goes to OpenAI's API. */
+export const OPENAI_API_IDENTITY = "api|openai";
+
 /**
  * Whether a Claude API key with this base URL goes to Anthropic's own API: no base URL, or
  * Anthropic's typed out. Only such a key stands in with "Use paid API accounts when every

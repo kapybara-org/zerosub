@@ -309,13 +309,14 @@ export function canStandIn(account: Pick<AccountView, "status" | "auth" | "famil
 
 /**
  * One "Use paid API accounts when every subscription is out" lets stand in, as the server's
- * `isPaidStandIn` with it on: an Azure OpenAI or AWS Bedrock account, or a Claude account on an API
- * key or token that goes to Anthropic's own API. A Claude key whose settings couldn't be read counts
- * as going elsewhere.
+ * `isPaidStandIn` with it on: an Azure OpenAI or AWS Bedrock account, a Claude account on an API
+ * key or token that goes to Anthropic's own API, or a ChatGPT account on an OpenAI API key. A key
+ * whose settings couldn't be read counts as going elsewhere.
  */
 export function paidStandIn(account: Pick<AccountView, "family" | "auth" | "azure" | "bedrock" | "api">): boolean {
   if (account.azure || account.bedrock) return true;
-  return account.family === "claude" && account.auth === "api" && account.api !== null && onAnthropicApi(account.api.baseUrl);
+  if (account.auth !== "api" || account.api === null) return false;
+  return account.family === "codex" || (account.family === "claude" && onAnthropicApi(account.api.baseUrl));
 }
 
 /** The note over state the daemon stopped answering for: "Showing data from 3m ago · couldn't refresh: …". */
