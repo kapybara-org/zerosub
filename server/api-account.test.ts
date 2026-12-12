@@ -89,6 +89,45 @@ async function setUp() {
 }
 
 const KEY = "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa-1111";
+const OPENAI_KEY = "sk-proj-bbbbbbbbbbbbbbbbbbbbbbbb-2222";
+
+describe("adding a ChatGPT API account", () => {
+  async function codexSetUp() {
+    const store = new StateStore(join(root, "state.json"));
+    const calls: string[] = [];
+    const adapter = recordingAdapter(calls, { now: false });
+    // Codex's adapter sets no proxy per account.
+    const codex = { ...adapter, family: "codex", setProxy: undefined } as unknown as FamilyAdapter;
+    const service = new Service(
+      { claude: adapter, codex, pi: absentPi() },
+      store,
+      { resolve: async () => ({ codex: "codex" as const }) } as unknown as FamilyResolver,
+      { locate: async () => null } as unknown as Reopener,
+    );
+    return { service, store, calls };
+  }
+
+  it("stores the key with Codex and saves an API account on OpenAI's API", async () => {
+    const { service, store, calls } = await codexSetUp();
+    const id = await service.addApiAccount({ family: "codex", label: "OpenAI", key: ` ${OPENAI_KEY} ` });
+    expect(id).toMatch(/^codex-/);
+    const home = join(root, "zerosub", "homes", id);
+    expect(calls).toEqual([`api ${home} ${JSON.stringify({ ...OFF, keyKind: "api_key", key: OPENAI_KEY, baseUrl: null })}`, `prepare ${home}`]);
+    const account = (await store.read()).accounts.find((entry) => entry.id === id);
+    expect(account).toMatchObject({ family: "codex", auth: "api", label: "OpenAI", kind: "managed", home });
+    expect(account?.identity).toMatch(/^api\|openai\|[0-9a-f]{16}$/);
+    expect(JSON.stringify(await store.read())).not.toContain(OPENAI_KEY);
+    await expect(service.addApiAccount({ family: "codex", label: "Again", key: OPENAI_KEY })).rejects.toThrow(/already added as "OpenAI"/);
+  });
+
+  it("refuses an auth token or a proxy before creating anything", async () => {
+    const { service, store, calls } = await codexSetUp();
+    await expect(service.addApiAccount({ family: "codex", label: "T", key: OPENAI_KEY, keyKind: "auth_token" })).rejects.toThrow(/use an API key, not an auth token/);
+    await expect(service.addApiAccount({ family: "codex", label: "P", key: OPENAI_KEY, proxy: "http://127.0.0.1:7890" })).rejects.toThrow(/can't have a proxy/);
+    expect(calls).toEqual([]);
+    expect((await store.read()).accounts.filter((entry) => entry.auth === "api")).toEqual([]);
+  });
+});
 
 describe("adding an API account", () => {
   it("sets the proxy, then the key, then the home, and stores a named API account", async () => {

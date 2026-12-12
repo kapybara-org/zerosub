@@ -69,13 +69,14 @@ const ApiFieldsSchema = TrafficSwitchesSchema.extend({
 
 /**
  * Adds an account that uses an API key or token instead of a subscription: a Claude one, or a Pi one
- * (an Anthropic API key Pi agents on it use), with an optional base URL and proxy.
+ * (an Anthropic API key Pi agents on it use), with an optional base URL and proxy; or a ChatGPT one
+ * (an OpenAI API key, sent with `family: "codex"`, no base URL or proxy).
  */
 export const addApiAccount = defineRpc({
   name: "zerosub.accounts.api.add",
   input: ApiFieldsSchema.extend({
     /** Left out, it's a Claude one when `keyKind` is given and a Pi one otherwise. */
-    family: z.enum(["claude", "pi"]).optional(),
+    family: z.enum(["claude", "codex", "pi"]).optional(),
     label: z.string().trim().min(1).max(40),
     key: z.string().trim().min(1).max(4096),
     proxy: z.string().trim().max(2048).optional(),

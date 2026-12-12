@@ -1090,3 +1090,33 @@ describe("Claude API-key accounts with paid API fallback", () => {
     expect(chooseAccount(state, { ...base, usageOf: () => null, reason: "resume", current: key.id, paidFallback: false, paidApi: true })?.account.id).toBe(key.id);
   });
 });
+
+describe("ChatGPT API-key accounts with paid API fallback", () => {
+  const codex = { ...base, family: "codex" as const, portable: false };
+  const cli = account({ id: "codex-main", family: "codex", kind: "main", home: null });
+  const key = account({ id: "codex-key", family: "codex", auth: "api", identity: "api|openai|0123456789abcdef", createdAt: "2026-08-01T00:00:00Z" });
+  const out = (entry: StoredAccount) => ({ ...entry, limitedUntil: "2026-09-23T15:00:00Z", limitKind: "window" as const });
+
+  it("stand in only with the setting on, and only once no ChatGPT subscription can", () => {
+    expect(isPaidStandIn(key, false)).toBe(false);
+    expect(isPaidStandIn(key, true)).toBe(true);
+    expect(isLastResort(key)).toBe(false);
+    expect(mostAvailable(stateWith([out(cli), key]), "codex", () => null, NOW, new Set(), false)).toBeUndefined();
+    expect(mostAvailable(stateWith([out(cli), key]), "codex", () => null, NOW, new Set(), true)?.id).toBe(key.id);
+    const other = account({ id: "codex-work", family: "codex" });
+    expect(mostAvailable(stateWith([out(cli), key, other]), "codex", () => null, NOW, new Set(), true)?.id).toBe(other.id);
+    // A new agent whose default is out lands on the key, pinned there as its thread, as on Azure.
+    const state = stateWith([out(cli), key]);
+    expect(chooseAccount(state, { ...codex, usageOf: () => null, reason: "create" })?.account.id).toBe(cli.id);
+    const decision = chooseAccount(state, { ...codex, usageOf: () => null, reason: "create", paidFallback: true });
+    expect(decision?.account.id).toBe(key.id);
+    expect(decision?.bind).toMatchObject({ accountId: key.id, source: "thread" });
+  });
+
+  it("count only when saved as a key on OpenAI's API, never an Anthropic identity on a ChatGPT account", () => {
+    expect(isPaidStandIn({ ...key, identity: null }, true)).toBe(false);
+    expect(isPaidStandIn({ ...key, identity: "api|anthropic|0123456789abcdef" }, true)).toBe(false);
+    // And an OpenAI identity doesn't make a Claude key one.
+    expect(isPaidStandIn({ ...key, family: "claude" }, true)).toBe(false);
+  });
+});

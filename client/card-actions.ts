@@ -104,6 +104,12 @@ export function removeText(
   return { body: `${what} ${agents}`, tooltip: `${action}; ${moves ? "its agents move to the default" : "new agents use the default"}` };
 }
 
+/** The line under a ChatGPT API-key card's name: its key hint and OpenAI's API, where it always goes. */
+export function openAiCardDetails(account: Pick<AccountView, "family" | "auth" | "azure" | "api">): string | null {
+  if (account.family !== "codex" || account.auth !== "api" || account.azure || !account.api) return null;
+  return `Key${account.api.keyHint ? ` …${account.api.keyHint}` : ""} · OpenAI API`;
+}
+
 /** The line under a Claude card's name: its key or token and where it goes, its proxy, the address Anthropic sees, its script. */
 export function claudeCardDetails(account: Pick<AccountView, "family" | "api" | "proxy" | "egress" | "launcher">): string | null {
   if (account.family !== "claude") return null;
