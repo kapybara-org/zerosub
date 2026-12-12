@@ -912,6 +912,41 @@ describe("failover", () => {
     await limitTurn();
     expect((await store.read()).sessions[AGENT]?.accountId).toBe(HELLO);
   });
+
+  it("does not stamp the destination account when a limit message replays on the first turn after auto-switch", async () => {
+    // The agent was just moved onto HELLO via auto-switch (binding.source === "auto", set moments ago).
+    // Its first turn there surfaces the original account's limit text — a replay, not a new limit.
+    // HELLO must not be marked limited; MAIN (where the limit actually applies) is unaffected here.
+    const { store, limitTurn } = await setUp(
+      {
+        accounts: [account(MAIN, "marketing", "main"), account(HELLO, "hello", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        sessions: { [AGENT]: { accountId: HELLO, family: "claude", openedAt: new Date().toISOString() } },
+        bindings: { [AGENT]: { accountId: HELLO, source: "auto", at: new Date().toISOString() } },
+      },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your 5-hour limit" }),
+    );
+    await limitTurn();
+    const state = await store.read();
+    expect(state.accounts.find((a) => a.id === HELLO)?.limitedUntil).toBeNull();
+  });
+
+  it("does stamp the destination account when the auto-switch binding is older than the grace window", async () => {
+    // The binding was set more than 60 s ago: the limit message is from a genuine new turn, not a replay.
+    const oldAt = new Date(Date.now() - 90_000).toISOString();
+    const { store, limitTurn } = await setUp(
+      {
+        accounts: [account(MAIN, "marketing", "main"), account(HELLO, "hello", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        sessions: { [AGENT]: { accountId: HELLO, family: "claude", openedAt: oldAt } },
+        bindings: { [AGENT]: { accountId: HELLO, source: "auto", at: oldAt } },
+      },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your 5-hour limit" }),
+    );
+    await limitTurn();
+    const state = await store.read();
+    expect(state.accounts.find((a) => a.id === HELLO)?.limitedUntil).not.toBeNull();
+  });
 });
 
 // Paseo can fail a reload, or not answer it in time, while it's still closing the agent's old session,
