@@ -353,7 +353,10 @@ export function withBankedReset(
       left(b) - left(a))[0];
 }
 
-/** Prefer a weekly reset within a day only when every usable account has fresh, complete usage. */
+/**
+ * Prefer a weekly reset within a day only when every usable account has fresh, complete usage. Of
+ * those, the user's order (`priority`) first, then the soonest reset.
+ */
 function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteInput["usageOf"], now: number): StoredAccount | undefined {
   // An API account, or a login on an API key, has no plan windows, and is never preferred for a reset coming up.
   const candidates = accountsOf(state, family).filter((account) => isUsable(account, now, null, usageOf(account.id)) && account.auth !== "api" && !onCodexApiKey(account));
@@ -372,7 +375,8 @@ function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteIn
     const weekly = usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!;
     return usage!.windows.every((window) => window.usedPercent <= NEAR_RESET_MAX_USED_PERCENT) &&
       Date.parse(weekly.resetsAt!) - now <= NEAR_RESET_MS;
-  }).sort((a, b) => Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
+  }).sort((a, b) => (a.account.priority ?? UNRANKED) - (b.account.priority ?? UNRANKED) ||
+    Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
     Date.parse(b.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!))[0]?.account;
 }
 
@@ -505,8 +509,11 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   // Antigravity gateway default before balancing across the subscription accounts.
   const gatewayDefault = input.family === "antigravity" && preferred?.auth === "api" && state.defaults.antigravity === preferred.id;
   if (!account && fresh && input.balanceNewAgents && accounts.length > 1 && !gatewayDefault) {
-    const nearReset = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now) : undefined;
-    account = nearReset ?? mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.paidFallback, pacing, input.model);
+    const ranked = mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.paidFallback, pacing, input.model);
+    const near = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now) : undefined;
+    // The order comes first: a reset coming up only chooses between accounts with the same number.
+    const nearReset = near && (near.priority ?? UNRANKED) <= (ranked?.priority ?? UNRANKED) ? near : undefined;
+    account = nearReset ?? ranked;
     // A banked reset is free, so it goes before a paid stand-in, as it does when a turn hits a limit.
     if (account && standIn(account) && input.autoRedeem) {
       account = withBankedReset(state, input.family, input.usageOf, input.now) ?? account;

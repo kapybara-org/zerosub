@@ -259,6 +259,31 @@ describe("chooseAccount", () => {
     expect(decision?.bind?.selectionReason).toBe("weekly_reset");
   });
 
+  it("follows the user's order before a near weekly reset, which only chooses between accounts with the same number", () => {
+    const team = account({ id: "codex-team", family: "codex", priority: 1 });
+    const personal = account({ id: "codex-personal", family: "codex", priority: 2 });
+    const reading = (weekly: number, reset: string): Usage => ({
+      ...usage(30), windows: codexWindows([30, "2026-09-23T16:00:00Z"], [weekly, reset]),
+    });
+    // Personal's week resets in 22 hours, Team's in 4 days.
+    const readings: Record<string, Usage> = {
+      [team.id]: reading(10, "2026-09-27T12:00:00Z"),
+      [personal.id]: reading(60, "2026-09-24T10:00:00Z"),
+    };
+    const create = {
+      ...base, family: "codex" as const, portable: false, balanceNewAgents: true, reason: "create" as const,
+      usageOf: (id: string) => readings[id],
+    };
+    const defaults = { claude: null, codex: team.id, pi: null };
+    expect(chooseAccount(stateWith([team, personal], { defaults }), create)?.bind).toMatchObject({ accountId: team.id, selectionReason: "headroom" });
+    expect(chooseAccount(stateWith([team, { ...personal, priority: 1 }], { defaults }), create)?.bind).toMatchObject({ accountId: personal.id, selectionReason: "weekly_reset" });
+    // A later number's sooner reset doesn't keep one in the first number from choosing.
+    const soon = account({ id: "codex-soon", family: "codex", priority: 1 });
+    readings[soon.id] = reading(60, "2026-09-24T08:00:00Z");
+    readings[personal.id] = reading(60, "2026-09-23T22:00:00Z");
+    expect(chooseAccount(stateWith([team, soon, personal], { defaults }), create)?.bind).toMatchObject({ accountId: soon.id, selectionReason: "weekly_reset" });
+  });
+
   it("tells the ChatGPT windows apart by their length, so renaming a label doesn't turn this off", () => {
     const soon = account({ id: "codex-soon", family: "codex" });
     const later = account({ id: "codex-later", family: "codex" });

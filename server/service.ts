@@ -2723,11 +2723,18 @@ export class Service {
         if (reason === "pacing") {
           // Turning either preference off stops a pass that's already running.
           if (!this.prefs.balanceNewAgents || !this.prefs.autoSwitch || !this.paced(findAccount(latest, accountId), now)) return;
-          const next = mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([accountId]), false, this.pacing(now), this.agentModels.get(agentId));
           // Only to an account with room in both windows that stays under the gate with this agent.
-          if (!next || headroomScore(this.usage.get(next.id), now) >= 100) continue;
-          const pace = paceScore(this.usage.get(next.id), this.pendingOn(next.id, now) + 1, now);
-          if (pace.gated || pace.weekHeld) continue;
+          const fits = (other: StoredAccount) => {
+            const usage = this.usage.get(other.id);
+            if (headroomScore(usage, now) >= 100) return false;
+            const pace = paceScore(usage, this.pendingOn(other.id, now) + 1, now);
+            return !pace.gated && !pace.weekHeld;
+          };
+          // The user's order ranks ahead of the gate (see `mostAvailable`): a numbered account that
+          // can't take the agent mustn't keep it from the next number.
+          const unfit = accountsOf(latest, family).filter((other) => other.priority && !fits(other)).map((other) => other.id);
+          const next = mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([accountId, ...unfit]), false, this.pacing(now), this.agentModels.get(agentId));
+          if (!next || !fits(next)) continue;
           move = { account: next, pin: true };
           this.logPlacement(latest, family, agentId, next, now, "pacing move");
         } else {
