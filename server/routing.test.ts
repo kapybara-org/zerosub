@@ -411,6 +411,22 @@ describe("mostAvailable", () => {
     expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 100 : 50), NOW)?.id).toBe("claude-main");
   });
 
+  it("ranks accounts that are all full by their room alone, not the 5-hour gate, when none has a number", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null });
+    const work = account({ id: "claude-work" });
+    const state = stateWith([main, work], { defaults: { claude: "claude-work", codex: null, pi: null } });
+    const reading = (fiveHour: number, week: number): Usage => ({
+      ...usage(fiveHour),
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: fiveHour, resetsAt: null },
+        { id: "seven_day", label: "Weekly", usedPercent: week, resetsAt: null },
+      ],
+    });
+    // The default is past the 5-hour gate with its week nearly unused; the CLI login's week is full.
+    const usageOf = (id: string) => (id === "claude-work" ? reading(100, 10) : reading(30, 100));
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-work");
+  });
+
   it("never picks a signed-out account", () => {
     const main = account({ id: "claude-main", kind: "main", home: null, signedIn: false });
     const state = stateWith([main]);

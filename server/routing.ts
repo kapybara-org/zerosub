@@ -303,7 +303,8 @@ export function mostAvailable(
     return [
       score >= 100 ? 1 : 0,
       account.priority ?? UNRANKED,
-      (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
+      // Only accounts without a full window rank by the gate: full ones go by the room left, gate or not.
+      score >= 100 ? 0 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
       pace ? pace.score : score,
       account.id === preferred ? 0 : 1,
       account.kind === "main" ? 0 : 1,
