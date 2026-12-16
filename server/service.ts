@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type {
   PluginBeforeRequests,
   PluginHookContext,
@@ -156,8 +157,21 @@ const LOGIN_TTL_MS = 15 * 60_000;
 const LOGIN_GRACE_MS = 3_000;
 const REMOVED_WHILE_SIGNING_IN = "That account was removed while you were signing in, so it wasn't added back.";
 const PRUNE_MS = 10 * 60_000;
+/** The most agents one pruning pass looks up by ID, as many as a page of Paseo's list holds; the rest wait for a later pass. */
+const PRUNE_LOOKUPS = 200;
+/**
+ * An agent Paseo has but doesn't list as open (archived, or in a background workspace) isn't looked
+ * up again for this long, unless it's listed in between: a host can keep tens of thousands of
+ * archived agents, and seldom deletes one.
+ */
+const PRUNE_RECHECK_MS = 24 * 60 * 60_000;
 /** Cleanup passes a home's sign-out (or sign-in check) may fail in before it's given up on. */
 const CLEANUP_TRIES = 3;
+/**
+ * How many upkeeps Paseo may fail to say what became of an agent before the record of its session from
+ * an earlier run is left as it is (see `forgetEndedSessions`).
+ */
+const ENDED_TRIES = 3;
 /** After a reset, limit notices from turns that were already running are stale. */
 const RESET_GRACE_MS = 5 * 60_000;
 const AGENT_LIST_MS = 3_000;
@@ -671,6 +685,11 @@ export class Service {
   private readonly agentModels = new Map<string, string | null>();
   private openCodeCache: { at: number; available: boolean } | null = null;
   private lastPrune = 0;
+  /**
+   * When pruning last asked Paseo about each agent with a record that it doesn't list as open, and
+   * whether Paseo said it still has it (`false`: it couldn't say). See `unlistedGone`.
+   */
+  private readonly lookedUp = new Map<string, { at: number; found: boolean }>();
   private cleaning: Promise<void> | null = null;
   /** Failed cleanup attempts this run, by home. */
   private readonly cleanupFailures = new Map<string, number>();
@@ -683,6 +702,8 @@ export class Service {
   private readonly startedAt = Date.now();
   /** Whether records of sessions that ended while ZeroSub was off are forgotten yet (once a run). */
   private endedForgotten = false;
+  /** How many upkeeps Paseo failed to say what became of each agent in (see `forgetEndedSessions`). */
+  private readonly endedUnanswered = new Map<string, number>();
 
   private readonly adapters: Record<Family, FamilyAdapter>;
 
@@ -874,71 +895,123 @@ export class Service {
   /**
    * Forgets records from before this run of sessions that have ended since: an agent that closed
    * while ZeroSub was off sent no `agent.closed`, and opened again while ZeroSub is off it runs on
-   * the CLI login. Once a run, when Paseo lists every agent. One that closed and opened again while
-   * ZeroSub was off looks like one that stayed open, so its record stays until its session next opens.
+   * the CLI login. Once a run, once Paseo has said what became of each. Only open agents are listed,
+   * and the others with a record looked up: listing archived agents too would page through every
+   * agent the host has ever had. One that closed and opened again while ZeroSub was off looks like
+   * one that stayed open, so its record stays until its session next opens.
    */
   private async forgetEndedSessions(paseo: PaseoApi): Promise<void> {
     if (this.endedForgotten) return;
-    const { agents, complete } = await listAgents(paseo, true);
-    if (!complete) return;
-    const ended = new Set(agents.filter((agent) => agent.archived || agent.status === "closed").map((agent) => agent.id));
     // Every session routing opens this run is recorded afresh, so only older records can be stale.
-    const stale = ([agentId, session]: [string, LiveSession]) => ended.has(agentId) && Date.parse(session.openedAt) < this.startedAt;
-    if (Object.entries((await this.store.read()).sessions).some(stale)) {
-      await this.store.update((draft) => {
-        for (const entry of Object.entries(draft.sessions)) if (stale(entry)) delete draft.sessions[entry[0]];
-      });
+    const older = (session: LiveSession) => Date.parse(session.openedAt) < this.startedAt;
+    const tries = (agentId: string) => this.endedUnanswered.get(agentId) ?? 0;
+    // One Paseo couldn't say about is asked about after the rest, and left as it is after ENDED_TRIES.
+    const recorded = Object.entries((await this.store.read()).sessions)
+      .filter(([agentId, session]) => older(session) && tries(agentId) < ENDED_TRIES)
+      .map(([agentId]) => agentId)
+      .sort((left, right) => tries(left) - tries(right));
+    let answered = true;
+    if (recorded.length > 0) {
+      const open = new Map((await listAgents(paseo, false)).agents.map((agent) => [agent.id, agent]));
+      const ended = new Set<string>();
+      for (const agentId of recorded) {
+        const agent = open.get(agentId) ?? (await findAgent(paseo, agentId));
+        // Paseo isn't answering: the rest are asked about at the next upkeep.
+        if (agent === undefined) {
+          this.endedUnanswered.set(agentId, tries(agentId) + 1);
+          answered = false;
+          break;
+        }
+        if (agent && (agent.archived || agent.status === "closed")) ended.add(agentId);
+      }
+      if (ended.size > 0) {
+        await this.store.update((draft) => {
+          for (const [agentId, session] of Object.entries(draft.sessions)) if (ended.has(agentId) && older(session)) delete draft.sessions[agentId];
+        });
+      }
     }
-    this.endedForgotten = true;
+    if (answered) this.endedForgotten = true;
   }
 
-  /** Forget bindings and sessions of agents that no longer exist (including Paseo's internal helpers). */
+  /**
+   * Forget bindings and sessions of agents that no longer exist (including Paseo's internal helpers),
+   * and tasks none of whose tabs is open any more.
+   */
   private async prune(paseo: PaseoApi): Promise<void> {
     const now = Date.now();
     if (now - this.lastPrune < PRUNE_MS) return;
     this.lastPrune = now;
-    const { agents, complete } = await listAgents(paseo, true);
-    if (!complete) return; // Can't tell "gone" from "not listed".
-    const known = new Set(agents.map((agent) => agent.id));
+    // Only open agents are listed: with archived ones too, the list is every agent the host has ever
+    // had, and paging through tens of thousands of them kept Paseo busy for a minute each pass.
+    const { agents, complete } = await listAgents(paseo, false);
+    if (!complete) return; // Can't tell "not open" from "not listed".
+    const listed = new Set(agents.map((agent) => agent.id));
+    const active = new Set(agents.filter((agent) => !agent.archived).map((agent) => agent.id));
     const state = await this.store.read();
     const old = (at: string) => now - (Date.parse(at) || 0) > PRUNE_MS;
-    // Paseo's list leaves out agents in background workspaces, which still run and open sessions, so
-    // one missing from it is looked up: only one Paseo doesn't know, or one of its hidden helpers, is
-    // gone. One it can't say about now stays for a later pass.
+    // A task none of whose tabs is open or switching is over. A hand-off that may have sent its prompt
+    // stays on record while its tab could come back. A failed creation sent nothing, so it doesn't keep
+    // the task's record alive.
+    const over = (chain: ContinuationChain) => Object.keys(chain.members).every((id) => !active.has(id) && !this.switching.has(id));
+    const sentTo = (chain: ContinuationChain) => (chain.pending?.stage === "sending" ? chain.pending.agentId : undefined);
+    const finished = Object.entries(state.continuations).filter(([, chain]) => over(chain));
+    // An agent that isn't listed is archived, gone, or in a background workspace (which Paseo's list
+    // leaves out, though it still runs and opens sessions), so one with a record is looked up: only
+    // one Paseo doesn't know, or one of its hidden helpers, is gone.
     const unlisted = new Set(
       [
-        ...Object.entries(state.sessions).map(([id, session]) => [id, session.openedAt] as const),
-        ...Object.entries(state.bindings).map(([id, binding]) => [id, binding.at] as const),
-      ]
-        .filter(([id, at]) => !known.has(id) && old(at))
-        .map(([id]) => id),
+        ...Object.entries(state.sessions).filter(([, session]) => old(session.openedAt)).map(([id]) => id),
+        ...Object.entries(state.bindings).filter(([, binding]) => old(binding.at)).map(([id]) => id),
+        ...finished.flatMap(([, chain]) => sentTo(chain) ?? []),
+      ].filter((id) => !listed.has(id)),
     );
-    const gone = new Set<string>();
-    for (const id of unlisted) {
-      const agent = await paseo.agents
-        .ref(id)
-        .refresh()
-        .then((result) => result?.agent ?? null)
-        // Paseo 0.9 and 0.10 answer an ID they don't know (their own helpers' included) with an error
-        // rather than no agent. Any other error means no answer yet.
-        .catch((error: unknown) => (/Agent not found/.test(describe(error)) ? null : undefined));
-      if (agent === null || (agent && (agent as { internal?: boolean }).internal)) gone.add(id);
-    }
+    const gone = await this.unlistedGone(paseo, unlisted, now);
     const staleSessions = Object.entries(state.sessions).filter(([id, session]) => gone.has(id) && old(session.openedAt));
     const staleBindings = Object.entries(state.bindings).filter(([id, binding]) => gone.has(id) && old(binding.at));
-    const active = new Set(agents.filter((agent) => !agent.archived).map((agent) => agent.id));
-    // A hand-off that may have sent its prompt stays on record while its tab could come back. A
-    // failed creation sent nothing, so it doesn't keep the task's record alive.
-    const unsettled = (pending: ContinuationChain["pending"]) => pending?.stage === "sending" && known.has(pending.agentId);
-    const staleChains = Object.entries(state.continuations).filter(([, chain]) =>
-      !unsettled(chain.pending) && Object.keys(chain.members).every((id) => !active.has(id) && !this.switching.has(id)),
-    );
+    const staleChains = finished.filter(([, chain]) => {
+      const tab = sentTo(chain);
+      // Asked again: a switch may have started on one of its tabs while Paseo was being asked.
+      return over(chain) && (tab === undefined || gone.has(tab));
+    });
     if (staleSessions.length === 0 && staleBindings.length === 0 && staleChains.length === 0) return;
     await this.store.update((draft) => {
       for (const [id] of staleSessions) delete draft.sessions[id];
       for (const [id] of staleBindings) delete draft.bindings[id];
-      for (const [id] of staleChains) delete draft.continuations[id];
+      // A task a hand-off has changed since (a tab added, a prompt on its way) stays for a later pass.
+      for (const [id, chain] of staleChains) if (isDeepStrictEqual(draft.continuations[id], chain)) delete draft.continuations[id];
     });
+  }
+
+  /**
+   * The agents among these, none of them listed as open, that Paseo says are gone. One it still has
+   * isn't asked about again for PRUNE_RECHECK_MS, and a pass asks about at most PRUNE_LOOKUPS: ones
+   * never asked about first, then those asked about longest ago. A pass stops at the first one Paseo
+   * can't say about, rather than keep a daemon that isn't answering busy; that one waits behind the
+   * others next time.
+   */
+  private async unlistedGone(paseo: PaseoApi, unlisted: ReadonlySet<string>, now: number): Promise<Set<string>> {
+    // One listed since (unarchived, say) is asked about afresh once it leaves the list again.
+    for (const id of this.lookedUp.keys()) if (!unlisted.has(id)) this.lookedUp.delete(id);
+    const askedAt = (id: string) => this.lookedUp.get(id)?.at ?? 0;
+    const due = [...unlisted]
+      .filter((id) => {
+        const last = this.lookedUp.get(id);
+        return !last?.found || now - last.at >= PRUNE_RECHECK_MS;
+      })
+      .sort((left, right) => askedAt(left) - askedAt(right))
+      .slice(0, PRUNE_LOOKUPS);
+    const gone = new Set<string>();
+    for (const id of due) {
+      const agent = await findAgent(paseo, id);
+      if (agent === null) {
+        gone.add(id);
+        this.lookedUp.delete(id);
+        continue;
+      }
+      this.lookedUp.set(id, { at: now, found: agent !== undefined });
+      if (agent === undefined) break;
+    }
+    return gone;
   }
 
   /**
@@ -6911,6 +6984,22 @@ async function lookUpAgent(paseo: PaseoApi, agentId: string): Promise<AgentInfo 
 /** The agent, or null when it's gone or can't be looked up: for callers that then leave it alone. */
 async function agentInfo(paseo: PaseoApi, agentId: string): Promise<AgentInfo | null> {
   return lookUpAgent(paseo, agentId).catch(() => null);
+}
+
+/**
+ * The agent; null once Paseo says it has no such agent, or the ID is one of its hidden helpers';
+ * undefined while Paseo can't say.
+ */
+async function findAgent(paseo: PaseoApi, agentId: string): Promise<AgentInfo | null | undefined> {
+  const agent = await paseo.agents
+    .ref(agentId)
+    .refresh()
+    .then((result) => result?.agent ?? null)
+    // Paseo 0.9 and 0.10 answer an ID they don't know (their own helpers' included) with an error
+    // rather than no agent. Any other error means no answer yet.
+    .catch((error: unknown) => (/Agent not found/.test(describe(error)) ? null : undefined));
+  if (agent === undefined) return undefined;
+  return agent && !(agent as { internal?: boolean }).internal ? toAgentInfo(agent) : null;
 }
 
 function unchecked(error: unknown): ReopenResult {
