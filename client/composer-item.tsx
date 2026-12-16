@@ -87,9 +87,11 @@ export function accountChoices(state: StateView, provider: string | null, chosen
   if (accounts.length < 2) return null;
   const offered = accounts.filter((account) => takesAgents(state, account));
 
-  // Without a choice: the one-time pick, else (when spreading) the account with the most room, else the default.
+  // A gateway default takes precedence over spreading, as in server routing.
   const picked = offered.find((account) => account.nextAgentUntil);
-  const usual = picked ?? (state.balanceNewAgents ? undefined : offered.find((account) => account.isDefault));
+  const preferred = offered.find((account) => account.isDefault);
+  const gatewayDefault = family === "antigravity" && preferred?.auth === "api";
+  const usual = picked ?? (state.balanceNewAgents && !gatewayDefault ? undefined : preferred);
   const pacedId = state.pacedNext?.[family];
   const pacedLabel = offered.find((account) => account.id === pacedId)?.label;
   // A one-time pick sends the next agent there, whatever pacing would choose.

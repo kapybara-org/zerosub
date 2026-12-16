@@ -127,6 +127,15 @@ const work = account("work", { usage: used(7) });
 const home = account("home");
 
 describe("the accounts a composer without an agent offers", () => {
+  it("shows an Antigravity gateway default ahead of account balancing", () => {
+    const gateway = account("gateway", { family: "antigravity", auth: "api", isDefault: true });
+    const google = account("google", { family: "antigravity" });
+    const state = view([google, gateway], { balanceNewAgents: true, providers: { antigravity: "antigravity" } });
+    expect(accountChoices(state, "antigravity", undefined)?.options[0]).toMatchObject({
+      value: FOLLOW, label: "gateway", description: "Default",
+    });
+  });
+
   it("lists the default first, as the choice that names no account, then the others", () => {
     expect(accountChoices(view([work, main, home]), "claude", undefined)).toEqual({
       icon: "CircleUserRound",

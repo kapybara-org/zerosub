@@ -55,9 +55,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   // Keep usage moving while the screen is open.
   useEffect(() => store.watch(VISIBLE_POLL_MS), [store]);
 
-  // An optional provider (Pi, Grok, Cursor) shows once its CLI login is registered (its CLI is there,
-  // and for Grok and Cursor a Paseo provider runs it) or an account of it was added.
-  const families = shownFamilies(state?.accounts ?? []);
+  const families = shownFamilies(state?.accounts ?? [], state?.antigravityAvailable);
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <ScrollView
@@ -273,7 +271,9 @@ function FamilySection({
                 ? "Sign in another ChatGPT account, or add an Azure OpenAI key"
                 : family === "claude"
                   ? "Sign in another Claude account, or add an API key or AWS Bedrock"
-                  : `Sign in another ${FAMILY_LABEL[family]} account`
+                  : family === "antigravity"
+                    ? "Sign in with Google, or add a gateway API key"
+                    : `Sign in another ${FAMILY_LABEL[family]} account`
           }
           tooltipAlign="end"
           onPress={onAdd}
@@ -566,7 +566,7 @@ function AccountCard({
       key: "api",
       icon: "KeyRound",
       label: "API settings",
-      tooltip: account.family === "pi" ? "API settings: key and base URL" : "API settings: key, base URL and traffic switches",
+      tooltip: account.family === "claude" ? "API settings: key, base URL and traffic switches" : "API settings: key and base URL",
       onPress: () => setEditingApi(true),
     },
     azure: {
@@ -875,7 +875,7 @@ function AccountCard({
         <RenameModal theme={theme} account={account} store={store} onClose={() => setRenaming(false)} />
       ) : null}
       {editingApi ? (
-        account.family === "claude" ? (
+        account.family === "claude" || account.family === "antigravity" ? (
           <ApiAccountModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
         ) : (
           <ApiKeyModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
