@@ -771,9 +771,9 @@ export class Service {
     await this.store.update((draft) => {
       let main = findAccount(draft, MAIN_ACCOUNT_ID[family]);
       if (!main) {
-        // Antigravity can run on a gateway or on an isolated login. Leave an unsigned
-        // CLI out of its account list until a probe actually finds a signed-in session.
-        if (family === "antigravity" && !identity?.signedIn) return;
+        // Antigravity can run on a gateway or on an isolated login. Leave the CLI out of its
+        // account list while a probe finds it signed out; a check that failed proves nothing.
+        if (family === "antigravity" && identity && !identity.signedIn) return;
         main = newAccount({ id: MAIN_ACCOUNT_ID[family], family, kind: "main", home: null });
         main.signedIn = false;
         // Kept until a sign-in names it: Pi's never does.

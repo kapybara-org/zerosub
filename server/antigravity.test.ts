@@ -243,6 +243,42 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it.skipIf(process.platform !== "linux")("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-unchecked-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    const store = new StateStore();
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "available").mockResolvedValue({ ok: true, detail: null });
+    // `agy models` failing for a reason other than a sign-out, such as no network yet at boot.
+    vi.spyOn(adapter, "identity").mockRejectedValue(new Error("Antigravity could not check the sign-in."));
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], error: null, cached: false, resets: null });
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: adapter }, store);
+    const paseo = {
+      config: { get: async () => ({ config: { agents: { providers: {} } } }) },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({ get: async () => null }),
+      },
+    } as never;
+    try {
+      await service.addApiAccount({ family: "antigravity", label: "Gateway", key: "gateway-test-key", baseUrl: "https://gateway.example.test" });
+      await service.start();
+      await service.stop();
+      expect(findAccount(await store.read(), "antigravity-main")).toMatchObject({ signedIn: false });
+      const opened = await service.onSessionOpen({
+        provider: "antigravity", agentId: "new-agent", workspaceId: "test-workspace", cwd: root,
+        reason: "create", purpose: "interactive", env: {},
+      }, { paseo } as never);
+      expect(opened?.env).not.toHaveProperty("AGY_LLM_GATEWAY_URL");
+      expect((await store.read()).sessions["new-agent"]?.accountId).toBe("antigravity-main");
+    } finally {
+      await service.stop();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it("shows quota buckets as usage and ignores disabled and malformed windows", () => {
     expect(parseAntigravityUsage(JSON.stringify({ response: [
       "Gemini Models\tWeekly Limit Remaining\t25%\t2026-11-30T19:58:00Z",
