@@ -3778,6 +3778,29 @@ describe("changing the default account", () => {
       const { reopened } = await setUpBusy("fix-build", ago(120), { personal: 75 });
       expect(reopened).toEqual([]);
     });
+
+    describe("with accounts in the user's order", () => {
+      const TEAM1 = "claude-team1";
+      const TEAM2 = "claude-team2";
+
+      // At 50% Team 1 is under the gate, and would pass it with the agent.
+      it.each([
+        [85, TEAM2],
+        [50, TEAM2],
+        [30, TEAM1],
+      ])("moves an agent to the first number that can take it (Team 1 at %i%%)", async (percent, to) => {
+        const { store, reopened } = await setUpBusy("fix-build", ago(120), {
+          accounts: [
+            { ...account(MAIN, "work", "main"), priority: 3 },
+            { ...account(TEAM1, "team1", "managed"), priority: 1 },
+            { ...account(TEAM2, "team2", "managed"), priority: 2 },
+          ] as unknown as StoredAccount[],
+          usedBy: { [TEAM1]: percent, [TEAM2]: 10 },
+        });
+        expect(reopened).toEqual(["fix-build"]);
+        expect((await store.read()).bindings["fix-build"]).toMatchObject({ accountId: to, source: "auto" });
+      });
+    });
   });
 
   it("moves an agent whose last turn failed off an account it can't work on", async () => {

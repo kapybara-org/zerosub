@@ -271,9 +271,16 @@ export function paceView(usage: Usage | null | undefined, pending: number, now: 
  * its week still full, say, or ChatGPT credits keep it going. With `pacing`, an account that has used
  * `WEEK_NEARLY_USED_PERCENT` of its week ranks behind the rest, like one past the 5-hour gate.
  *
+ * The user's order (`StoredAccount.priority`) comes before the gate and the room left: of the accounts
+ * without a full window, the lowest number wins, and unnumbered ones follow. With no numbers set the
+ * order is the one above.
+ *
  * With `paidFallback` (the `paidApiFallback` preference), a usable paid API account (`isPaidStandIn`)
  * is chosen once no subscription account can stand in; without it, never.
  */
+/** `StoredAccount.priority` of an account without one: after every numbered account. */
+const UNRANKED = 10;
+
 export function mostAvailable(
   state: StoredState,
   family: Family,
@@ -294,7 +301,10 @@ export function mostAvailable(
     const score = headroomScore(usage, now);
     const pace = pacing ? paceScore(usage, pacing.pendingOf(account.id), now) : undefined;
     return [
-      score >= 100 ? 2 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
+      score >= 100 ? 1 : 0,
+      account.priority ?? UNRANKED,
+      // Only accounts without a full window rank by the gate: full ones go by the room left, gate or not.
+      score >= 100 ? 0 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
       pace ? pace.score : score,
       account.id === preferred ? 0 : 1,
       account.kind === "main" ? 0 : 1,
@@ -318,7 +328,8 @@ export function mostAvailable(
  * banked reset it can spend right now. With `autoRedeem` on, a new agent opens on it rather than on
  * a paid stand-in: its first turn hits the limit and spends the reset, as it would with paid fallback
  * off. Signed-out, disabled and budget-limited accounts never count, nor does any API account or
- * login on an API key. Preferred: the default, then the CLI login, then the most resets left.
+ * login on an API key. Preferred: the user's order (`priority`), the default, then the CLI login,
+ * then the most resets left.
  */
 export function withBankedReset(
   state: StoredState,
@@ -337,12 +348,16 @@ export function withBankedReset(
       return !quotaCeilingHit(account, usage, now, null) && !!resets && resets.available > 0 && resets.usableNow;
     })
     .sort((a, b) =>
+      (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED) ||
       (a.id === preferred ? 0 : 1) - (b.id === preferred ? 0 : 1) ||
       (a.kind === "main" ? 0 : 1) - (b.kind === "main" ? 0 : 1) ||
       left(b) - left(a))[0];
 }
 
-/** Prefer a weekly reset within a day only when every usable account has fresh, complete usage. */
+/**
+ * Prefer a weekly reset within a day only when every usable account has fresh, complete usage. Of
+ * those, the user's order (`priority`) first, then the soonest reset.
+ */
 function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteInput["usageOf"], now: number): StoredAccount | undefined {
   // An API account, or a login on an API key, has no plan windows, and is never preferred for a reset coming up.
   const candidates = accountsOf(state, family).filter((account) => isUsable(account, now, null, usageOf(account.id)) && account.auth !== "api" && !onCodexApiKey(account));
@@ -361,7 +376,8 @@ function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteIn
     const weekly = usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!;
     return usage!.windows.every((window) => window.usedPercent <= NEAR_RESET_MAX_USED_PERCENT) &&
       Date.parse(weekly.resetsAt!) - now <= NEAR_RESET_MS;
-  }).sort((a, b) => Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
+  }).sort((a, b) => (a.account.priority ?? UNRANKED) - (b.account.priority ?? UNRANKED) ||
+    Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
     Date.parse(b.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!))[0]?.account;
 }
 
@@ -494,8 +510,11 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   // Antigravity gateway default before balancing across the subscription accounts.
   const gatewayDefault = input.family === "antigravity" && preferred?.auth === "api" && state.defaults.antigravity === preferred.id;
   if (!account && fresh && input.balanceNewAgents && accounts.length > 1 && !gatewayDefault) {
-    const nearReset = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now) : undefined;
-    account = nearReset ?? mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.paidFallback, pacing, input.model);
+    const ranked = mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.paidFallback, pacing, input.model);
+    const near = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now) : undefined;
+    // The order comes first: a reset coming up only chooses between accounts with the same number.
+    const nearReset = near && (near.priority ?? UNRANKED) <= (ranked?.priority ?? UNRANKED) ? near : undefined;
+    account = nearReset ?? ranked;
     // A banked reset is free, so it goes before a paid stand-in, as it does when a turn hits a limit.
     if (account && standIn(account) && input.autoRedeem) {
       account = withBankedReset(state, input.family, input.usageOf, input.now) ?? account;
