@@ -466,6 +466,14 @@ describe("weekly room (new Claude agents while spreading)", () => {
     expect(decision?.account.id).toBe("north");
     expect(decision?.bind).toBeNull();
   });
+
+  it("follows the user's order before the week at risk, which only chooses between accounts with the same number", () => {
+    const readings: Record<string, Usage> = { north: claude(10, 20, 60), south: claude(40, 50, 10), east: claude(30, 20, 100) };
+    const create = { ...base, balanceNewAgents: true, reason: "create" as const, usageOf: (id: string) => readings[id] };
+    // south has the most week at risk, but east comes first in the user's order.
+    expect(chooseAccount(stateWith([north, south, { ...east, priority: 1 }]), create)?.bind).toMatchObject({ accountId: "east", selectionReason: "headroom" });
+    expect(chooseAccount(stateWith([north, { ...south, priority: 1 }, { ...east, priority: 1 }]), create)?.bind).toMatchObject({ accountId: "south", selectionReason: "weekly_room" });
+  });
 });
 
 describe("mostAvailable", () => {
