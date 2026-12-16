@@ -334,12 +334,15 @@ export function mostAvailable(
     const usage = usageOf(account.id);
     const score = headroomScore(usage, now);
     const pace = pacing ? paceScore(usage, pendingOf(account), now) : undefined;
+    // Held back (a full window, past the 5-hour gate, or the week nearly used): it never ranks by its
+    // week, so one about to run out doesn't win on it; these go by the room left, as without it.
+    const held = score >= 100 || (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now));
     return [
       score >= 100 ? 1 : 0,
       account.priority ?? UNRANKED,
       // Only accounts without a full window rank by the gate: full ones go by the room left, gate or not.
       score >= 100 ? 0 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
-      byRoom ? -(weeklyRoomScore(usage, pendingOf(account), now) ?? 0) : 0,
+      byRoom && !held ? -(weeklyRoomScore(usage, pendingOf(account), now) ?? 0) : 0,
       pace ? pace.score : score,
       account.id === preferred ? 0 : 1,
       account.kind === "main" ? 0 : 1,

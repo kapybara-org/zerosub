@@ -398,6 +398,13 @@ describe("weekly room (new Claude agents while spreading)", () => {
     expect(decision?.bind?.selectionReason).toBe("weekly_room");
   });
 
+  it("leaves accounts that are all past the 5-hour gate to the usual ranking, not their week", () => {
+    // south has the most week at risk but the fullest 5-hour window; east's runs out last.
+    const decision = spread({ north: claude(85, 20, 60), south: claude(95, 50, 10), east: claude(82, 20, 100) });
+    expect(decision?.account.id).toBe("east");
+    expect(decision?.bind?.selectionReason).toBe("headroom");
+  });
+
   it("asks for 20% of the week left before an account counts", () => {
     const decision = spread({ north: claude(10, 20, 60), south: claude(40, 85, 2), east: claude(30, 20, 100) });
     expect(decision?.account.id).toBe("north");
@@ -1238,9 +1245,7 @@ describe("pacing", () => {
       ...base, now: PNOW, balanceNewAgents, reason: "create", usageOf, pendingOf: () => 5,
     });
     expect(decision(false)?.account.id).toBe("claude-main");
-    // Five agents just placed on each put every account past the 5-hour gate, so the week decides:
-    // work has 40% left of a week that resets in a day.
-    expect(decision(true)?.account.id).toBe("claude-work");
+    expect(decision(true)?.account.id).toBe("claude-spare");
   });
 });
 
