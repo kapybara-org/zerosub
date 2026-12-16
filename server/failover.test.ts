@@ -6291,6 +6291,60 @@ describe("a sign-out read while the token is being renewed", () => {
   });
 });
 
+describe("a CLI login read as signed out while automatic switching is off", () => {
+  // Your own CLI login and a teammate's account, with no default, so agents go to the CLI login. It
+  // reads as signed out, though Claude Code says it's signed in all the while: with switching off,
+  // that's no reason to put agents on the teammate's subscription.
+  const signedOut: Identity = { signedIn: false, email: null, plan: null, organization: null, identity: null };
+  const signedIn: Identity = { signedIn: true, email: "teammate@example.com", plan: "max", organization: null, identity: "personal|teammate@example.com" };
+  const noDefault = () => ({
+    accounts: [account(MAIN, "mine", "main"), account(HELLO, "teammate", "managed")] as never,
+    defaults: { claude: null, codex: null, pi: null },
+    sessions: { [AGENT]: { accountId: MAIN, family: "claude" as const, openedAt: new Date().toISOString() } },
+  });
+  /** Signs the CLI login out on the readings upkeep takes, both of which say so. */
+  const misread = async (autoSwitch: boolean) => {
+    const run = await setUp(noDefault(), () => null as never, {
+      claude: { identity: async (home: string | null) => (home === null ? signedOut : signedIn) },
+    });
+    run.service.setPreferences(preferences.schema.parse({ autoSwitch }));
+    run.service.signOutRecheckMs = 0;
+    await (run.service as unknown as { refreshIdentity(accountId: string): Promise<void> }).refreshIdentity(MAIN);
+    expect((await run.service.view(run.paseo as never)).accounts.find((entry) => entry.id === MAIN)?.status).toBe("signed_out");
+    const open = (agentId: string, reason: "create" | "resume") =>
+      run.service.onSessionOpen(
+        { agentId, provider: "claude", cwd: "/repo", workspaceId: "workspace-1", reason, purpose: "interactive", env: {} } as never,
+        { paseo: run.paseo } as never,
+      );
+    return { ...run, open };
+  };
+
+  it("keeps new, resumed and open agents on the CLI login", async () => {
+    const { service, store, paseo, reopened, notes, open } = await misread(false);
+    expect((await open("new-agent", "create"))?.env).toEqual({});
+    expect((await open("resumed-agent", "resume"))?.env).toEqual({});
+    expect((await service.alignSessions(paseo as never)).reopened).toEqual([]);
+
+    const state = await store.read();
+    expect(state.sessions["new-agent"]?.accountId).toBe(MAIN);
+    expect(state.sessions["resumed-agent"]?.accountId).toBe(MAIN);
+    expect(state.sessions[AGENT]?.accountId).toBe(MAIN);
+    expect(state.bindings).toEqual({});
+    expect(reopened).toEqual([]);
+    expect(notes).toEqual([]);
+    expect((await service.view(paseo as never)).agents.find((route) => route.agentId === AGENT)).toMatchObject({ accountId: MAIN, pendingAccountId: null });
+  });
+
+  it("moves them to the teammate's account with automatic switching on, as before", async () => {
+    const { service, store, paseo, reopened, open } = await misread(true);
+    expect((await open("new-agent", "create"))?.env).toEqual({ CLAUDE_CONFIG_DIR: join(tmpdir(), HELLO) });
+    expect((await service.alignSessions(paseo as never)).reopened).toEqual([AGENT]);
+    const state = await store.read();
+    expect(state.sessions["new-agent"]?.accountId).toBe(HELLO);
+    expect(state.sessions[AGENT]?.accountId).toBe(HELLO);
+  });
+});
+
 describe("the state contract", () => {
   const oneAccount = () => ({ accounts: [account(MAIN, "marketing", "main")] as never, defaults: { claude: MAIN, codex: null, pi: null }, sessions: {} });
 

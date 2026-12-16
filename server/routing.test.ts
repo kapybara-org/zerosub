@@ -178,6 +178,36 @@ describe("chooseAccount", () => {
     expect(decision?.account.id).toBe("claude-work");
   });
 
+  it("keeps a signed-out account when automatic switching is off, rather than using someone else's", () => {
+    // No default, so agents go to the CLI login, which reads as signed out (wrongly, say: Claude Code
+    // says it's signed in all the while). The other account is a teammate's subscription.
+    const out = { ...main, signedIn: false };
+    const teammate = account({ id: "claude-teammate" });
+    const pinned = { "agent-1": { accountId: main.id, source: "user" as const, at: "x" } };
+    // Nor does a paid stand-in take its place, with paid fallback on.
+    const bedrock = account({ id: "claude-bedrock", auth: "api", provider: "bedrock" });
+    const states = [stateWith([out, teammate]), stateWith([out, teammate], { bindings: pinned }), stateWith([out, bedrock])];
+    for (const [index, state] of states.entries()) {
+      for (const reason of ["create", "resume", "refresh"] as const) {
+        // An existing agent that runs on the teammate's account just now isn't kept there as a stand-in.
+        const current = reason === "create" ? undefined : teammate.id;
+        const decision = chooseAccount(state, { ...base, autoSwitch: false, paidFallback: true, reason, current, usageOf: () => usage(10) });
+        expect(decision, `${index} ${reason}`).toMatchObject({ account: { id: main.id }, bind: null, skipped: null });
+      }
+    }
+    // With automatic switching on, it's swapped as before.
+    const on = chooseAccount(stateWith([out, teammate]), { ...base, reason: "create", usageOf: () => usage(10) });
+    expect(on).toMatchObject({ account: { id: teammate.id }, bind: { accountId: teammate.id, source: "auto" }, skipped: { why: "signed_out" } });
+    const paid = chooseAccount(stateWith([out, bedrock]), { ...base, paidFallback: true, reason: "create", usageOf: () => usage(10) });
+    expect(paid).toMatchObject({ account: { id: bedrock.id }, skipped: { why: "signed_out" } });
+  });
+
+  it("still swaps a disabled account that is signed out too when automatic switching is off", () => {
+    const state = stateWith([{ ...main, disabled: true, signedIn: false }, work]);
+    const decision = chooseAccount(state, { ...base, autoSwitch: false, reason: "resume", usageOf: () => null });
+    expect(decision).toMatchObject({ account: { id: work.id }, skipped: { why: "signed_out" } });
+  });
+
   it("treats an expired limit as usable again", () => {
     const recovered = account({ id: "claude-work", limitedUntil: "2026-09-23T11:00:00Z" });
     const state = stateWith([main, recovered], { defaults: { claude: "claude-work", codex: null, pi: null } });
@@ -370,6 +400,12 @@ describe("non-portable conversations (Codex)", () => {
     const decision = chooseAccount(stateWith([limited, work]), { ...codex, reason: "create", usageOf: () => null });
     expect(decision?.account.id).toBe("codex-work");
     expect(decision?.bind).toMatchObject({ accountId: "codex-work", source: "thread" });
+  });
+
+  it("starts a new thread on a signed-out default when automatic switching is off", () => {
+    const out = account({ id: "codex-main", family: "codex", kind: "main", home: null, signedIn: false });
+    const decision = chooseAccount(stateWith([out, work]), { ...codex, autoSwitch: false, reason: "create", usageOf: () => null });
+    expect(decision).toMatchObject({ account: { id: "codex-main" }, bind: { accountId: "codex-main", source: "thread" }, skipped: null });
   });
 });
 

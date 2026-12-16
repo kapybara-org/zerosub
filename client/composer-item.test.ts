@@ -186,6 +186,17 @@ describe("the accounts a composer without an agent offers", () => {
     expect(accountChoices(view([full, work, home]), "claude", undefined)?.options.map((option) => option.label)).toEqual(["Automatic", "work", "home"]);
   });
 
+  it("names a signed-out default when automatic switching is off, as routing keeps new agents there", () => {
+    const out = account("main", { isDefault: true, status: "signed_out", usage: used(42) });
+    expect(accountChoices(view([out, work], { autoSwitch: false }), "claude", undefined)?.options).toEqual([
+      { value: FOLLOW, label: "main", description: "Default · Signed out" },
+      { value: "work", label: "work", description: "7% used" },
+    ]);
+    // With it on, or with the default disabled too, the agent starts elsewhere.
+    expect(accountChoices(view([out, work]), "claude", undefined)?.options[0]?.label).toBe("Automatic");
+    expect(accountChoices(view([{ ...out, disabled: true }, work], { autoSwitch: false }), "claude", undefined)?.options[0]?.label).toBe("Automatic");
+  });
+
   it("puts the next-new-agent pick first, ahead of spreading and the default", () => {
     const picked = account("work", { nextAgentUntil: "2026-11-09T12:10:00Z", usage: used(7) });
     for (const balanceNewAgents of [false, true]) {

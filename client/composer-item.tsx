@@ -87,16 +87,21 @@ export function accountChoices(state: StateView, provider: string | null, chosen
   if (accounts.length < 2) return null;
   const offered = accounts.filter((account) => takesAgents(state, account));
 
-  // Without a choice: the one-time pick, else (when spreading) the account with the most room, else the default.
+  // Without a choice: the one-time pick, else (when spreading) the account with the most room, else the
+  // default, which routing keeps even signed out while automatic switching is off.
   const picked = offered.find((account) => account.nextAgentUntil);
-  const usual = picked ?? (state.balanceNewAgents ? undefined : offered.find((account) => account.isDefault));
+  const keeps = (account: AccountView) => takesAgents(state, account) || (!state.autoSwitch && !isDisabled(account));
+  const usual = picked ?? (state.balanceNewAgents ? undefined : accounts.find((account) => account.isDefault && keeps(account)));
   const pacedId = state.pacedNext?.[family];
   const pacedLabel = offered.find((account) => account.id === pacedId)?.label;
   // A one-time pick sends the next agent there, whatever pacing would choose.
   const picks = (account: AccountView) => !picked && pacedId === account.id;
+  // A signed-out default says so, rather than the usage it last read.
+  const says = (account: AccountView) =>
+    account.status === "signed_out" ? "Default · Signed out" : detail(account, picks(account), picked ? "Picked for the next new agent" : "Default");
   const options: AccountOption[] = [
     usual
-      ? { value: FOLLOW, label: usual.label, description: detail(usual, picks(usual), picked ? "Picked for the next new agent" : "Default") }
+      ? { value: FOLLOW, label: usual.label, description: says(usual) }
       : { value: FOLLOW, label: "Automatic", description: pacedLabel ? `Pacing picks ${pacedLabel}` : "The account with the most room" },
   ];
   for (const account of offered) {

@@ -434,9 +434,9 @@ export interface RouteDecision {
  * roomiest account, else the default (the CLI login for an existing Codex thread ZeroSub never
  * routed). An exhausted or signed-out choice is swapped for the roomiest usable account when
  * automatic switching is on — for new agents always, and for existing ones only when their
- * conversation can move between accounts. A disabled choice is always swapped,
- * and the agent keeps its own binding so it returns once the account is enabled again. An agent
- * already running on a usable stand-in keeps it (see `RouteInput.current`).
+ * conversation can move between accounts; with it off, the agent stays on its choice. A disabled
+ * choice is always swapped, and the agent keeps its own binding so it returns once the account is
+ * enabled again. An agent already running on a usable stand-in keeps it (see `RouteInput.current`).
  */
 export function chooseAccount(state: StoredState, input: RouteInput): RouteDecision | null {
   const accounts = accountsOf(state, input.family);
@@ -517,7 +517,10 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   const mayMove = fresh || input.portable;
   // Pinned with `allowLimited`: the agent runs on this account past its limit on purpose.
   const keepLimited = why === "limited" && account === bound && keepsPastLimit(account, binding, input.now, input.model, input.usageOf(account.id));
-  if (why && mayMove && !keepLimited && (input.autoSwitch || why !== "limited")) {
+  // With automatic switching off, only a disabled account (one the user set aside) passes its agents
+  // on, signed out or not. One at its limit or signed out keeps them: a sign-out can be misread, and
+  // an account being unavailable is no permission to move its work onto another, maybe someone else's.
+  if (why && mayMove && !keepLimited && (input.autoSwitch || account.disabled)) {
     const staying = findAccount(state, input.current);
     // A paid stand-in is only kept while no subscription account could take over from it.
     const keeps = (stand: StoredAccount) =>
