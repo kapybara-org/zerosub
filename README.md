@@ -41,7 +41,7 @@ Then open **Accounts (ZeroSub)** in the sidebar.
 ## Use it
 
 1. Open **Accounts (ZeroSub)** in the sidebar. Your current Claude Code and Codex logins are already listed.
-2. Click **Add account** under Claude or ChatGPT (Codex), then **Open sign-in page**, and sign in with the other account.
+2. Click **Add account** under Claude or ChatGPT (Codex), then **Copy link**, open the link in a private window, and sign in with the other account. A private window keeps your browser signed in to claude.ai or chatgpt.com as you, not as the added account. **Open in browser** opens it in your default browser instead.
    - In a browser on the host's own computer, the page finishes by itself.
    - Anywhere else, choose **Use a code instead**. For Claude, paste the code shown after sign-in. For ChatGPT, type the code shown in Paseo on the page. Phones, and hosts without a desktop (servers, containers, daemons started over SSH), start with the code.
    - Members of the same ChatGPT Team or Business workspace can each be added; ZeroSub tells them apart by email. If Codex doesn't return one, ZeroSub won't add a second account from that workspace or sign one of its members back in.

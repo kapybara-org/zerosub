@@ -1,7 +1,7 @@
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { AccountView } from "../shared/model";
-import { AddAccountModal } from "./add-account";
+import { AddAccountModal, SignInSteps } from "./add-account";
 
 // As in screens.test.ts: no React Native renderer, so a step is called as the function it is, with
 // its hooks kept per mounted step, and what it returns is searched for the views it hands Paseo.
@@ -255,5 +255,65 @@ describe("adding a ChatGPT account", () => {
     expect([...elements(tree)].some((element) => element.type === "ApiAccountForm")).toBe(false);
     expect([...elements(tree)].some((element) => element.type === "BedrockAccountForm")).toBe(false);
     expect(store.rpc).not.toHaveBeenCalled();
+  });
+});
+
+describe("the sign-in link", () => {
+  const login = (family: string, fields: Record<string, unknown>) => ({
+    id: "login-1",
+    family,
+    method: "code",
+    accountId: null,
+    step: "waiting",
+    url: null,
+    codeUrl: null,
+    userCode: null,
+    message: null,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    ...fields,
+  });
+  function draw(family: string, fields: Record<string, unknown>, method = "code") {
+    const tree = mount(SignInSteps, {
+      theme,
+      store: { rpc: vi.fn() },
+      login: login(family, fields),
+      family,
+      method,
+      browserUsable: true,
+      onSwitch: () => undefined,
+    } as never)();
+    const buttons = [...elements(tree)].filter((element) => element.type === "Button");
+    return { tree, buttons, button: (label: string) => buttons.find((element) => element.props.label === label) };
+  }
+
+  it("shows a Claude link to copy into a private window first, and still offers to open it", () => {
+    const { tree, buttons, button } = draw("claude", { codeUrl: "https://claude.example/oauth?code=true", url: "http://localhost:5555/cb" });
+    expect(textOf(tree)).toContain("https://claude.example/oauth?code=true");
+    expect(textOf(tree)).toContain("Open it in a private window so your browser stays signed in as you.");
+    expect(buttons.map((element) => element.props.label)).toEqual(["Copy link", "Open in browser", "Continue"]);
+    expect(button("Copy link")!.props.tone).toBe("primary");
+    expect(button("Open in browser")!.props.tone).toBeUndefined();
+  });
+
+  it("does the same for a Claude sign-in that finishes in the host's browser", () => {
+    const { tree, button } = draw("claude", { codeUrl: "https://claude.example/oauth?code=true", url: "https://claude.example/oauth" }, "browser");
+    expect(textOf(tree)).toContain("https://claude.example/oauth");
+    expect(textOf(tree)).toContain("private window");
+    expect(button("Copy link")!.props.tone).toBe("primary");
+  });
+
+  it("does the same for a ChatGPT sign-in", () => {
+    const { tree, button } = draw("codex", { url: "https://chatgpt.example/device", userCode: "ABCD-1234" });
+    expect(textOf(tree)).toContain("https://chatgpt.example/device");
+    expect(textOf(tree)).toContain("private window");
+    expect(button("Copy link")!.props.tone).toBe("primary");
+    expect(button("Open in browser")).toBeTruthy();
+  });
+
+  it("leaves the other providers' sign-in step as it was", () => {
+    const { tree, buttons, button } = draw("cursor", { url: "https://cursor.example/login" });
+    expect(textOf(tree)).not.toContain("private window");
+    expect(buttons.map((element) => element.props.label)).toEqual(["Open sign-in page", "Copy link"]);
+    expect(button("Open sign-in page")!.props.tone).toBe("primary");
   });
 });

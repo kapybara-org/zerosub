@@ -311,7 +311,7 @@ export function AddAccountModal({
   );
 }
 
-function SignInSteps({
+export function SignInSteps({
   theme,
   store,
   login,
@@ -340,6 +340,10 @@ function SignInSteps({
   const anywhere = family === "cursor";
   const pasteFlow = (family === "claude" || family === "antigravity") && (method === "code" || !login.url) && Boolean(login.codeUrl);
   const link = pasteFlow ? login.codeUrl : login.url ?? login.codeUrl;
+  // Signing in on claude.ai or chatgpt.com leaves that browser signed in as the added account, so
+  // the person's own links (chats, artifacts) would then open on it. A private window keeps the
+  // sign-in apart; copying the link is the step that leads there, so it comes first.
+  const privateWindow = family === "claude" || family === "codex";
 
   const open = useCallback(() => {
     if (link) void openExternalUrl(link).catch((error: unknown) => toast.error(describe(error)));
@@ -393,27 +397,61 @@ function SignInSteps({
             ? "Sign in with the account you want to add. This works on any device, including your phone."
             : "Sign in with the account you want to add, using a browser on the host's own computer. It finishes by itself."}
         </Text>
+        {privateWindow && link ? (
+          <>
+            <Text selectable numberOfLines={2} style={text.small}>
+              {link}
+            </Text>
+            <Text style={text.muted}>Open it in a private window so your browser stays signed in as you.</Text>
+          </>
+        ) : null}
         <Row start>
-          <Button
-            theme={theme}
-            tone="primary"
-            icon="ExternalLink"
-            label="Open sign-in page"
-            tooltip={`Open the ${service} sign-in page in your browser`}
-            tooltipAlign="start"
-            disabled={!link}
-            onPress={open}
-          />
-          {link ? (
-            <Button
-              theme={theme}
-              icon="Copy"
-              label="Copy link"
-              tooltip="Copy the sign-in link, for example to open it on another device"
-              tooltipAlign="start"
-              onPress={() => void copy(link, "Link")}
-            />
-          ) : null}
+          {privateWindow ? (
+            <>
+              <Button
+                theme={theme}
+                tone="primary"
+                icon="Copy"
+                label="Copy link"
+                tooltip="Copy the sign-in link to open in a private window"
+                tooltipAlign="start"
+                disabled={!link}
+                onPress={() => (link ? void copy(link, "Link") : undefined)}
+              />
+              <Button
+                theme={theme}
+                icon="ExternalLink"
+                label="Open in browser"
+                tooltip={`Open the sign-in page in your browser. It stays signed in to ${service} as the account you add.`}
+                tooltipAlign="start"
+                disabled={!link}
+                onPress={open}
+              />
+            </>
+          ) : (
+            <>
+              <Button
+                theme={theme}
+                tone="primary"
+                icon="ExternalLink"
+                label="Open sign-in page"
+                tooltip={`Open the ${service} sign-in page in your browser`}
+                tooltipAlign="start"
+                disabled={!link}
+                onPress={open}
+              />
+              {link ? (
+                <Button
+                  theme={theme}
+                  icon="Copy"
+                  label="Copy link"
+                  tooltip="Copy the sign-in link, for example to open it on another device"
+                  tooltipAlign="start"
+                  onPress={() => void copy(link, "Link")}
+                />
+              ) : null}
+            </>
+          )}
         </Row>
       </Step>
 
