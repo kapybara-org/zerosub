@@ -53,7 +53,7 @@ export function AddAccountModal({
   const [proxyDone, setProxyDone] = useState(!askProxy);
   // A new Claude account is a subscription to sign in, an API key or token, a folder that's signed
   // in already, or AWS Bedrock; a new ChatGPT one, a subscription or an Azure OpenAI key. Asked first.
-  const askMode = askProxy || (family === "codex" && !accountId);
+  const askMode = !accountId && (askProxy || family === "codex" || family === "antigravity");
   const [mode, setMode] = useState<"ask" | "subscription" | "api" | "import" | "bedrock">(askMode ? "ask" : "subscription");
   const [apiAdded, setApiAdded] = useState<string | null>(null);
   const [apiWarning, setApiWarning] = useState<string | null>(null);
@@ -129,6 +129,7 @@ export function AddAccountModal({
   }, [loginId, finished, store]);
 
   const azure = family === "codex";
+  const antigravity = family === "antigravity";
   const title = accountId
     ? "Sign in again"
     : mode === "bedrock"
@@ -136,7 +137,7 @@ export function AddAccountModal({
       : mode === "api"
       ? azure
         ? "Add Azure OpenAI account"
-        : "Add Claude API account"
+        : `Add ${antigravity ? "Antigravity" : "Claude"} API account`
       : mode === "import"
         ? "Add a signed-in folder"
         : `Add ${FAMILY_LABEL[family]} account`;
@@ -145,7 +146,7 @@ export function AddAccountModal({
     body = (
       <ModeStep
         theme={theme}
-        family={azure ? "codex" : "claude"}
+        family={azure ? "codex" : antigravity ? "antigravity" : "claude"}
         autoSwitch={state?.autoSwitch ?? true}
         paidFallback={state?.paidApiFallback ?? false}
         onSubscription={() => setMode("subscription")}
@@ -212,7 +213,7 @@ export function AddAccountModal({
         onCancel={close}
       />
     ) : (
-      <ApiAccountForm theme={theme} store={store} onDone={setApiAdded} onCancel={close} />
+      <ApiAccountForm theme={theme} store={store} family={antigravity ? "antigravity" : "claude"} onDone={setApiAdded} onCancel={close} />
     );
   } else if (!proxyDone) {
     body = (
@@ -311,7 +312,7 @@ export function AddAccountModal({
   );
 }
 
-function SignInSteps({
+export function SignInSteps({
   theme,
   store,
   login,
@@ -340,6 +341,10 @@ function SignInSteps({
   const anywhere = family === "cursor";
   const pasteFlow = (family === "claude" || family === "antigravity") && (method === "code" || !login.url) && Boolean(login.codeUrl);
   const link = pasteFlow ? login.codeUrl : login.url ?? login.codeUrl;
+  // Signing in on claude.ai or chatgpt.com leaves that browser signed in as the added account, so
+  // the person's own links (chats, artifacts) would then open on it. A private window keeps the
+  // sign-in apart; copying the link is the step that leads there, so it comes first.
+  const privateWindow = family === "claude" || family === "codex";
 
   const open = useCallback(() => {
     if (link) void openExternalUrl(link).catch((error: unknown) => toast.error(describe(error)));
@@ -393,27 +398,61 @@ function SignInSteps({
             ? "Sign in with the account you want to add. This works on any device, including your phone."
             : "Sign in with the account you want to add, using a browser on the host's own computer. It finishes by itself."}
         </Text>
+        {privateWindow && link ? (
+          <>
+            <Text selectable numberOfLines={2} style={text.small}>
+              {link}
+            </Text>
+            <Text style={text.muted}>Open it in a private window so your browser stays signed in as you.</Text>
+          </>
+        ) : null}
         <Row start>
-          <Button
-            theme={theme}
-            tone="primary"
-            icon="ExternalLink"
-            label="Open sign-in page"
-            tooltip={`Open the ${service} sign-in page in your browser`}
-            tooltipAlign="start"
-            disabled={!link}
-            onPress={open}
-          />
-          {link ? (
-            <Button
-              theme={theme}
-              icon="Copy"
-              label="Copy link"
-              tooltip="Copy the sign-in link, for example to open it on another device"
-              tooltipAlign="start"
-              onPress={() => void copy(link, "Link")}
-            />
-          ) : null}
+          {privateWindow ? (
+            <>
+              <Button
+                theme={theme}
+                tone="primary"
+                icon="Copy"
+                label="Copy link"
+                tooltip="Copy the sign-in link to open in a private window"
+                tooltipAlign="start"
+                disabled={!link}
+                onPress={() => (link ? void copy(link, "Link") : undefined)}
+              />
+              <Button
+                theme={theme}
+                icon="ExternalLink"
+                label="Open in browser"
+                tooltip={`Open the sign-in page in your browser. It stays signed in to ${service} as the account you add.`}
+                tooltipAlign="start"
+                disabled={!link}
+                onPress={open}
+              />
+            </>
+          ) : (
+            <>
+              <Button
+                theme={theme}
+                tone="primary"
+                icon="ExternalLink"
+                label="Open sign-in page"
+                tooltip={`Open the ${service} sign-in page in your browser`}
+                tooltipAlign="start"
+                disabled={!link}
+                onPress={open}
+              />
+              {link ? (
+                <Button
+                  theme={theme}
+                  icon="Copy"
+                  label="Copy link"
+                  tooltip="Copy the sign-in link, for example to open it on another device"
+                  tooltipAlign="start"
+                  onPress={() => void copy(link, "Link")}
+                />
+              ) : null}
+            </>
+          )}
         </Row>
       </Step>
 
@@ -537,7 +576,7 @@ function ModeStep({
   onCancel,
 }: {
   theme: Theme;
-  family: "claude" | "codex";
+  family: "claude" | "codex" | "antigravity";
   /** Agents move off an account at its limit by themselves only with automatic switching on. */
   autoSwitch: boolean;
   /** Paid API accounts may take work over by themselves once every subscription is out. */
@@ -551,13 +590,14 @@ function ModeStep({
 }) {
   const text = useText(theme);
   const claude = family === "claude";
+  const antigravity = family === "antigravity";
   return (
     <View style={{ gap: 12 }}>
       <Text style={text.strong}>How does this account connect?</Text>
       <Choice
         theme={theme}
-        title={claude ? "Claude subscription" : "ChatGPT subscription"}
-        detail={`Sign in with a ${claude ? "Claude Pro or Max" : "ChatGPT Plus, Pro, Team or Business"} account. Usage limits are tracked${
+        title={antigravity ? "Google sign-in" : claude ? "Claude subscription" : "ChatGPT subscription"}
+        detail={antigravity ? "Sign in with a Google account and paste the authorization code." : `Sign in with a ${claude ? "Claude Pro or Max" : "ChatGPT Plus, Pro, Team or Business"} account. Usage limits are tracked${
           autoSwitch
             ? " and agents move between accounts automatically."
             : "; turn on automatic switching to have agents move between accounts by themselves."
@@ -591,6 +631,13 @@ function ModeStep({
             onPress={onBedrock}
           />
         </>
+      ) : antigravity ? (
+        <Choice
+          theme={theme}
+          title="Gateway API key"
+          detail="Connect Antigravity to a Gemini-compatible gateway using its base URL and API key."
+          onPress={onApi}
+        />
       ) : (
         <Choice
           theme={theme}

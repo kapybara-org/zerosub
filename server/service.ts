@@ -29,6 +29,7 @@ import {
   ANTHROPIC_API,
   isAzureAccount,
   isBedrockAccount,
+  onCodexApiKey,
   type AgentRoute,
   type ApiKeyKind,
   type Egress,
@@ -57,6 +58,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
+import { normalizeAntigravityGatewayUrl } from "./antigravity";
 import { FamilyResolver } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
@@ -125,7 +127,7 @@ import {
 } from "./state";
 
 type PaseoApi = PluginHookContext["paseo"];
-type TurnEnded = PluginLifecycleEvents["agent.turn_ended"];
+type TurnEnded = Omit<PluginLifecycleEvents["agent.turn_ended"], "timeline"> & { timeline?: readonly AgentTimelineItem[] };
 
 const PROVIDER_NAME: Record<Family, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity" };
 /** How often to read usage: accounts in use, the defaults, and the rest. Adapters space reads further. */
@@ -769,13 +771,16 @@ export class Service {
     await this.store.update((draft) => {
       let main = findAccount(draft, MAIN_ACCOUNT_ID[family]);
       if (!main) {
+        // Antigravity can run on a gateway or on an isolated login. Leave the CLI out of its
+        // account list while a probe finds it signed out; a check that failed proves nothing.
+        if (family === "antigravity" && identity && !identity.signedIn) return;
         main = newAccount({ id: MAIN_ACCOUNT_ID[family], family, kind: "main", home: null });
         main.signedIn = false;
         // Kept until a sign-in names it: Pi's never does.
         main.label = `${FAMILY_LABEL[family]} (CLI login)`;
         draft.accounts.unshift(main);
       }
-      if (identity) handedOver = applyIdentity(main, identity, draft);
+      if (identity) handedOver = this.updateAccountIdentity(draft, main, identity);
       if (!main.label) main.label = `${FAMILY_LABEL[family]} (CLI login)`;
     });
     if (handedOver) this.forgetReading(MAIN_ACCOUNT_ID[family]);
@@ -795,6 +800,10 @@ export class Service {
     // sync further down would make the old one again.
     if (this.hasRecordedMoves(await this.store.read())) await this.finishRecordedMoves();
     const state = await this.store.read();
+    if (!mainAccount(state, "antigravity") && this.availability.get("antigravity")?.ok &&
+        now - (this.identityCheckedAt.get(MAIN_ACCOUNT_ID.antigravity) ?? 0) > IDENTITY_MS) {
+      void this.ensureFamily("antigravity").catch(() => undefined);
+    }
     for (const account of state.accounts) {
       // One still on record (both folders there, say) waits: its folder isn't settled.
       if (state.moves[account.id]) continue;
@@ -854,9 +863,32 @@ export class Service {
     let handedOver = false;
     await this.store.update((draft) => {
       const target = findAccount(draft, accountId);
-      if (target) handedOver = applyIdentity(target, identity, draft);
+      if (target) handedOver = this.updateAccountIdentity(draft, target, identity);
     });
     if (handedOver) this.forgetReading(accountId);
+  }
+
+  private updateAccountIdentity(state: StoredState, account: StoredAccount, identity: Identity): boolean {
+    const handedOver = applyIdentity(account, identity, state);
+    if (account.family !== "antigravity" || account.auth !== "subscription") return handedOver;
+
+    for (const paused of accountsOf(state, "antigravity")) {
+      if (!paused.pausedFor || (paused.id !== account.id && paused.pausedFor !== account.id)) continue;
+      const preferred = findAccount(state, paused.pausedFor);
+      if (preferred?.signedIn && (!preferred.identity || !paused.identity || canPairSubscription("antigravity", preferred, paused))) continue;
+      delete paused.pausedFor;
+      paused.disabled = false;
+    }
+
+    const cli = mainAccount(state, "antigravity");
+    if (!cli?.signedIn || cli.disabled) return handedOver;
+    const peer = subscriptionLoginPeer(state, cli);
+    if (!peer?.signedIn || peer.disabled) return handedOver;
+    const next = state.nextAgent.antigravity;
+    if (next && Date.parse(next.until) > Date.now() && (next.accountId === cli.id || next.accountId === peer.id)) return handedOver;
+    if (state.defaults.antigravity === cli.id) preferSubscriptionLogin(state, cli, peer, this.adapters.antigravity.portable);
+    else preferSubscriptionLogin(state, peer, cli, this.adapters.antigravity.portable);
+    return handedOver;
   }
 
   /** The CLI login now belongs to someone else, so the last reading, its refresh timing and a reset just spent were the previous person's. */
@@ -1639,7 +1671,7 @@ export class Service {
       }
       if (probe) this.sameConversationProbe.delete(agentId);
       // A hand-off quotes the whole conversation, not just this turn. Paseo 0.13 sends none, so the hand-off pages it.
-      const conversation = event.timeline.length > 0 ? event.timeline : undefined;
+      const conversation = event.timeline?.length ? event.timeline : undefined;
       // A model the account's region doesn't offer is that model's problem, not the account's: the
       // agent stays, and its timeline says how to fix it (see `detectBedrockModelUnavailable`).
       // Paseo refuses Claude's Auto mode on Bedrock. The account is fine: the agent's mode isn't.
@@ -1695,7 +1727,8 @@ export class Service {
    * has no message to stop at, and must not find the last turn's limit again. Paseo's
    * `[System Error]` row carries no turn id, but it repeats the failure the hook still sends.
    */
-  private async turnWithTimeline(paseo: PaseoApi, event: TurnEnded): Promise<TurnEnded> {
+  private async turnWithTimeline(paseo: PaseoApi, input: TurnEnded): Promise<TurnEnded & { timeline: readonly AgentTimelineItem[] }> {
+    const event = { ...input, timeline: input.timeline ?? [] };
     const { turnId } = event;
     if (!turnId || event.timeline.length > 0) return event;
     try {
@@ -2787,11 +2820,11 @@ export class Service {
       account = withBankedReset(state, other, (id) => this.usage.get(id), now) ?? account;
     }
     if (!account) {
-      // API accounts are billed per use, so they take work over by themselves only with
-      // `paidApiFallback`; say so rather than "at its limit".
+      // API accounts (and a ChatGPT login on an API key) are billed per use, so they take work over
+      // by themselves only with `paidApiFallback`; say so rather than "at its limit".
       // The setting is suggested only where it would help: off, and an account it would let stand in
       // has room. A key on another endpoint, or a ChatGPT key that isn't Azure's, never stands in.
-      const api = accountsOf(state, other).filter((entry) => entry.auth === "api" && isUsable(entry, now));
+      const api = accountsOf(state, other).filter((entry) => (entry.auth === "api" || onCodexApiKey(entry)) && isUsable(entry, now));
       const setting = !this.prefs.paidApiFallback && api.some((entry) => isPaidStandIn(entry, true));
       return {
         skipped: api.length > 0
@@ -2819,6 +2852,15 @@ export class Service {
       if (!subscription) return { skipped: autoModeSkipNote(account.label) };
       account = subscription;
     }
+    // Paseo ranks Claude's Accept File Edits and Auto mode alike and lists Accept File Edits first,
+    // but it asks before running a command, so an automatic fork of a ChatGPT agent nobody was
+    // approving for (see `CODEX_UNATTENDED_MODES`) would stop at the first one. Such a fork takes
+    // Auto mode, at that same tier and never a looser one; not on Bedrock, which can't run it. A fork
+    // asked for by hand keeps the first listed.
+    const forkModeId =
+      source === "auto" && other === "claude" && !isBedrockAccount(account) && CODEX_UNATTENDED_MODES.has(original.currentModeId ?? "")
+        ? (equivalentMode(sourceModes, original.currentModeId, targetModes, CLAUDE_AUTO_MODE) ?? modeId)
+        : modeId;
 
     // Every check that can refuse has passed, so the stale reservation goes now.
     if (reservation) {
@@ -2832,7 +2874,7 @@ export class Service {
       timeline,
       why: source === "auto" ? `every ${FAMILY_LABEL[family]} account reached its usage limit` : `the work was moved to ${name}`,
       previous: PROVIDER_NAME[family],
-      target: { provider, label: name, modeId },
+      target: { provider, label: name, modeId: forkModeId },
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: account.id,
       bind: async (newAgentId) => {
@@ -4375,6 +4417,9 @@ export class Service {
         await this.refreshUsage(account.id, true, true);
         if (account.family === "claude" || account.family === "antigravity") await this.refreshIdentity(account.id, true);
       })), USAGE_REPLY_MS);
+      if (!accountId && !mainAccount(state, "antigravity") && this.availability.get("antigravity")?.ok) {
+        void this.ensureFamily("antigravity").catch(() => undefined);
+      }
     }
     void this.prune(paseo).catch(() => undefined);
     const state = await this.store.read();
@@ -4428,7 +4473,8 @@ export class Service {
       state.accounts.map(async (account) => {
         const adapter = this.adapters[account.family];
         // A home of null is the CLI's own login; its files are only read here.
-        if (adapter.proxyState && (account.kind === "main" || account.home)) {
+        if (adapter.proxyState && (account.kind === "main" || account.home) &&
+            (account.family !== "antigravity" || account.auth === "api")) {
           const unknown = (error: unknown): ProxyState => ({ own: null, file: null, inherited: null, blocked: describe(error) });
           proxies.set(account.id, await adapter.proxyState(account.home).catch(unknown));
         }
@@ -4471,7 +4517,10 @@ export class Service {
     const pacedFamilies = new Set(
       FAMILIES.filter((family) => state.accounts.filter((other) => other.family === family && canStandIn(other, now, null, this.usage.get(other.id))).length > 1),
     );
-    const accounts: AccountView[] = state.accounts.map((account) => {
+    const visibleAccounts = state.accounts.filter((account) =>
+      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || (counts.get(account.id) ?? 0) > 0,
+    );
+    const accounts: AccountView[] = visibleAccounts.map((account) => {
       const ceiling = quotaCeilingHit(account, this.usage.get(account.id), now, null);
       const limited = isLimited(account, now) || !!ceiling;
       const proxy = proxies.get(account.id);
@@ -4525,6 +4574,7 @@ export class Service {
       agents: routes,
       logins: [...this.logins.values()].map((login) => login.view),
       providers: families,
+      antigravityAvailable: this.availability.get("antigravity")?.ok === true && Object.values(families).includes("antigravity"),
       canReopen,
       browserSignIn: this.browserSignIn,
       showComposerPill: this.prefs.showComposerPill,
@@ -4814,7 +4864,8 @@ export class Service {
       for (const agent of unpinned) {
         if (draft.bindings[agent.id]) continue;
         // A thread lives where its session ran: the CLI login when ZeroSub never routed it.
-        draft.bindings[agent.id] = { accountId: this.runningOn(draft, agent.id, family) ?? current.id, source: "thread", at };
+        const accountId = this.runningOn(draft, agent.id, family) ?? (family === "antigravity" ? undefined : current.id);
+        if (accountId) draft.bindings[agent.id] = { accountId, source: "thread", at };
       }
     });
   }
@@ -5675,7 +5726,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const main = account.kind === "main";
-      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy can only be set for Claude and Pi accounts.");
+      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy cannot be set for this account.");
       const proxy = input.trim() ? normalizeProxy(input) : null;
       const kept = main ? await adapter.proxyState?.(null).catch(() => null) : null;
       if (main && account.family === "pi" && proxy && proxy !== kept?.own) await this.refuseClearTextFollowers(account.family);
@@ -5834,11 +5885,10 @@ export class Service {
   }
 
   /**
-   * Adds a Pi account: an Anthropic API key, optionally sent to another base URL, with an optional
-   * proxy. Set up in `homes/`, then moved to where Pi accounts are kept (see `placeHomes`).
+   * Adds an isolated API account with an optional proxy.
    */
   async addApiAccount(
-    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi"; shareSessions?: boolean },
+    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi" | "antigravity"; shareSessions?: boolean },
   ): Promise<string> {
     // Pi's are an Anthropic API key and nothing else, so its form sends no kind; Claude's always says which.
     const family = input.family ?? (input.keyKind ? "claude" : "pi");
@@ -5847,7 +5897,7 @@ export class Service {
     if (!adapter.setApi) throw new Error("API accounts aren't supported here.");
     if (family === "pi" && keyKind !== "api_key") throw new Error("Pi accounts use an API key (x-api-key), not an auth token.");
     this.canShareSessions(family, input.shareSessions === true);
-    const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+    const baseUrl = apiBaseUrl(family, input.baseUrl);
     const proxy = input.proxy?.trim() ? normalizeProxy(input.proxy) : null;
     const key = input.key.trim();
     if (!key) throw new Error(family === "pi" ? "Enter the API key." : "Enter the API key or token.");
@@ -5865,8 +5915,9 @@ export class Service {
       await this.store.update((draft) => {
         draft.cleanup[home] = { family, accountId: id, why: "unfinished", at: new Date().toISOString() };
       });
-      if (proxy) await adapter.setProxy?.(home, proxy);
+      if (proxy && family !== "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.setApi(home, { ...trafficSwitches(input), keyKind, key, baseUrl });
+      if (proxy && family === "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.prepareHome(home);
       if (input.shareSessions) await adapter.shareSessions?.(home, true);
       // A proxy typed in along with the key is the user's to trust; one the account would only inherit isn't.
@@ -5906,7 +5957,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const key = input.key?.trim() || null;
-      const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+      const baseUrl = apiBaseUrl(account.family, input.baseUrl);
       // Pi's own login keeps its key in Pi's own files, which the adapter changes in place.
       if (account.kind === "main" && adapter.mainApi && adapter.setApi) {
         await adapter.setApi(null, { ...trafficSwitches(input), keyKind: "api_key", key, baseUrl });
@@ -6498,12 +6549,13 @@ export class Service {
       // Signing an account back in must not quietly turn it into a different login.
       if (session.home) await adapter.logout(session.home).catch(() => undefined);
       const expected = existing.email ?? existing.label;
-      // Only a Codex key can come without the email, and then it doesn't say which member signed in.
       return this.failLogin(
         session,
         identity.email
           ? `You signed in as ${identity.email}, but this is ${expected}. Sign in as ${expected}, or use Add account for the other one.`
-          : `Couldn't tell which workspace member signed in, because Codex didn't return an email. Sign in again as ${expected}.`,
+          : session.family === "codex"
+            ? `Couldn't tell which workspace member signed in, because Codex didn't return an email. Sign in again as ${expected}.`
+            : `Couldn't verify that this sign-in belongs to ${expected}. Sign in using the original ${FAMILY_LABEL[session.family]} account, or use Add account for a different login.`,
       );
     }
     const refreshCli = session.family === "antigravity" && existing?.kind !== "main";
@@ -6649,6 +6701,11 @@ function apiView(api: ApiSummary | null | undefined): AccountView["api"] {
 /** An API account's fields as the app sends them. */
 type ApiAccountInput = Partial<TrafficSwitches> & { keyKind?: ApiKeyKind; baseUrl?: string };
 
+function apiBaseUrl(family: Family, input: string | undefined): string | null {
+  if (family === "antigravity") return normalizeAntigravityGatewayUrl(input?.trim() || null);
+  return input?.trim() ? normalizeBaseUrl(input) : null;
+}
+
 /** The traffic switches in `input`, each off unless it's on. */
 function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
   return {
@@ -6660,6 +6717,13 @@ function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
 
 /** Claude's Auto mode, as Paseo names it: Paseo's default Claude mode, which Bedrock can't run. */
 const CLAUDE_AUTO_MODE = "auto";
+
+/**
+ * ChatGPT (Codex) modes that never wait for a person to approve anything, as Paseo names them:
+ * Auto-review (Paseo's default Codex mode) has Codex's auto-reviewer answer approval requests, and
+ * Full Access makes none. Default Permissions (`auto`) asks the user, so it isn't one.
+ */
+const CODEX_UNATTENDED_MODES: ReadonlySet<string> = new Set(["auto-review", "full-access"]);
 
 /** Whether a Claude agent runs in Auto mode. One whose mode isn't known counts too: Auto is Paseo's default. */
 function runsAutoMode(modeId: string | null | undefined): boolean {
@@ -6772,11 +6836,12 @@ function subscriptionLoginPeer(state: StoredState, account: StoredAccount): Stor
 
 /** The two logins share a subscription. Transfer routing and known limits without changing either sign-in. */
 function preferSubscriptionLogin(state: StoredState, account: StoredAccount, peer: StoredAccount, portable: boolean): void {
+  const { family } = account;
+  const peerWasDefault = defaultAccount(state, family)?.id === peer.id;
   delete account.pausedFor;
   if (!peer.disabled) peer.pausedFor = account.id;
   peer.disabled = true;
-  const { family } = account;
-  if (defaultAccount(state, family)?.id === peer.id) state.defaults[family] = account.id;
+  if (peerWasDefault) state.defaults[family] = account.id;
   const next = state.nextAgent[family];
   if (next?.accountId === peer.id) next.accountId = account.id;
   if (portable) {
