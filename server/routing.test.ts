@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel } from "./routing";
+import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, withBankedReset } from "./routing";
 import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -761,6 +761,68 @@ describe("Azure OpenAI accounts", () => {
       const allOut = stateWith([out(cli), out(sub), azure], { bindings });
       expect(chooseAccount(allOut, { ...portable, reason: "refresh", current: azure.id, usageOf })?.account.id).toBe(azure.id);
     });
+  });
+});
+
+describe("a ChatGPT login signed in with an API key", () => {
+  const codex = { ...base, family: "codex" as const, portable: false };
+  // Codex's own login on an OpenAI API key: no marker, no `auth: "api"`, only the plan it reads as.
+  const cli = account({ id: "codex-main", family: "codex", kind: "main", home: null, plan: "API key" });
+  const sub = account({ id: "codex-sub", family: "codex", plan: "plus" });
+  const azure = account({ id: "codex-azure", family: "codex", auth: "api", provider: "azure", createdAt: "2026-08-01T00:00:00Z" });
+  const out = (entry: StoredAccount) => ({ ...entry, limitedUntil: "2026-09-23T15:00:00Z", limitKind: "window" as const });
+  // A key has no plan windows, so it would otherwise look roomier than a busy subscription.
+  const keyed: Usage = { ...usage(0), windows: [], error: "Signed in with an API key, not a ChatGPT plan." };
+  const usageOf = (id: string) => (id === cli.id ? keyed : id === azure.id ? null : usage(70));
+
+  it("is billed per use, so routing never moves work onto it by itself, with paid API fallback off or on", () => {
+    expect(canStandIn(cli, NOW)).toBe(false);
+    expect(isPaidStandIn(cli, true)).toBe(false);
+    // Signed in with a ChatGPT plan again, it's a subscription like any other.
+    expect(canStandIn({ ...cli, plan: "pro" }, NOW)).toBe(true);
+    for (const paidFallback of [false, true]) {
+      expect(mostAvailable(stateWith([cli, sub]), "codex", usageOf, NOW, new Set(), paidFallback)?.id).toBe(sub.id);
+      // A ChatGPT agent at its limit has nowhere left on this provider, rather than a bill nobody chose.
+      expect(mostAvailable(stateWith([cli, out(sub)]), "codex", usageOf, NOW, new Set([sub.id]), paidFallback)).toBeUndefined();
+    }
+    // Paid API fallback moves work onto a marked stand-in instead.
+    expect(mostAvailable(stateWith([cli, out(sub), azure]), "codex", usageOf, NOW, new Set([sub.id]), true)?.id).toBe(azure.id);
+  });
+
+  it("doesn't take new agents when spreading, and a new agent whose default is out stays on it", () => {
+    const spread = chooseAccount(stateWith([cli, sub]), { ...codex, reason: "create", balanceNewAgents: true, usageOf });
+    expect(spread?.account.id).toBe(sub.id);
+    const state = stateWith([cli, out(sub)], { defaults: { claude: null, codex: sub.id, pi: null } });
+    for (const balanceNewAgents of [false, true]) {
+      const decision = chooseAccount(state, { ...codex, reason: "create", balanceNewAgents, usageOf });
+      expect(decision?.account.id).toBe(sub.id);
+      expect(decision?.skipped).toBeNull();
+    }
+  });
+
+  it("can still be the default, or an agent's own account picked by hand", () => {
+    expect(chooseAccount(stateWith([cli, sub]), { ...codex, reason: "create", usageOf })?.account.id).toBe(cli.id);
+    const bound = stateWith([cli, sub], {
+      defaults: { claude: null, codex: sub.id, pi: null },
+      bindings: { "agent-1": { accountId: cli.id, source: "user", at: "2026-09-23T00:00:00Z" } },
+    });
+    expect(chooseAccount(bound, { ...codex, reason: "resume", usageOf })?.account.id).toBe(cli.id);
+  });
+
+  it("counts for neither a banked reset nor a near weekly reset", () => {
+    // A limit and a reading with a reset in it, left from when it was signed in with a ChatGPT plan.
+    const stale: Usage = { ...usage(100), resets: { available: 1, usableNow: true, blockedReason: null, expiresAt: null, refills: [], label: null } };
+    expect(withBankedReset(stateWith([out(cli), azure]), "codex", () => stale, NOW)).toBeUndefined();
+    // Its reading has no windows, which doesn't keep a near weekly reset from steering new agents.
+    const soon = account({ id: "codex-soon", family: "codex" });
+    const later = account({ id: "codex-later", family: "codex" });
+    const reading = (weekly: number, reset: string): Usage => ({ ...usage(30), windows: codexWindows([30, "2026-09-23T16:00:00Z"], [weekly, reset]) });
+    const decision = chooseAccount(stateWith([cli, soon, later]), {
+      ...codex, balanceNewAgents: true, reason: "create",
+      usageOf: (id) => (id === cli.id ? keyed : id === soon.id ? reading(60, "2026-09-24T10:00:00Z") : reading(40, "2026-09-27T10:00:00Z")),
+    });
+    expect(decision?.account.id).toBe(soon.id);
+    expect(decision?.bind?.selectionReason).toBe("weekly_reset");
   });
 });
 

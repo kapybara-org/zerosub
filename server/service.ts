@@ -29,6 +29,7 @@ import {
   ANTHROPIC_API,
   isAzureAccount,
   isBedrockAccount,
+  onCodexApiKey,
   type AgentRoute,
   type ApiKeyKind,
   type Egress,
@@ -126,7 +127,7 @@ import {
 } from "./state";
 
 type PaseoApi = PluginHookContext["paseo"];
-type TurnEnded = PluginLifecycleEvents["agent.turn_ended"];
+type TurnEnded = Omit<PluginLifecycleEvents["agent.turn_ended"], "timeline"> & { timeline?: readonly AgentTimelineItem[] };
 
 const PROVIDER_NAME: Record<Family, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity" };
 /** How often to read usage: accounts in use, the defaults, and the rest. Adapters space reads further. */
@@ -1670,7 +1671,7 @@ export class Service {
       }
       if (probe) this.sameConversationProbe.delete(agentId);
       // A hand-off quotes the whole conversation, not just this turn. Paseo 0.13 sends none, so the hand-off pages it.
-      const conversation = event.timeline.length > 0 ? event.timeline : undefined;
+      const conversation = event.timeline?.length ? event.timeline : undefined;
       // A model the account's region doesn't offer is that model's problem, not the account's: the
       // agent stays, and its timeline says how to fix it (see `detectBedrockModelUnavailable`).
       // Paseo refuses Claude's Auto mode on Bedrock. The account is fine: the agent's mode isn't.
@@ -1726,7 +1727,8 @@ export class Service {
    * has no message to stop at, and must not find the last turn's limit again. Paseo's
    * `[System Error]` row carries no turn id, but it repeats the failure the hook still sends.
    */
-  private async turnWithTimeline(paseo: PaseoApi, event: TurnEnded): Promise<TurnEnded> {
+  private async turnWithTimeline(paseo: PaseoApi, input: TurnEnded): Promise<TurnEnded & { timeline: readonly AgentTimelineItem[] }> {
+    const event = { ...input, timeline: input.timeline ?? [] };
     const { turnId } = event;
     if (!turnId || event.timeline.length > 0) return event;
     try {
@@ -2818,11 +2820,11 @@ export class Service {
       account = withBankedReset(state, other, (id) => this.usage.get(id), now) ?? account;
     }
     if (!account) {
-      // API accounts are billed per use, so they take work over by themselves only with
-      // `paidApiFallback`; say so rather than "at its limit".
+      // API accounts (and a ChatGPT login on an API key) are billed per use, so they take work over
+      // by themselves only with `paidApiFallback`; say so rather than "at its limit".
       // The setting is suggested only where it would help: off, and an account it would let stand in
       // has room. A key on another endpoint, or a ChatGPT key that isn't Azure's, never stands in.
-      const api = accountsOf(state, other).filter((entry) => entry.auth === "api" && isUsable(entry, now));
+      const api = accountsOf(state, other).filter((entry) => (entry.auth === "api" || onCodexApiKey(entry)) && isUsable(entry, now));
       const setting = !this.prefs.paidApiFallback && api.some((entry) => isPaidStandIn(entry, true));
       return {
         skipped: api.length > 0
@@ -2850,6 +2852,15 @@ export class Service {
       if (!subscription) return { skipped: autoModeSkipNote(account.label) };
       account = subscription;
     }
+    // Paseo ranks Claude's Accept File Edits and Auto mode alike and lists Accept File Edits first,
+    // but it asks before running a command, so an automatic fork of a ChatGPT agent nobody was
+    // approving for (see `CODEX_UNATTENDED_MODES`) would stop at the first one. Such a fork takes
+    // Auto mode, at that same tier and never a looser one; not on Bedrock, which can't run it. A fork
+    // asked for by hand keeps the first listed.
+    const forkModeId =
+      source === "auto" && other === "claude" && !isBedrockAccount(account) && CODEX_UNATTENDED_MODES.has(original.currentModeId ?? "")
+        ? (equivalentMode(sourceModes, original.currentModeId, targetModes, CLAUDE_AUTO_MODE) ?? modeId)
+        : modeId;
 
     // Every check that can refuse has passed, so the stale reservation goes now.
     if (reservation) {
@@ -2863,7 +2874,7 @@ export class Service {
       timeline,
       why: source === "auto" ? `every ${FAMILY_LABEL[family]} account reached its usage limit` : `the work was moved to ${name}`,
       previous: PROVIDER_NAME[family],
-      target: { provider, label: name, modeId },
+      target: { provider, label: name, modeId: forkModeId },
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: account.id,
       bind: async (newAgentId) => {
@@ -6528,12 +6539,13 @@ export class Service {
       // Signing an account back in must not quietly turn it into a different login.
       if (session.home) await adapter.logout(session.home).catch(() => undefined);
       const expected = existing.email ?? existing.label;
-      // Only a Codex key can come without the email, and then it doesn't say which member signed in.
       return this.failLogin(
         session,
         identity.email
           ? `You signed in as ${identity.email}, but this is ${expected}. Sign in as ${expected}, or use Add account for the other one.`
-          : `Couldn't tell which workspace member signed in, because Codex didn't return an email. Sign in again as ${expected}.`,
+          : session.family === "codex"
+            ? `Couldn't tell which workspace member signed in, because Codex didn't return an email. Sign in again as ${expected}.`
+            : `Couldn't verify that this sign-in belongs to ${expected}. Sign in using the original ${FAMILY_LABEL[session.family]} account, or use Add account for a different login.`,
       );
     }
     const refreshCli = session.family === "antigravity" && existing?.kind !== "main";
@@ -6695,6 +6707,13 @@ function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
 
 /** Claude's Auto mode, as Paseo names it: Paseo's default Claude mode, which Bedrock can't run. */
 const CLAUDE_AUTO_MODE = "auto";
+
+/**
+ * ChatGPT (Codex) modes that never wait for a person to approve anything, as Paseo names them:
+ * Auto-review (Paseo's default Codex mode) has Codex's auto-reviewer answer approval requests, and
+ * Full Access makes none. Default Permissions (`auto`) asks the user, so it isn't one.
+ */
+const CODEX_UNATTENDED_MODES: ReadonlySet<string> = new Set(["auto-review", "full-access"]);
 
 /** Whether a Claude agent runs in Auto mode. One whose mode isn't known counts too: Auto is Paseo's default. */
 function runsAutoMode(modeId: string | null | undefined): boolean {
