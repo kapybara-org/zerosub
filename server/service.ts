@@ -29,6 +29,7 @@ import {
   ANTHROPIC_API,
   isAzureAccount,
   isBedrockAccount,
+  onCodexApiKey,
   type AgentRoute,
   type ApiKeyKind,
   type Egress,
@@ -2788,11 +2789,11 @@ export class Service {
       account = withBankedReset(state, other, (id) => this.usage.get(id), now) ?? account;
     }
     if (!account) {
-      // API accounts are billed per use, so they take work over by themselves only with
-      // `paidApiFallback`; say so rather than "at its limit".
+      // API accounts (and a ChatGPT login on an API key) are billed per use, so they take work over
+      // by themselves only with `paidApiFallback`; say so rather than "at its limit".
       // The setting is suggested only where it would help: off, and an account it would let stand in
       // has room. A key on another endpoint, or a ChatGPT key that isn't Azure's, never stands in.
-      const api = accountsOf(state, other).filter((entry) => entry.auth === "api" && isUsable(entry, now));
+      const api = accountsOf(state, other).filter((entry) => (entry.auth === "api" || onCodexApiKey(entry)) && isUsable(entry, now));
       const setting = !this.prefs.paidApiFallback && api.some((entry) => isPaidStandIn(entry, true));
       return {
         skipped: api.length > 0

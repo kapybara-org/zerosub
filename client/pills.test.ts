@@ -416,6 +416,14 @@ describe("account pills", () => {
     expect(pill.items().map((item) => item.id)).toContain("fork-other");
   });
 
+  it("offers to continue on the other provider when only the CLI login on an OpenAI API key is ready", async () => {
+    // The server never moves work onto a ChatGPT login signed in with an API key, paid API fallback or not.
+    const chatgpt = account("chatgpt", { family: "codex", isDefault: true, status: "limited" });
+    const cli = account("cli", { family: "codex", kind: "main", plan: "API key" });
+    const pill = await harness(view([chatgpt, cli, account("max")], { paidApiFallback: true }, "codex"), "codex");
+    expect(pill.items().map((item) => item.id)).toContain("fork-other");
+  });
+
   it("doesn't offer the other provider when an API account of this one may stand in", async () => {
     const work = account("work", { isDefault: true, status: "limited" });
     const bedrock = account("bedrock", { auth: "api", bedrock: {} as NonNullable<AccountView["bedrock"]> });

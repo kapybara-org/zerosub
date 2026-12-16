@@ -5547,17 +5547,21 @@ describe("an API account's refused key", () => {
 });
 
 describe("forking to the other provider by hand", () => {
-  /** A ChatGPT agent out of room, and Claude accounts as given; the fork never gets as far as starting an agent. */
-  async function refusal(claude: Array<Record<string, unknown>>) {
+  /**
+   * A ChatGPT agent out of room, and Claude accounts as given (or, `from` Claude, the other way
+   * round); the fork never gets as far as starting an agent.
+   */
+  async function refusal(others: Array<Record<string, unknown>>, from: "codex" | "claude" = "codex") {
     const CODEX_MAIN = MAIN_ACCOUNT_ID.codex;
+    const out = from === "codex" ? { ...account(CODEX_MAIN, "hello", "main"), family: "codex" } : account(MAIN, "hello", "main");
     const store = new StateStore(join(root, "state.json"));
     await store.update((draft) =>
       Object.assign(draft, {
-        accounts: [{ ...account(CODEX_MAIN, "hello", "main"), family: "codex", limitedUntil: inFuture(), limitKind: "window" }, ...claude],
+        accounts: [{ ...out, limitedUntil: inFuture(), limitKind: "window" }, ...others],
         defaults: { claude: MAIN, codex: CODEX_MAIN, pi: null },
       }),
     );
-    const agent = { id: AGENT, provider: "codex", status: "idle", title: "Fix the build", archivedAt: null, labels: {} };
+    const agent = { id: AGENT, provider: from, status: "idle", title: "Fix the build", archivedAt: null, labels: {} };
     const paseo = {
       config: { get: async () => ({ config: { providers: {} } }) },
       providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }, { provider: "codex", available: true }] }) },
@@ -5588,6 +5592,14 @@ describe("forking to the other provider by hand", () => {
     const setting = /turn on "Use paid API accounts when every subscription is out"/;
     await expect(refusal([limited, { ...api, identity: "api|https://gw.example.com|0123456789abcdef" }])).rejects.toThrow(/pick it from the agent's account button\.$/);
     await expect(refusal([limited, { ...api, identity: "api|anthropic|0123456789abcdef" }])).rejects.toThrow(setting);
+  });
+
+  it("counts the ChatGPT CLI login on an OpenAI API key as one, and never forks onto it by itself", async () => {
+    const cli = { ...account(MAIN_ACCOUNT_ID.codex, "cli", "main"), family: "codex", plan: "API key" };
+    // Paid API fallback wouldn't let it take over either, so the setting isn't suggested.
+    await expect(refusal([cli], "claude")).rejects.toThrow(
+      "The only ChatGPT accounts with room use an API key, which ZeroSub doesn't move work onto by itself. To use one, start a ChatGPT agent and pick it from the agent's account button.",
+    );
   });
 });
 

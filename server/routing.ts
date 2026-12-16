@@ -1,5 +1,5 @@
 import { accountPeak, capsAccount, windowScope } from "../shared/format";
-import { isAzureAccount, isBedrockAccount, onAnthropicApi, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
+import { isAzureAccount, isBedrockAccount, onAnthropicApi, onCodexApiKey, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
 import { FIVE_HOUR_MINUTES, WEEK_MINUTES } from "./codex";
 import {
   accountsOf,
@@ -100,10 +100,11 @@ export function isUsable(account: StoredAccount, now: number, model?: string | n
 /**
  * Routing may put agents on this account by itself: it's usable and not billed per use. No Pi
  * account is ever picked that way: an added one is an API key, and Pi's own login may be one too,
- * so moving work onto either would move it onto a bill nobody chose.
+ * so moving work onto either would move it onto a bill nobody chose. Nor is a ChatGPT login signed
+ * in with an OpenAI API key (`onCodexApiKey`), as Codex's own login can be.
  */
 export function canStandIn(account: StoredAccount, now: number, model?: string | null, usage?: Usage | null): boolean {
-  return account.family !== "pi" && account.auth !== "api" && isUsable(account, now, model, usage);
+  return account.family !== "pi" && account.auth !== "api" && !onCodexApiKey(account) && isUsable(account, now, model, usage);
 }
 
 /**
@@ -316,8 +317,8 @@ export function mostAvailable(
  * A subscription account at a usage-window limit (5-hour or weekly) whose latest reading shows a
  * banked reset it can spend right now. With `autoRedeem` on, a new agent opens on it rather than on
  * a paid stand-in: its first turn hits the limit and spends the reset, as it would with paid fallback
- * off. Signed-out, disabled and budget-limited accounts never count, nor does any API account.
- * Preferred: the default, then the CLI login, then the most resets left.
+ * off. Signed-out, disabled and budget-limited accounts never count, nor does any API account or
+ * login on an API key. Preferred: the default, then the CLI login, then the most resets left.
  */
 export function withBankedReset(
   state: StoredState,
@@ -328,7 +329,7 @@ export function withBankedReset(
   const preferred = defaultAccount(state, family)?.id;
   const left = (account: StoredAccount) => usageOf(account.id)?.resets?.available ?? 0;
   return accountsOf(state, family)
-    .filter((account) => account.family !== "pi" && account.auth !== "api" && !isLastResort(account) &&
+    .filter((account) => account.family !== "pi" && account.auth !== "api" && !onCodexApiKey(account) && !isLastResort(account) &&
       account.signedIn && !account.disabled && account.limitKind === "window" && isLimited(account, now))
     .filter((account) => {
       const usage = usageOf(account.id);
@@ -343,8 +344,8 @@ export function withBankedReset(
 
 /** Prefer a weekly reset within a day only when every usable account has fresh, complete usage. */
 function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteInput["usageOf"], now: number): StoredAccount | undefined {
-  // An API account has no plan windows, and is never preferred for a reset coming up.
-  const candidates = accountsOf(state, family).filter((account) => isUsable(account, now, null, usageOf(account.id)) && account.auth !== "api");
+  // An API account, or a login on an API key, has no plan windows, and is never preferred for a reset coming up.
+  const candidates = accountsOf(state, family).filter((account) => isUsable(account, now, null, usageOf(account.id)) && account.auth !== "api" && !onCodexApiKey(account));
   const readings = candidates.map((account) => ({ account, usage: usageOf(account.id) }));
   const complete = readings.every(({ usage }) => {
     if (!usage || usage.error || usage.cached) return false;
