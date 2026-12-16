@@ -248,11 +248,13 @@ export class ClaudeAdapter implements FamilyAdapter {
           };
         }
         // Anthropic rate-limits this endpoint (Claude Code and Paseo read it too). Wait as long as it
-        // asks; meanwhile the last reading stays up, or Claude Code's own cached copy if it's newer.
+        // asks; meanwhile the last reading stays up, or Claude Code's own cached copy if it's newer,
+        // saying why it isn't newer.
         if (response.status === 429) {
           const retryAt = Date.now() + retryDelayMs(response.headers.get("retry-after"));
           const cached = await cachedUsage(home);
-          return { ...(cached ?? { fetchedAt, windows: [], error: null, cached: false, resets: null, credits: null }), retryAt };
+          const error = "Rate limited by Anthropic. ZeroSub reads usage again when it allows.";
+          return { ...(cached ?? { fetchedAt, windows: [], cached: false, resets: null, credits: null }), error, retryAt };
         }
         if (response.status !== 401 && response.status !== 403) {
           return { fetchedAt, windows: [], error: `Usage request failed (HTTP ${response.status})`, cached: false, resets: null, credits: null };

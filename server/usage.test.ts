@@ -69,6 +69,16 @@ describe("mergeUsage", () => {
     expect(mergeUsage(reading(), newer)).toBe(newer);
     expect(mergeUsage(undefined, older)).toBe(older);
   });
+
+  it("says a refresh was rate limited when Claude Code's older cached copy came back in its place", () => {
+    const limited = reading({ fetchedAt: "2026-09-23T07:00:00.000Z", cached: true, error: "Rate limited by Anthropic." });
+    const shown = mergeUsage(reading(), limited);
+    // The last live windows stay up, read when they were, but no longer pass for current.
+    expect(shown).toEqual({ ...reading(), error: "Rate limited by Anthropic." });
+    // A later refresh that isn't turned down says nothing of it, whether it gets through or not.
+    expect(mergeUsage(shown, reading({ fetchedAt: "2026-09-23T07:30:00.000Z", cached: true })).error).toBeNull();
+    expect(mergeUsage(shown, reading({ fetchedAt: "2026-09-23T09:00:00.000Z" })).error).toBeNull();
+  });
 });
 
 describe("retryDelayMs", () => {
@@ -76,10 +86,16 @@ describe("retryDelayMs", () => {
     const now = Date.parse("2026-09-23T08:00:00Z");
     expect(retryDelayMs("120", now)).toBe(120_000);
     expect(retryDelayMs("1", now)).toBe(30_000);
-    expect(retryDelayMs("86400", now)).toBe(30 * 60_000);
+    expect(retryDelayMs("86400", now)).toBe(6 * 60 * 60_000);
     expect(retryDelayMs("Wed, 23 Sep 2026 08:05:00 GMT", now)).toBe(5 * 60_000);
     expect(retryDelayMs(null, now)).toBe(2 * 60_000);
     expect(retryDelayMs("soon", now)).toBe(2 * 60_000);
+  });
+
+  it("waits the whole hour Anthropic asks for, rather than asking again halfway through it", () => {
+    const now = Date.parse("2026-09-23T08:00:00Z");
+    expect(retryDelayMs("3600", now)).toBe(60 * 60_000);
+    expect(retryDelayMs("Wed, 23 Sep 2026 09:00:00 GMT", now)).toBe(60 * 60_000);
   });
 });
 

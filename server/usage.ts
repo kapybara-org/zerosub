@@ -5,6 +5,11 @@ import { dataDir } from "./paths";
 
 /** How close a limit notice's reset time must be to a window's for that window to be the full one. */
 const MATCH_MS = 20 * 60_000;
+/**
+ * The longest wait a `Retry-After` is followed for. Anthropic asks for an hour at times, and asking
+ * sooner is only turned down again; a wait past this is taken for a mistake.
+ */
+const MAX_RETRY_MS = 6 * 60 * 60_000;
 
 /** How long to wait after the provider asks us to slow down (HTTP 429), from its `Retry-After`. */
 export function retryDelayMs(retryAfter: string | null, now: number = Date.now()): number {
@@ -13,7 +18,7 @@ export function retryDelayMs(retryAfter: string | null, now: number = Date.now()
   const seconds = Number(retryAfter);
   const ms = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(retryAfter) - now;
   if (!Number.isFinite(ms)) return fallback;
-  return Math.min(30 * 60_000, Math.max(30_000, ms));
+  return Math.min(MAX_RETRY_MS, Math.max(30_000, ms));
 }
 
 /**
@@ -38,12 +43,13 @@ export function showLimit(usage: Usage, resetsAt: string | null): Usage {
 
 /**
  * The reading to show after a refresh. A failed or rate-limited refresh keeps the last windows, and
- * the CLI's own cached copy only replaces a reading it is newer than.
+ * the CLI's own cached copy only replaces a reading it is newer than. Either way the reading carries
+ * the refresh's error, so one Anthropic turned down says so rather than passing for current.
  */
 export function mergeUsage(previous: Usage | undefined, next: Usage): Usage {
   if (!previous || previous.windows.length === 0) return next;
   if (next.windows.length === 0) return { ...previous, error: next.error };
-  if (next.cached && Date.parse(next.fetchedAt) <= Date.parse(previous.fetchedAt)) return previous;
+  if (next.cached && Date.parse(next.fetchedAt) <= Date.parse(previous.fetchedAt)) return { ...previous, error: next.error };
   // A spend read can clear extra usage with null; reads without spend keep the last value.
   if (next.extraUsage === undefined && previous.extraUsage != null) return { ...next, extraUsage: previous.extraUsage };
   return next;

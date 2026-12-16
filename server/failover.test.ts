@@ -438,6 +438,43 @@ describe("one subscription, one limit", () => {
   });
 });
 
+describe("a usage read Anthropic rate-limits", () => {
+  it("keeps the last reading on the card but says it's rate limited, and isn't asked again until Anthropic allows", async () => {
+    const live: UsageRead = {
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent: 27, resetsAt: inFuture() }],
+      error: null,
+      cached: false,
+      resets: null,
+    };
+    // Anthropic asks to wait an hour, and Claude Code's own copy, older than the live reading, comes back instead.
+    const turnedDown = (): UsageRead => ({
+      fetchedAt: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent: 0, resetsAt: null }],
+      error: "Rate limited by Anthropic. ZeroSub reads usage again when it allows.",
+      cached: true,
+      resets: null,
+      retryAt: Date.now() + 60 * 60_000,
+    });
+    const answers = [() => live, turnedDown];
+    let reads = 0;
+    const { service, paseo } = await setUp(
+      { accounts: [account(MAIN, "main", "main") as never], defaults: { claude: MAIN, codex: null, pi: null }, sessions: {} },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+      { usage: () => answers[Math.min(reads++, answers.length - 1)]!() },
+    );
+    await service.refreshUsage(MAIN, true);
+    await service.refreshUsage(MAIN, true);
+    const card = (await service.view(paseo as never)).accounts.find((a) => a.id === MAIN);
+    expect(card?.usage).toMatchObject({
+      fetchedAt: live.fetchedAt, cached: false, windows: [{ usedPercent: 27 }], error: expect.stringMatching(/rate limited/i),
+    });
+    // A refresh asked for by hand waits for Anthropic too.
+    await service.view(paseo as never, true);
+    expect(reads).toBe(2);
+  });
+});
+
 describe("when the CLI login changes hands", () => {
   const reading = (percent: number) => (): UsageRead => ({
     fetchedAt: new Date().toISOString(),
@@ -3552,6 +3589,8 @@ describe("changing the default account", () => {
         /** Replaces the two accounts; `usedBy` gives each one's 5-hour percent by account ID (`work` stays at 60). */
         accounts?: StoredAccount[];
         usedBy?: Record<string, number>;
+        /** Anthropic turns `personal`'s reads down: only Claude Code's own copy from then comes back. */
+        personalAt?: string;
       } = {},
     ) {
       const ids = [agentId, ...(options.others ?? [])];
@@ -3567,7 +3606,9 @@ describe("changing the default account", () => {
           claude: {
             usage: async (home: string | null) => {
               const byHome = (options.accounts ?? []).find((entry) => entry.home === home);
-              return home ? reading(options.usedBy?.[byHome?.id ?? ""] ?? options.personal ?? 20, options.personalWeek) : reading(60);
+              if (!home) return reading(60);
+              const read = reading(options.usedBy?.[byHome?.id ?? ""] ?? options.personal ?? 20, options.personalWeek);
+              return options.personalAt ? { ...read, fetchedAt: options.personalAt, cached: true } : read;
             },
           } as Partial<FamilyAdapter>,
           onList: options.onList,
@@ -3600,6 +3641,18 @@ describe("changing the default account", () => {
     it("leaves an agent where it is when the other account has used 90% of its week", async () => {
       const { reopened } = await setUpBusy("fix-build", ago(120), { personalWeek: 90 });
       expect(reopened).toEqual([]);
+    });
+
+    it("moves an agent to an account read at 0% just now, though two new agents just went there", async () => {
+      const { reopened } = await setUpBusy("fix-build", ago(120), { personal: 0, pending: 2 });
+      expect(reopened).toEqual(["fix-build"]);
+    });
+
+    it("doesn't pile agents onto an account whose last reading is hours old, however empty it was", async () => {
+      // Read at 0% two hours ago, it counts as an account with no reading: a third agent in ten minutes is held back.
+      const { store, reopened } = await setUpBusy("fix-build", ago(120), { personal: 0, pending: 2, personalAt: ago(120) });
+      expect(reopened).toEqual([]);
+      expect((await store.read()).sessions["fix-build"]?.accountId).toBe(MAIN);
     });
 
     it("leaves an agent idle for more than a day", async () => {

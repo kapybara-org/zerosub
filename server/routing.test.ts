@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel } from "./routing";
+import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, isStale, mostAvailable, paceScore, paceView, rankingPace, scopeCoversModel } from "./routing";
 import { emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -327,6 +327,67 @@ describe("mostAvailable", () => {
     const main = account({ id: "claude-main", kind: "main", home: null, signedIn: false });
     const state = stateWith([main]);
     expect(mostAvailable(state, "claude", () => usage(0), NOW)).toBeUndefined();
+  });
+});
+
+describe("a stale reading", () => {
+  const limited = account({ id: "claude-rate-limited" });
+  const live = account({ id: "claude-live" });
+  const state = stateWith([limited, live]);
+  /** Read just after its week reset, ten hours ago: Anthropic has turned every read down since. */
+  const stale: Usage = {
+    fetchedAt: "2026-09-23T02:00:00Z",
+    windows: [
+      { id: "five_hour", label: "5-hour", usedPercent: 0, resetsAt: null },
+      { id: "seven_day", label: "Weekly", usedPercent: 0, resetsAt: "2026-09-30T01:00:00Z" },
+    ],
+    error: "Rate limited by Anthropic.",
+    cached: false,
+    resets: null,
+    credits: null,
+  };
+  const fresh = (percent: number): Usage => ({
+    ...usage(percent),
+    windows: [
+      { id: "five_hour", label: "5-hour", usedPercent: percent, resetsAt: "2026-09-23T14:00:00Z" },
+      { id: "seven_day", label: "Weekly", usedPercent: percent, resetsAt: "2026-09-26T00:00:00Z" },
+    ],
+  });
+
+  it("is one taken more than half an hour ago, or at a time that can't be read", () => {
+    expect(isStale(null, NOW)).toBe(false);
+    expect(isStale({ ...stale, fetchedAt: "2026-09-23T11:30:00Z" }, NOW)).toBe(false);
+    expect(isStale({ ...stale, fetchedAt: "2026-09-23T11:29:00Z" }, NOW)).toBe(true);
+    expect(isStale({ ...stale, fetchedAt: "" }, NOW)).toBe(true);
+  });
+
+  it("doesn't draw new agents away from a live reading with more use on it", () => {
+    const usageOf = (id: string) => (id === limited.id ? stale : fresh(27));
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe(live.id);
+    const spread = chooseAccount(state, { ...base, balanceNewAgents: true, reason: "create", usageOf });
+    expect(spread?.bind).toMatchObject({ accountId: live.id, source: "balance", selectionReason: "headroom" });
+    // The same reading taken a minute ago wins: it's its age that holds it back.
+    const current = (id: string) => (id === limited.id ? { ...stale, fetchedAt: "2026-09-23T11:59:00Z" } : fresh(27));
+    expect(mostAvailable(state, "claude", current, NOW)?.id).toBe(limited.id);
+    expect(chooseAccount(state, { ...base, balanceNewAgents: true, reason: "create", usageOf: current })?.account.id).toBe(limited.id);
+  });
+
+  it("ranks its account like one with no reading, unless the reading itself ranks it lower", () => {
+    const against = (reading: Usage, other: Usage) => mostAvailable(state, "claude", (id) => (id === limited.id ? reading : other), NOW)?.id;
+    expect(against(stale, fresh(45))).toBe(live.id);
+    expect(against(stale, fresh(70))).toBe(limited.id);
+    // At 85% of its 5-hour window an hour and a half ago, it has used at least that much since.
+    const busy: Usage = { ...stale, fetchedAt: "2026-09-23T10:30:00Z", windows: [{ id: "five_hour", label: "5-hour", usedPercent: 85, resetsAt: "2026-09-23T13:00:00Z" }] };
+    expect(against(busy, fresh(60))).toBe(live.id);
+  });
+
+  it("paces like no reading too, so it's held back after the same three new agents", () => {
+    expect(rankingPace(stale, 0, NOW)).toMatchObject({ fiveHour: 50, score: 50, gated: false });
+    expect(paceScore(stale, 3, NOW).gated).toBe(false);
+    expect(rankingPace(stale, 3, NOW)).toMatchObject({ fiveHour: 80, score: 80, gated: true });
+    expect(rankingPace(null, 3, NOW)).toMatchObject({ fiveHour: 80, score: 80, gated: true });
+    // A live reading paces as it stands.
+    expect(rankingPace(fresh(27), 3, NOW)).toEqual(paceScore(fresh(27), 3, NOW));
   });
 });
 

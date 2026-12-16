@@ -145,6 +145,30 @@ describe("Claude usage read", () => {
     await new ClaudeAdapter().usage(home);
     expect(calls).toHaveLength(1);
   });
+
+  it("says a read Anthropic turned down was rate limited, and waits the whole hour it asks for", async () => {
+    answer([() => new Response("", { status: 429, headers: { "retry-after": "3600" } })]);
+    const before = Date.now();
+    const usage = await new ClaudeAdapter().usage(home);
+    expect(usage.windows).toEqual([]);
+    expect(usage.error).toMatch(/rate limited/i);
+    expect(usage.retryAt).toBeGreaterThanOrEqual(before + 60 * 60_000);
+    expect(usage.retryAt).toBeLessThanOrEqual(Date.now() + 60 * 60_000);
+  });
+
+  it("keeps the last live reading through a rate limit but says so, though Claude Code's older copy comes back", async () => {
+    // Claude Code's own copy of the account's usage, from an hour before ZeroSub's live read.
+    await writeFile(join(home, ".claude.json"), JSON.stringify({
+      cachedUsageUtilization: { fetchedAtMs: Date.now() - 60 * 60_000, utilization: { five_hour: { utilization: 3, resets_at: "2026-11-11T14:00:00Z" } } },
+    }));
+    answer([() => Response.json(body), () => new Response("", { status: 429, headers: { "retry-after": "3600" } })]);
+    const adapter = new ClaudeAdapter();
+    const live = UsageSchema.parse(await adapter.usage(home));
+    const limited = await adapter.usage(home);
+    expect(limited).toMatchObject({ cached: true, error: expect.stringMatching(/rate limited/i) });
+    const shown = mergeUsage(live, UsageSchema.parse(limited));
+    expect(shown).toMatchObject({ fetchedAt: live.fetchedAt, windows: live.windows, cached: false, error: expect.stringMatching(/rate limited/i) });
+  });
 });
 
 describe("Claude's calls with an account's token", () => {

@@ -12,7 +12,10 @@ import {
   type StoredState,
 } from "./state";
 
-/** Weekly resets only steer a new agent when every account it could use was read this recently. */
+/**
+ * Routing goes by a reading this recent as it stands. Weekly resets only steer a new agent when every
+ * account it could use was read this recently, and an older reading is stale (see `isStale`).
+ */
 const FRESH_READING_MS = 30 * 60_000;
 /** How soon a weekly reset has to be for its account to be preferred. */
 const NEAR_RESET_MS = 24 * 60 * 60_000;
@@ -235,6 +238,30 @@ export function paceScore(usage: Usage | null | undefined, pending: number, now:
   };
 }
 
+/**
+ * The reading is too old to rank its account by as it stands: taken over `FRESH_READING_MS` ago,
+ * while the provider turns newer reads down (Anthropic can ask to wait an hour), say. Use only grows
+ * until a window resets, so it still shows the least the account has used: it can rank the account
+ * lower, but never ahead of one with no reading at all.
+ */
+export function isStale(usage: Usage | null | undefined, now: number): boolean {
+  if (!usage) return false;
+  const age = now - Date.parse(usage.fetchedAt);
+  return !Number.isFinite(age) || age > FRESH_READING_MS;
+}
+
+/**
+ * `paceScore` as routing ranks by it. A stale reading (see `isStale`) counts its 5-hour use as at least
+ * what an account with no reading is taken to have, so an account whose reads are turned down can't
+ * keep drawing new agents with an old, emptier reading.
+ */
+export function rankingPace(usage: Usage | null | undefined, pending: number, now: number): PaceScore {
+  const pace = paceScore(usage, pending, now);
+  if (!isStale(usage, now)) return pace;
+  const fiveHour = Math.max(pace.fiveHour, paceScore(null, pending, now).fiveHour);
+  return { ...pace, fiveHour, score: Math.max(fiveHour, pace.weekly), gated: pace.gated || fiveHour >= FIVE_HOUR_GATE_PERCENT };
+}
+
 /** `paceScore` broken into the parts an account card draws. */
 export function paceView(usage: Usage | null | undefined, pending: number, now: number): PaceView {
   const pace = paceScore(usage, pending, now);
@@ -268,7 +295,8 @@ export function paceView(usage: Usage | null | undefined, pending: number, now: 
  * the lowest peak, preferring the default, then the CLI login, on ties. An account with a full window
  * that caps it ranks last, gate or not, though it's usable: its limit lifted at the 5-hour reset with
  * its week still full, say, or ChatGPT credits keep it going. With `pacing`, an account that has used
- * `WEEK_NEARLY_USED_PERCENT` of its week ranks behind the rest, like one past the 5-hour gate.
+ * `WEEK_NEARLY_USED_PERCENT` of its week ranks behind the rest, like one past the 5-hour gate. A stale
+ * reading (see `isStale`) ranks its account no better than no reading would.
  *
  * With `paidFallback` (the `paidApiFallback` preference), a usable paid API account (`isPaidStandIn`)
  * is chosen once no subscription account can stand in; without it, never.
@@ -290,8 +318,9 @@ export function mostAvailable(
     subscriptions.length > 0 || !paidFallback ? subscriptions : open.filter((account) => isPaidStandIn(account, paidFallback) && isUsable(account, now, model, usageOf(account.id)));
   const rank = (account: StoredAccount) => {
     const usage = usageOf(account.id);
-    const score = headroomScore(usage, now);
-    const pace = pacing ? paceScore(usage, pacing.pendingOf(account.id), now) : undefined;
+    const read = headroomScore(usage, now);
+    const score = isStale(usage, now) ? Math.max(read, headroomScore(null)) : read;
+    const pace = pacing ? rankingPace(usage, pacing.pendingOf(account.id), now) : undefined;
     return [
       score >= 100 ? 2 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
       pace ? pace.score : score,
