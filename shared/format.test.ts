@@ -297,7 +297,7 @@ describe("account state for the app", () => {
   });
 
   it("only lets ready subscription accounts take work over, as the server does", () => {
-    const ready = { ...base, family: "claude" as const, azure: null, bedrock: null, api: null };
+    const ready = { ...base, family: "claude" as const, plan: null, azure: null, bedrock: null, api: null };
     expect(canStandIn(ready)).toBe(true);
     expect(canStandIn({ ...ready, auth: "api" })).toBe(false);
     // With paid API fallback, a marked paid stand-in (Azure, Bedrock) or a Claude key on Anthropic's own
@@ -321,6 +321,11 @@ describe("account state for the app", () => {
     expect(canStandIn({ ...ready, status: "signed_out" })).toBe(false);
     // Pi's own login may be an API key too.
     expect(canStandIn({ ...ready, family: "pi" })).toBe(false);
+    // So may Codex's: a ChatGPT login on an OpenAI API key never stands in, paid API fallback or not.
+    const cliKey = { ...ready, family: "codex" as const, plan: "API key" };
+    expect(canStandIn(cliKey)).toBe(false);
+    expect(canStandIn(cliKey, true)).toBe(false);
+    expect(canStandIn({ ...cliKey, plan: "plus" })).toBe(true);
   });
 });
 

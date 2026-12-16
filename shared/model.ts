@@ -127,7 +127,10 @@ export const AccountKindSchema = z.enum([
 export type AccountKind = z.infer<typeof AccountKindSchema>;
 
 export const AuthKindSchema = z.enum([
-  /** Signed in with a Claude or ChatGPT subscription (or, for Pi's own login, whatever Pi is signed in to). */
+  /**
+   * Signed in with a Claude or ChatGPT subscription (or, for Pi's own login, whatever Pi is signed in
+   * to; Codex's own login may be on an OpenAI API key, see `onCodexApiKey`).
+   */
   "subscription",
   /**
    * An API key or token (a Claude account's, optionally against another base URL; an added Pi
@@ -162,6 +165,18 @@ export function isAzureAccount(account: { family: Family; provider?: ApiProvider
  */
 export function isBedrockAccount(account: { family: Family; provider?: ApiProvider }): boolean {
   return account.family === "claude" && account.provider === "bedrock";
+}
+
+/** The plan a ChatGPT (Codex) login reads as while it's signed in with an OpenAI API key, not a ChatGPT plan. */
+export const CODEX_API_KEY_PLAN = "API key";
+
+/**
+ * A ChatGPT (Codex) login signed in with an OpenAI API key rather than a ChatGPT plan, as Codex's own
+ * CLI login can be. It's billed per use, though nothing marks it as an `api` account, so ZeroSub never
+ * moves work onto it by itself, with paid API fallback or without; it's used only when chosen.
+ */
+export function onCodexApiKey(account: { family: Family; plan: string | null }): boolean {
+  return account.family === "codex" && account.plan === CODEX_API_KEY_PLAN;
 }
 
 export const ApiKeyKindSchema = z.enum([
