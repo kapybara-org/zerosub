@@ -1,4 +1,7 @@
-import type { PluginButton, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginButton, PluginButtonContentProps, PluginButtonRegistration, PluginClientContext, PluginHostProps } from "@getpaseo/plugin/client";
+import * as paseoClient from "@getpaseo/plugin/client";
+import * as paseoUi from "@getpaseo/plugin/client/ui";
+import { createElement, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import {
   accountTitle,
   canStandIn,
@@ -21,7 +24,7 @@ import { setAgentAccount } from "../shared/rpc";
 import { accountMenu, type MenuEntry } from "./account-menu";
 import { forkPopover, openCodeForkPopover } from "./fork-confirm";
 import { resetPopover } from "./reset-confirm";
-import { stoppedWaiting, type ZeroSubStore } from "./store";
+import { stoppedWaiting, useStore, type ZeroSubStore } from "./store";
 import { controlShown, subscribeControlShown } from "./control-visibility";
 
 /** The most agents Paseo returns per page. */
@@ -72,6 +75,101 @@ type MoveStarted = (move: Move, answer: Promise<unknown>) => void;
  * composer's sheet, as on a phone), so the account shows once either way.
  */
 export function contributePills(client: PluginClientContext, store: ZeroSubStore, inComposer = false): () => void {
+  return contributePillItem(client, store, inComposer) ?? contributeListedPills(client, store, inComposer);
+}
+
+/**
+ * Paseo's composer pill items (Paseo 0.21), as far as the account button uses them. The plugin SDK
+ * this builds against (0.9.1) doesn't list them, and an older app doesn't have them.
+ */
+interface PillItemProps extends PluginHostProps {
+  workspaceId: string;
+  agentId: string;
+  openPopover(Content: ComponentType<PluginHostProps & { workspaceId: string; agentId: string; close(): void }>): void;
+}
+
+interface PillItems {
+  addComposerPillItem?(item: { id: string; title: string; Component: ComponentType<PillItemProps> }): () => void;
+}
+
+interface ComposerPillProps {
+  icon: string;
+  label: string;
+  title?: string;
+  onPress(): void;
+}
+
+/**
+ * The account button as a composer pill item: Paseo mounts it for each agent tab on screen and the
+ * item reads the agent from Paseo's own copy of the agents (`useAgent`). Nothing is listed when the
+ * app opens: on a host with hundreds of agents, listing them all on every open was the largest
+ * request a plugin made. Null on an app without pill items, which keeps `contributeListedPills`.
+ */
+function contributePillItem(client: PluginClientContext, store: ZeroSubStore, inComposer: boolean): (() => void) | null {
+  const host = client as unknown as PillItems;
+  const { useAgent } = paseoClient as unknown as { useAgent?: (id: string, select: (agent: { provider: string }) => string) => string | null };
+  const { ComposerPill } = paseoUi as unknown as { ComposerPill?: ComponentType<ComposerPillProps> };
+  if (typeof host.addComposerPillItem !== "function" || typeof useAgent !== "function" || !ComposerPill) return null;
+
+  function AccountPill({ agentId, openPopover }: PillItemProps) {
+    const provider = useAgent!(agentId, (agent) => agent.provider);
+    const { state } = useStore(store);
+    // A control coming on screen or going off it changes whether the button shows.
+    useSyncExternalStore(subscribeControlShown, () => controlShown(agentId), () => controlShown(agentId));
+    const [moving, setMoving] = useState<Move | null>(null);
+    const mounted = useRef(true);
+    useEffect(
+      () => () => {
+        mounted.current = false;
+      },
+      [],
+    );
+    const Menu = useMemo(() => {
+      if (!provider) return null;
+      const moveStarted: MoveStarted = (move, answer) => {
+        setMoving(move);
+        // Until the state after it is in, so the pill doesn't show the old account again for a moment.
+        void answer
+          .catch(() => undefined)
+          .then(() => store.refresh())
+          .finally(() => {
+            if (mounted.current) setMoving((current) => (current === move ? null : current));
+          });
+      };
+      const Content = pillMenu(client, store, { id: agentId, workspaceId: "", provider }, moveStarted, inComposer);
+      return (props: PluginHostProps & { workspaceId: string; agentId: string; close(): void }) =>
+        createElement(Content, { ...props, context: "agent" } as PluginButtonContentProps);
+    }, [agentId, provider]);
+    // An agent the daemon hasn't routed yet may have been a moment ago; fetch its account. The
+    // daemon's list of agents can be a few seconds old, so look again once it's renewed.
+    const unrouted = !!state && !!provider && !!state.providers[provider] && !state.agents.some((entry) => entry.agentId === agentId);
+    useEffect(() => {
+      if (!unrouted) return;
+      void store.refresh({ fresh: true });
+      const again = setTimeout(() => void store.refresh({ fresh: true }), AGENT_LIST_SETTLE_MS);
+      return () => clearTimeout(again);
+    }, [unrouted, agentId]);
+
+    if (!state || !provider || !Menu) return null;
+    const standing = standingOf(state, { id: agentId, workspaceId: "", provider }, inComposer);
+    if (!standing) return null;
+    const face = faceFor(state, standing, moving);
+    return createElement(ComposerPill!, {
+      icon: face.icon as string,
+      label: face.label ?? "",
+      title: face.title,
+      onPress: () => openPopover(Menu),
+    });
+  }
+
+  return host.addComposerPillItem({ id: "account", title: "Account", Component: AccountPill });
+}
+
+/**
+ * On an app without composer pill items: a pill registered for each agent, which takes listing the
+ * host's agents (newest first, then the older pages) and following them.
+ */
+function contributeListedPills(client: PluginClientContext, store: ZeroSubStore, inComposer: boolean): () => void {
   const agents = new Map<string, TrackedAgent>();
   /**
    * `face` is the pill's label, tooltip and icon, which Paseo updates in place. The menu reads the
