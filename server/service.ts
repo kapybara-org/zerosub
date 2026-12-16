@@ -3555,7 +3555,17 @@ export class Service {
       return false;
     }
     this.switchGuard.note(agentId, Date.now());
-    this.sameConversationProbe.set(agentId, { reason: move.reason, fromAccountId: account.id, toAccountId: next.id, previousBinding, members });
+    // A switch made before an earlier one's first turn keeps that one's way back: only the account it
+    // left is known to read the thread, and a switch back there needs none. A continuation record made
+    // since (picking an account makes one) is pinned back to that account too.
+    const unproven = this.sameConversationProbe.get(agentId);
+    const back = unproven && findAccount(seen, unproven.fromAccountId);
+    if (back?.id === next.id) this.sameConversationProbe.delete(agentId);
+    else if (unproven && back) {
+      const pins = members.map((pin) => unproven.members.find((old) => old.chainId === pin.chainId)
+        ?? { chainId: pin.chainId, accountId: back.id, identity: back.identity, email: back.email });
+      this.sameConversationProbe.set(agentId, { ...unproven, reason: move.reason, toAccountId: next.id, members: pins });
+    } else this.sameConversationProbe.set(agentId, { reason: move.reason, fromAccountId: account.id, toAccountId: next.id, previousBinding, members });
     const continued = move.reason === "limit" && !result.speedError && this.prefs.autoContinue && (await this.untouchedSince(paseo, agentId, move.endedAt));
     await this.appendRow(paseo, agentId, {
       ...base,
