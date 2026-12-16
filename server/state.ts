@@ -522,8 +522,10 @@ export function defaultAccount(state: StoredState, family: Family): StoredAccoun
       !(family === "antigravity" && chosen.kind === "main" && !chosen.signedIn)) return chosen;
   const accounts = accountsOf(state, family);
   if (family === "antigravity") {
-    const ready = accounts.filter((account) => account.signedIn && !account.disabled);
-    return ready.find((account) => account.kind === "main") ?? ready[0] ?? accounts[0];
+    // A gateway is billed per use: the default only when chosen, or when there's no Google account.
+    const subscriptions = accounts.filter((account) => account.auth !== "api");
+    const ready = subscriptions.filter((account) => account.signedIn && !account.disabled);
+    return ready.find((account) => account.kind === "main") ?? ready[0] ?? subscriptions[0] ?? accounts[0];
   }
   return accounts.find((account) => account.kind === "main") ?? accounts[0];
 }

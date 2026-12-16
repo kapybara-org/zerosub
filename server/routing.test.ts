@@ -3,7 +3,7 @@ import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
 import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel } from "./routing";
-import { emptyState, type StoredAccount, type StoredState } from "./state";
+import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
 
@@ -60,14 +60,24 @@ describe("Antigravity with a missing or signed-out CLI login", () => {
     expect(chooseAccount(state, { ...input, reason: "import" })).toBeNull();
   });
 
-  it("keeps older sessions on their recorded accounts and skips a signed-out CLI as the implicit default", () => {
+  it("keeps older sessions on their recorded accounts and never moves a new agent onto the gateway by itself", () => {
     const state = stateWith([cli, gateway], {
       defaults: { ...emptyState().defaults, antigravity: cli.id },
       sessions: { old: { accountId: gateway.id, family: "antigravity", openedAt: new Date(NOW).toISOString() } },
     });
-    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(cli.id);
     expect(chooseAccount(state, { ...input, reason: "resume" })?.account.id).toBe(gateway.id);
     expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
+  });
+
+  it("opens new agents on a Google account rather than a gateway added before it when the CLI login can't take them", () => {
+    const google = account({ id: "antigravity-google", family: "antigravity" });
+    // The CLI login missing, signed out, then disabled; no default chosen.
+    for (const accounts of [[gateway, google], [cli, gateway, google], [{ ...cli, signedIn: true, disabled: true }, gateway, google]]) {
+      const state = stateWith(accounts);
+      expect(defaultAccount(state, "antigravity")?.id).toBe(google.id);
+      expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(google.id);
+    }
   });
 });
 
