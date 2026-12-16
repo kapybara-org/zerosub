@@ -1,17 +1,23 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { lstat, mkdir, readFile } from "node:fs/promises";
+import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type RedeemReply, type UsageRead } from "./adapter";
 import { providerCommand } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { readJson } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
+import { bypassesProxy, noProxyFromEnv, openTunnel, proxyFromEnv } from "./proxy";
 
 const unsupported = "Isolated Antigravity accounts are supported on Linux.";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
+/** Where agy renews a sign-in. */
+const tokenHost = "oauth2.googleapis.com";
 
 function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
   const flag = env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
@@ -34,14 +40,40 @@ async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Pr
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
   }
-  if (isolated || forcesTokenFile(env)) return true;
+  if (isolated || usesTokenFile(env)) return true;
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
   const result = await run("gdbus", [
     "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
     "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
-  ], { env, timeoutMs: 3_000 });
+  ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
+  // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
+  // LC_ALL=C keeps gdbus's own messages untranslated.
+  if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
   return result.code === 0 && !result.timedOut && result.stdout.trim() === "(@ao [], @ao [])";
+}
+
+/**
+ * Whether Google's token service completes a TLS handshake, through the proxy agy would use: then a
+ * sign-in agy couldn't renew was refused, not cut off. Nothing is sent past the handshake.
+ */
+async function tokenServiceAnswers(env: NodeJS.ProcessEnv): Promise<boolean> {
+  const signal = AbortSignal.timeout(5_000);
+  const proxy = bypassesProxy(noProxyFromEnv(env), `https://${tokenHost}`) ? null : proxyFromEnv(env);
+  let tunnel: Socket | undefined;
+  let socket: TLSSocket | undefined;
+  try {
+    if (proxy) tunnel = await openTunnel(proxy, tokenHost, 443, signal);
+    socket = tlsConnect({ host: tokenHost, port: 443, servername: tokenHost, socket: tunnel });
+    socket.on("error", () => undefined);
+    await once(socket, "secureConnect", { signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    socket?.destroy();
+    tunnel?.destroy();
+  }
 }
 
 /** Only consumer OAuth establishes a match; an enterprise identity can cover several organizations. */
@@ -122,10 +154,11 @@ export class AntigravityAdapter implements FamilyAdapter {
     const env = spawnEnv(await this.env(home), this.family);
     const result = await run(command, ["models"], { env, timeoutMs: 20_000 });
     if (result.code !== 0 || result.timedOut) {
-      // agy can print the sign-in prompt when it cannot refresh an existing token offline.
+      // agy prints the same sign-in prompt when it can't renew a stored token offline as when Google
+      // refuses it, so with one stored the prompt counts only while Google's token service answers.
       const output = stripAnsi(`${result.stdout}\n${result.stderr}`);
-      if (result.timedOut || result.code === null ||
-          (!invalidGrant.test(output) && !(signInPrompt.test(output) && await signInStoreIsEmpty(env, home !== null)))) {
+      if (result.timedOut || result.code === null || (!invalidGrant.test(output) && !(signInPrompt.test(output) &&
+          (await signInStoreIsEmpty(env, home !== null) || await tokenServiceAnswers(env))))) {
         throw new Error("Antigravity could not check the sign-in.");
       }
     }

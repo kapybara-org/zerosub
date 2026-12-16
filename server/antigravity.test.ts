@@ -1,23 +1,40 @@
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage } from "./antigravity";
 import { providerCommand } from "./binaries";
 import { familiesFromConfig } from "./families";
 import { run } from "./process";
+import { openTunnel } from "./proxy";
 
 vi.mock("./binaries", () => ({ providerCommand: vi.fn() }));
 vi.mock("./process", async (importOriginal) => ({
   ...await importOriginal<typeof import("./process")>(),
   run: vi.fn(),
 }));
+// Nothing real is connected to: not Google's token service, nor a proxy the daemon's environment names.
+vi.mock("node:tls", async (importOriginal) => ({ ...await importOriginal<typeof import("node:tls")>(), connect: vi.fn() }));
+vi.mock("./proxy", async (importOriginal) => ({ ...await importOriginal<typeof import("./proxy")>(), openTunnel: vi.fn() }));
+
+/** Whether Google's token service completes the handshake, or the network is down. */
+function googleAnswers(answers: boolean): void {
+  vi.mocked(tlsConnect).mockImplementation(() => {
+    const socket = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+    setImmediate(() => (answers ? socket.emit("secureConnect") : socket.emit("error", new Error("getaddrinfo EAI_AGAIN"))));
+    return socket as unknown as TLSSocket;
+  });
+}
 
 describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () => {
   const prompt = "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.";
   const failure = { code: 1, stdout: "", stderr: prompt, timedOut: false };
 
-  it("only takes the sign-in prompt as signed out when the SSH token file is absent", async () => {
+  beforeEach(() => googleAnswers(false));
+
+  it("only takes the sign-in prompt as signed out when the SSH token file is absent or Google answers", async () => {
     vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
     vi.mocked(run).mockResolvedValue(failure);
     const adapter = new AntigravityAdapter();
@@ -31,6 +48,9 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
         token: { refresh_token: "fixture", expiry: "2000-01-01T00:00:00Z" },
       }));
       await expect(adapter.identity(home)).rejects.toThrow("could not check the sign-in");
+      // Online, the same prompt means Google refused the stored sign-in (revoked, say).
+      googleAnswers(true);
+      await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
       vi.mocked(run).mockResolvedValue({ ...failure, stderr: 'oauth2: "invalid_grant" "Bad Request"' });
       await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
       vi.mocked(run).mockResolvedValue({ ...failure, timedOut: true });
@@ -45,6 +65,11 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     ["unlocked entry", { code: 0, stdout: "([objectpath '/item'], @ao [])", stderr: "", timedOut: false }, true],
     ["locked entry", { code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false }, true],
     ["unavailable", { code: 1, stdout: "", stderr: "Service unavailable", timedOut: false }, true],
+    ["not running", {
+      code: 1, stdout: "", timedOut: false,
+      stderr: "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.secrets was not provided by any .service files\n",
+    }, false],
+    ["without a session bus", { code: 1, stdout: "", stderr: "Error connecting: Cannot autolaunch D-Bus without X11 $DISPLAY\n", timedOut: false }, false],
   ] as const)("checks the desktop keyring when it is %s", async (_label, keyring, indeterminate) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-"));
     const adapter = new AntigravityAdapter();
@@ -52,7 +77,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
     });
     vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
-    vi.mocked(run).mockImplementation(async (command) => command === "agy" ? failure : keyring);
+    vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : keyring);
     try {
       if (indeterminate) await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
       else {
@@ -62,15 +87,20 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
         await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
         await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
       }
+      // gdbus's messages are matched in English, whatever the daemon's locale.
+      expect(run).toHaveBeenCalledWith("gdbus", expect.any(Array), expect.objectContaining({ env: expect.objectContaining({ LC_ALL: "C" }) }));
     } finally {
       await rm(home, { recursive: true });
     }
   });
 
-  it("uses only the token file when the CLI login explicitly selects file storage", async () => {
+  it.each([
+    ["explicitly selects file storage", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }],
+    ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
+  ])("uses only the token file when the CLI login %s", async (_label, storage) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-file-only-"));
     const adapter = new AntigravityAdapter();
-    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
+    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, ...storage });
     vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
     vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : {
       code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false,
@@ -78,6 +108,30 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     try {
       await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
       expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it("asks Google's token service through the proxy agy would use", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-proxy-"));
+    const adapter = new AntigravityAdapter();
+    const proxy = { https_proxy: "", HTTPS_PROXY: "http://127.0.0.1:7890", no_proxy: "", NO_PROXY: "" };
+    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "paseo", ...proxy });
+    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(run).mockResolvedValue(failure);
+    const tunnel = { destroy: vi.fn() };
+    vi.mocked(openTunnel).mockClear().mockResolvedValue(tunnel as never);
+    googleAnswers(true);
+    try {
+      const directory = join(home, ".gemini", "antigravity-cli");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
+      await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
+      expect(openTunnel).toHaveBeenCalledWith("http://127.0.0.1:7890", "oauth2.googleapis.com", 443, expect.any(AbortSignal));
+      expect(tlsConnect).toHaveBeenLastCalledWith(expect.objectContaining({ servername: "oauth2.googleapis.com", socket: tunnel }));
+      vi.mocked(openTunnel).mockRejectedValue(new Error("Proxy connection failed"));
+      await expect(adapter.identity(home)).rejects.toThrow("could not check the sign-in");
     } finally {
       await rm(home, { recursive: true });
     }
