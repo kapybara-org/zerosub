@@ -366,6 +366,8 @@ function AccountCard({
     ? [bedrockCardDetails(account), claudeCardDetails(account)].filter(Boolean).join(" · ")
     : (piCardDetails(account) ?? claudeCardDetails(account) ?? azureCardDetails(account));
   const [confirmRemove, setConfirmRemove] = useState(false);
+  // Why the server refused to remove it, shown in the Remove dialog; cleared each time it opens.
+  const [removeError, setRemoveError] = useState<string | null>(null);
   // A wide card's buttons past the first few, shown under the name (see `splitCardActions`).
   const [moreActions, setMoreActions] = useState(false);
   // Moving the sessions folder copies and renames files, so the card's button asks first.
@@ -478,6 +480,8 @@ function AccountCard({
 
   const remove = useCallback(async () => {
     setBusy("remove");
+    setRemoveError(null);
+    let refusal: string | null = null;
     try {
       const signingOut = signOut && offersSignOut(account);
       const result = await store.rpc(removeAccount, { accountId: account.id, ...(signingOut ? { signOut: true } : {}) });
@@ -502,11 +506,13 @@ function AccountCard({
         });
         void store.refresh();
       } else {
-        toast.error(describe(error));
+        refusal = describe(error);
       }
     } finally {
       setBusy(null);
-      setConfirmRemove(false);
+      // A refusal stays in the dialog, where it can be read: which conversations still hold the account, say.
+      if (refusal === null) setConfirmRemove(false);
+      else setRemoveError(refusal);
     }
   }, [account, signOut, store, toast]);
 
@@ -606,6 +612,7 @@ function AccountCard({
       busy: busy === "remove",
       onPress: () => {
         setSignOut(false);
+        setRemoveError(null);
         setConfirmRemove(true);
       },
     },
@@ -930,6 +937,11 @@ function AccountCard({
                 onValueChange={setSignOut}
               />
             </SettingsCard>
+          ) : null}
+          {removeError ? (
+            <Text selectable style={text.danger}>
+              {removeError}
+            </Text>
           ) : null}
           <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
             <Button theme={theme} label="Cancel" tooltip="Keep this account" tooltipAlign="end" onPress={() => setConfirmRemove(false)} />
