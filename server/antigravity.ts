@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile } from "node:fs/promises";
-import { isIPv4 } from "node:net";
+import { once } from "node:events";
+import { lstat, mkdir, readFile } from "node:fs/promises";
+import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type RedeemReply, type UsageRead } from "./adapter";
 import { providerCommand } from "./binaries";
@@ -10,10 +12,71 @@ import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { readJson, writeJsonAtomic } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
-import { noProxyFromEnv, NO_PROXY_KEYS, PROXY_KEYS, withRequiredNoProxy, withoutDomains } from "./proxy";
+import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
 const unsupported = "Isolated Antigravity accounts are supported on Linux.";
-const signedOut = /please sign in|authentication required|not signed in/i;
+const signInPrompt = /please sign in|authentication required|not signed in/i;
+const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
+/** Where agy renews a sign-in. */
+const tokenHost = "oauth2.googleapis.com";
+
+function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  const flag = env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
+  return flag === "1" || flag === "true";
+}
+
+/** agy uses its file when told to, in SSH sessions, and on Linux hosts without a D-Bus session bus. */
+function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) || !env.DBUS_SESSION_BUS_ADDRESS;
+}
+
+function tokenFile(env: NodeJS.ProcessEnv): string {
+  return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+}
+
+/** A failed lookup leaves the presence of a sign-in unknown. */
+async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
+  try {
+    await lstat(tokenFile(env));
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  if (isolated || usesTokenFile(env)) return true;
+  // The CLI login can fall back between the file and desktop keyring.
+  // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
+  const result = await run("gdbus", [
+    "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
+    "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
+  ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
+  // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
+  // LC_ALL=C keeps gdbus's own messages untranslated.
+  if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
+  return result.code === 0 && !result.timedOut && result.stdout.trim() === "(@ao [], @ao [])";
+}
+
+/**
+ * Whether Google's token service completes a TLS handshake, through the proxy agy would use: then a
+ * sign-in agy couldn't renew was refused, not cut off. Nothing is sent past the handshake.
+ */
+async function tokenServiceAnswers(env: NodeJS.ProcessEnv): Promise<boolean> {
+  const signal = AbortSignal.timeout(5_000);
+  const proxy = bypassesProxy(noProxyFromEnv(env), `https://${tokenHost}`) ? null : proxyFromEnv(env);
+  let tunnel: Socket | undefined;
+  let socket: TLSSocket | undefined;
+  try {
+    if (proxy) tunnel = await openTunnel(proxy, tokenHost, 443, signal);
+    socket = tlsConnect({ host: tokenHost, port: 443, servername: tokenHost, socket: tunnel });
+    socket.on("error", () => undefined);
+    await once(socket, "secureConnect", { signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    socket?.destroy();
+    tunnel?.destroy();
+  }
+}
 
 interface GatewayAccount {
   key?: string;
@@ -54,10 +117,9 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<
   const configDir = join(env.HOME || homedir(), ".gemini", "antigravity-cli");
   const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
-  // agy uses its file in SSH sessions and on Linux hosts without a D-Bus session bus.
   // With a desktop keyring, a token file may belong to a different Google account.
-  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || !env.DBUS_SESSION_BUS_ADDRESS) {
-    const token = await readFile(join(configDir, "antigravity-oauth-token"), "utf8").catch(() => null);
+  if (usesTokenFile(env)) {
+    const token = await readFile(tokenFile(env), "utf8").catch(() => null);
     return token ? antigravityEmail(token) : null;
   }
   const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
@@ -172,7 +234,15 @@ export class AntigravityAdapter implements FamilyAdapter {
     const { command } = await providerCommand(this.family);
     const env = spawnEnv(await this.env(home), this.family);
     const result = await run(command, ["models"], { env, timeoutMs: 20_000 });
-    if (result.code !== 0 && !signedOut.test(`${result.stdout}\n${result.stderr}`)) throw new Error("Antigravity could not check the sign-in.");
+    if (result.code !== 0 || result.timedOut) {
+      // agy prints the same sign-in prompt when it can't renew a stored token offline as when Google
+      // refuses it, so with one stored the prompt counts only while Google's token service answers.
+      const output = stripAnsi(`${result.stdout}\n${result.stderr}`);
+      if (result.timedOut || result.code === null || (!invalidGrant.test(output) && !(signInPrompt.test(output) &&
+          (await signInStoreIsEmpty(env, home !== null) || await tokenServiceAnswers(env))))) {
+        throw new Error("Antigravity could not check the sign-in.");
+      }
+    }
     const email = result.code === 0 ? await signedInAntigravityEmail(env).catch(() => null) : null;
     return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}` };
   }
