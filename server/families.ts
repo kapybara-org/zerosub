@@ -7,9 +7,15 @@ import { rememberProviderEnvs } from "./provider-env";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
+export const ANTIGRAVITY_GATEWAY_ENV = [
+  "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+  "AGY_LLM_GATEWAY_MODELS", "AGY_LLM_GATEWAY_HEADERS",
+] as const;
+
 export const ANTIGRAVITY_AUTH_ENV = [
   "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-  "AGY_ADC_AUTH", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+  "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+  ...ANTIGRAVITY_GATEWAY_ENV,
 ] as const;
 
 /**
@@ -225,9 +231,22 @@ export function grokCommand(entry: Record<string, unknown> | undefined): string 
 }
 
 /**
+ * Whether a provider entry starts its CLI inside a sandbox, through the `sandbox-run` wrapper that
+ * the Workspace Sandbox plugin writes into its `<provider>-sandbox` profiles. Account homes are host
+ * folders the sandbox doesn't have, so pointing such a session at one signs it out.
+ */
+function runsInSandbox(entry: Record<string, unknown> | undefined): boolean {
+  const command = entry?.command;
+  if (!Array.isArray(command)) return false;
+  const [binary] = command as unknown[];
+  return typeof binary === "string" && basename(binary) === "sandbox-run";
+}
+
+/**
  * Maps Paseo provider IDs to the family they run on: the built-in `claude`, `codex` and `pi`
- * providers, custom profiles that extend them without their own credentials, and custom ACP providers
- * that run Grok Build or Cursor's agent (see `ACP_COMMANDS`) without their own credentials.
+ * providers, custom profiles that extend them without their own credentials and don't run in a
+ * sandbox (see `runsInSandbox`), and custom ACP providers that run Grok Build or Cursor's agent
+ * (see `ACP_COMMANDS`) without their own credentials.
  */
 export function familiesFromConfig(providers: Record<string, unknown> | undefined, options: FamilyOptions = {}): Record<string, Family> {
   const result: Record<string, Family> = {};
@@ -242,7 +261,7 @@ export function familiesFromConfig(providers: Record<string, unknown> | undefine
     const entry = asRecord(value);
     const base = entry?.extends;
     if (!isFamily(base)) continue;
-    if (leftAlone(base, entry, options)) continue;
+    if (leftAlone(base, entry, options) || runsInSandbox(entry)) continue;
     if (base === "antigravity" && (!(base in result) || entry?.enabled === false || hasOwnAntigravityCommand(entry))) continue;
     result[id] = base;
   }

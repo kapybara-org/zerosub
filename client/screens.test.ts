@@ -300,7 +300,13 @@ describe("the accounts screen", () => {
     const surface = mount(AccountsSurface, { theme, layout: { compact: false }, host: { id: "host", label: "This Mac" }, store } as never);
     /** The card of the account called `label`, mounted on its own. */
     const card = (label: string) => {
-      const section = find(surface(), (element) => typeof element.type === "function" && element.type.name === "FamilySection");
+      const section = find(
+        surface(),
+        (element) =>
+          typeof element.type === "function" &&
+          element.type.name === "FamilySection" &&
+          (element.props.accounts as AccountView[]).some((entry) => entry.label === label),
+      );
       const tree = mount(section.type as (props: unknown) => ReactNode, section.props)();
       const entry = find(tree, (element) => typeof element.type === "function" && (element.props.account as AccountView | undefined)?.label === label);
       return mount(entry.type as (props: unknown) => ReactNode, entry.props);
@@ -642,6 +648,40 @@ describe("the accounts screen", () => {
     expect(signOutSwitch(own)).toBeUndefined();
     await (removeButton(own).props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "own" });
+  });
+
+  it("shows why a removal was refused in the Remove dialog, which stays open", async () => {
+    const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("chatgpt", { family: "codex" })] });
+    const refusal = [
+      "2 ChatGPT conversations still run on chatgpt and can't move to another account:",
+      "• “Fix the build” (3f9c2a4e-1b7d-4c55-9a0e-2d8f6b1c7e90)",
+      "• Untitled agent (b81e7d0c-55a2-4f3e-8c19-6a7d2e4f0b13)",
+      "Archive them (the work stays in your files) or continue them on another account from the account button, then remove chatgpt.",
+    ].join("\n");
+    store.rpc.mockRejectedValue(new Error(`Request failed: ${refusal} requestType=plugin.rpc.invoke.request code=handler_error`));
+    const render = card("chatgpt");
+    const dialog = () => find(render(), (element) => element.props.title === "Remove chatgpt?");
+    // Selectable, so an agent's ID can be copied.
+    const said = () => [...elements(dialog())].find((element) => element.type === "Text" && element.props.selectable === true);
+    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    expect(said()).toBeUndefined();
+    (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "chatgpt" });
+    await vi.waitFor(() => expect(textOf(said())).toBe(refusal));
+    expect(dialog().props.open).toBe(true);
+    expect(paseo.toast.error).not.toHaveBeenCalled();
+    expect(paseo.toast.show).not.toHaveBeenCalled();
+    // Closed and opened again, it starts without it.
+    (find(dialog(), named("Button", "Cancel")).props.onPress as () => void)();
+    expect(dialog().props.open).toBe(false);
+    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    expect(dialog().props.open).toBe(true);
+    expect(said()).toBeUndefined();
+    // Once nothing holds the account, removing it closes the dialog as before.
+    store.rpc.mockResolvedValue({ ok: true, movedAgents: 0 });
+    (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
+    await vi.waitFor(() => expect(dialog().props.open).toBe(false));
+    expect(paseo.toast.show).toHaveBeenCalledWith("Removed chatgpt", expect.objectContaining({ variant: "success" }));
   });
 
   it("says a removal Paseo stopped waiting for goes on, rather than that it failed", async () => {
