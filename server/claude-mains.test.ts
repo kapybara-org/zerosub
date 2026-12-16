@@ -373,6 +373,8 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
         loggedOut.push(home);
         await rm(join(home, ".credentials.json"), { force: true });
       },
+      // A failed turn is one that hit the 5-hour limit.
+      detectLimit: (turn) => (turn.outcome.kind === "failed" ? { kind: "window", resetsAt: null, message: "You've hit your session limit" } : null),
     };
   }
 
@@ -401,8 +403,8 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
         ref: (id: string) => ({ refresh: async () => ({ agent: { id, provider: "claude", status: "idle", labels: {} } }) }),
       },
     };
-    const open = (agentId: string, provider: string) =>
-      service.onSessionOpen({ agentId, provider, reason: "create", purpose: "interactive", env: { KEEP: "1" } } as never, { paseo } as never);
+    const open = (agentId: string, provider: string, reason = "create") =>
+      service.onSessionOpen({ agentId, provider, reason, purpose: "interactive", env: { KEEP: "1" } } as never, { paseo } as never);
     return { service, store, claude, paseo, a, b, open };
   }
 
@@ -468,8 +470,13 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     signedOutFor(agentId: string, accountId: string, refusal: string): Promise<boolean>;
     finishScopeLogin(session: unknown, account: StoredAccount, identity: Identity): Promise<void>;
     agentMains: Map<string, string>;
+    activeAt: Map<string, number>;
   };
   const internals = (service: Service) => service as unknown as Internals;
+  /** A turn of the agent ending on a limit, as Paseo reports it. */
+  const hitLimit = (service: Service, paseo: unknown, agentId: string, provider: string) =>
+    service.onTurnEnded({ agent: { id: agentId, provider }, turnId: null, outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never, { paseo } as never);
+  const limited = async (store: StateStore) => (await store.read()).accounts.filter((entry) => entry.limitedUntil !== null).map((entry) => entry.id);
 
   it("keeps every folder's sign-ins when the preference is turned on after a read with it off", async () => {
     const { service, a, open } = await setUp(false);
@@ -530,6 +537,77 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     const other: Identity = { signedIn: true, email: "someone-else@example.com", plan: null, organization: null, identity: "org|someone-else@example.com" };
     await internals(service).finishScopeLogin(session, account, other);
     expect(claude.loggedOut).toEqual([]);
+    await service.stop();
+  });
+
+  it("charges no account, the CLI login included, for a limit its folder's own login hits", async () => {
+    const { service, store, paseo, open } = await setUp(true);
+    // No account is signed in for the folder yet: the agent runs on whatever the folder is signed in to.
+    expect(await open("agent-1", "claude-a")).toBeUndefined();
+    await service.onTurnStarted({ id: "agent-1", provider: "claude-a" }, { paseo } as never);
+    await hitLimit(service, paseo, "agent-1", "claude-a");
+    // So does one that opened before the preference was on and hasn't opened since.
+    await hitLimit(service, paseo, "agent-0", "claude-a");
+    expect(await limited(store)).toEqual([]);
+    expect(internals(service).activeAt.has("claude-main")).toBe(false);
+    await service.stop();
+  });
+
+  it("forgets the account its last session ran on once it reopens on its folder's own login", async () => {
+    const { service, store, paseo, a, open } = await setUp(true);
+    const home = await prepareClaudeMainHome(scope, "claude-a", a);
+    await signIn(home, "grant-a");
+    expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(home);
+    expect((await store.read()).sessions["agent-1"]?.accountId).toBe("claude-a");
+    // Its sign-in there dies, and no other account is signed in there: it reopens on the folder's own login.
+    await write(join(home, ".credentials.json"), { claudeAiOauth: dead("grant-a") });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(await open("agent-1", "claude-a", "resume")).toBeUndefined();
+    expect((await store.read()).sessions["agent-1"]).toBeUndefined();
+    await hitLimit(service, paseo, "agent-1", "claude-a");
+    expect(await limited(store)).toEqual([]);
+    await service.stop();
+  });
+
+  it("keeps a removed account's home in its folder, sign-in and all, while a session still runs on it", async () => {
+    const { service, store, claude, a, open } = await setUp(true);
+    const home = await prepareClaudeMainHome(scope, "claude-a", a);
+    await signIn(home, "grant-a");
+    await open("agent-1", "claude-a");
+    // Removed during the agent's turn, which it finishes before it's moved (see `remove`).
+    await store.update((draft) => {
+      draft.accounts = draft.accounts.filter((entry) => entry.id !== "claude-a");
+    });
+    await internals(service).syncClaudeMainHomes();
+    expect(claude.loggedOut).toEqual([]);
+    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    // Moved off it: now its home there is signed out, then deleted.
+    await store.update((draft) => {
+      delete draft.sessions["agent-1"];
+    });
+    await internals(service).syncClaudeMainHomes();
+    expect(claude.loggedOut).toEqual([home]);
+    expect(await lstat(home).catch(() => null)).toBeNull();
+    await service.stop();
+  });
+
+  it("never makes a config folder the user deleted again, with the preference off or before the config is read", async () => {
+    const { service, a } = await setUp(false);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    await rm(scope, { recursive: true });
+    // Past the 30-second gap between full syncs.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+    try {
+      await internals(service).syncClaudeMainHomes();
+      expect(await lstat(scope).catch(() => null)).toBeNull();
+      // Turned on: until the config is read, no folder counts as unused, and none is made again either.
+      service.setPreferences(preferences.schema.parse({ routeClaudeConfigDirs: true }));
+      await internals(service).syncClaudeMainHomes();
+      expect(await lstat(scope).catch(() => null)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
     await service.stop();
   });
 });

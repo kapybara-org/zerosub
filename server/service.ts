@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
@@ -393,7 +393,7 @@ interface Opening {
   session?: LiveSession;
   /** A Codex thread's pin it wrote, and the one that pin replaced. */
   pin?: { wrote: Binding; replaced: Binding | undefined };
-  /** Routing left the session alone: its family isn't available here (see `route`). */
+  /** Routing left the session alone: its family isn't available here, or no account is signed in in its entry's own config folder (see `route`). */
   unavailable?: boolean;
 }
 type Problem = { kind: "limit"; hit: LimitHit } | { kind: "signed_out" };
@@ -883,7 +883,8 @@ export class Service {
   /**
    * Keeps each Claude account's homes in other config folders (see `prepareClaudeMainHome`) in step
    * and reads which are signed in. Only homes already made: one is made when an agent first runs
-   * there. A removed account's go, and so do a folder's once no entry uses it (see `pruneClaudeMainHomes`).
+   * there. A removed account's go once no session runs on it, and so do a folder's once no entry uses
+   * it (see `pruneClaudeMainHomes`).
    */
   private async syncClaudeMainHomes(): Promise<void> {
     const state = await this.store.read();
@@ -892,12 +893,19 @@ export class Service {
     // Folders no entry uses any more only go once the config has been read with the preference on:
     // turned off, or before the config is first read, every home and its sign-in stays.
     const configured = claudeMainDirs();
+    // A removed account's homes stay while a session still runs on it, as its own home does (see
+    // `cleanUpHome`): its turn finishes before it's moved, and signing out there would cut that short.
+    const running = Object.values(state.sessions).filter((session) => session.family === "claude").map((session) => session.accountId);
     await pruneClaudeMainHomes(
-      new Set(claude.map((account) => account.id)),
+      new Set([...claude.map((account) => account.id), ...running]),
       this.prefs.routeClaudeConfigDirs && configured ? new Set(configured) : undefined,
       (home) => this.adapters.claude.logout(home),
     );
+    // Turned off, no agent runs in them: they're kept as they are. A folder that's gone (the user
+    // deleted it) isn't made again by refreshing its homes.
+    if (!this.prefs.routeClaudeConfigDirs) return;
     for (const main of await claudeMainsOnDisk()) {
+      if (!(await stat(main).catch(() => null))?.isDirectory()) continue;
       for (const account of claude) {
         if (this.moving.has(account.id) || !(await hasClaudeMainHome(main, account.id))) continue;
         await prepareClaudeMainHome(main, account.id, this.homeNow(account), this.stillHas(account)).catch((error: unknown) =>
@@ -1712,7 +1720,9 @@ export class Service {
     }
     if (!first) return undefined;
     if (main && !first.account.signedIn) {
-      // Every account is out for this entry: its agent runs on whatever its folder is signed in to.
+      // Every account is out for this entry: its agent runs on whatever its folder is signed in to,
+      // which no account stands for, so the account recorded for its last session goes (see `openedUnavailable`).
+      if (opening) opening.unavailable = true;
       console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: no account is signed in in ${shownPath(main)}`);
       return undefined;
     }
@@ -1812,7 +1822,8 @@ export class Service {
     this.attach(context.paseo);
     const family = (await this.families.resolve(context.paseo))[agent.provider];
     if (!family) return;
-    const accountId = this.runningOn(await this.store.read(), agent.id, family);
+    const state = await this.store.read();
+    const accountId = state.sessions[agent.id]?.accountId ?? this.unrecordedOn(state, agent.id, agent.provider, family);
     if (accountId) this.activeAt.set(accountId, Date.now());
   }
 
@@ -1826,10 +1837,12 @@ export class Service {
     // The account the turn ran on, read before anything that takes a while: the agent may be moved
     // meanwhile, and the limit is still this account's. While a reload of ours is under way, it's the
     // account of the session that reload's record replaced: Paseo asks where the new session opens
-    // before it closes the old one, which can go on answering until then.
+    // before it closes the old one, which can go on answering until then. With none on record, it's
+    // the CLI login, or no account in a config folder of the entry's own (see `unrecordedOn`).
     const ranOn = await this.store.read();
     const { opened } = this.reloads.get(agentId) ?? {};
-    const accountId = (opened ? (opened.replaced?.accountId ?? mainAccount(ranOn, family)?.id) : this.runningOn(ranOn, agentId, family)) ?? null;
+    const recorded = opened ? opened.replaced : ranOn.sessions[agentId];
+    const accountId = recorded?.accountId ?? this.unrecordedOn(ranOn, agentId, event.agent.provider, family) ?? null;
     if (accountId) this.activeAt.set(accountId, Date.now());
     // An Azure OpenAI or AWS Bedrock account fails on the API's errors, not the subscription's
     // notices, and only a failed turn's (see `detectAzureLimit` and `detectBedrockLimit`).
@@ -2717,6 +2730,16 @@ export class Service {
    */
   private runningOn(state: StoredState, agentId: string, family: Family): string | undefined {
     return state.sessions[agentId]?.accountId ?? mainAccount(state, family)?.id;
+  }
+
+  /**
+   * The account a turn of an agent with no session on record runs on: the CLI login (see
+   * `runningOn`), but none for an agent of an entry with a config folder of its own (as its session
+   * last opened, or as the entry is now: one opened before the preference was on), which then runs
+   * on whatever that folder is signed in to. Its limits and sign-outs are no account's.
+   */
+  private unrecordedOn(state: StoredState, agentId: string, provider: string, family: Family): string | undefined {
+    return this.agentMains.has(agentId) || claudeMainOf(provider) ? undefined : mainAccount(state, family)?.id;
   }
 
   /**
