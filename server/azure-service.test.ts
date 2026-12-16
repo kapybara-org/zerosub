@@ -411,6 +411,37 @@ describe("moving work onto Azure by itself", () => {
   });
 });
 
+describe("a CLI login signed in with an OpenAI API key", () => {
+  /** As `failoverSetUp`, but the agent's subscription is an added account, and the CLI login is on an API key. */
+  async function keyedSetUp(paidApiFallback: boolean) {
+    const t = await failoverSetUp(paidApiFallback);
+    await t.store.update((draft) => {
+      Object.assign(draft.accounts.find((account) => account.id === "a")!, { kind: "managed", home: join(root, "a") });
+      draft.accounts.unshift(codexAccount({ id: "cli", kind: "main", home: null, label: "CLI", plan: "API key" }));
+    });
+    return t;
+  }
+
+  it("never takes the work over: with paid API fallback off, the agent stops at its limit", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const t = await keyedSetUp(false);
+    await t.endTurn(LIMIT);
+    expect(t.created).toEqual([]);
+    expect(t.notes.at(-1)).toMatchObject({ reason: "exhausted", outcome: "stayed" });
+    expect((await t.store.read()).bindings.root?.accountId).toBe("a");
+  });
+
+  it("isn't the paid stand-in either: with paid API fallback on, the work goes to Azure, and the timeline says so", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const t = await keyedSetUp(true);
+    await t.endTurn(LIMIT);
+    expect(t.created).toHaveLength(1);
+    expect((await t.store.read()).bindings[t.created[0]!.agentId!]?.accountId).toBe("azure");
+    expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", to: "Azure" });
+    expect(t.notes.at(-1)?.detail).toMatch(/Azure OpenAI, a paid API billed per token/);
+  });
+});
+
 describe("a banked reset and Azure, both on", () => {
   it("spends the free reset first, and doesn't bill Azure", async () => {
     vi.spyOn(console, "log").mockImplementation(() => undefined);

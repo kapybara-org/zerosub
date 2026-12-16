@@ -1,4 +1,4 @@
-import { estimateApiCost, FAMILY_LABEL, onAnthropicApi, totalTokens, type AccountView, type PaceView, WEEK_NEARLY_USED_PERCENT, type AgentRoute, type AzureSummary, type Credits, type Egress, type ExtraUsage, type Family, type UsageWindow } from "./model";
+import { estimateApiCost, FAMILY_LABEL, onAnthropicApi, onCodexApiKey, totalTokens, type AccountView, type PaceView, WEEK_NEARLY_USED_PERCENT, type AgentRoute, type AzureSummary, type Credits, type Egress, type ExtraUsage, type Family, type UsageWindow } from "./model";
 import type { ReopenSummary } from "./rpc";
 
 /** "in 2h 14m", "in 3d 4h", "now". */
@@ -300,11 +300,12 @@ export function reportsUsage(account: Pick<AccountView, "auth" | "family">): boo
 /**
  * ZeroSub may carry work on with this account by itself: it's ready, and not billed per use, or with
  * paid API fallback on a paid stand-in (`paidStandIn`); not a Pi account (Pi's own login may be an
- * API key too). The app's side of `canStandIn` and `isPaidStandIn` in server/routing.ts, which pick
- * where forks and switches go: any other API key is used only when picked.
+ * API key too), nor a ChatGPT login on an OpenAI API key (`onCodexApiKey`). The app's side of
+ * `canStandIn` and `isPaidStandIn` in server/routing.ts, which pick where forks and switches go: any
+ * other API key is used only when picked.
  */
-export function canStandIn(account: Pick<AccountView, "status" | "auth" | "family" | "azure" | "bedrock" | "api">, paidFallback = false): boolean {
-  return account.status === "ready" && account.family !== "pi" && (account.auth !== "api" || (paidFallback && paidStandIn(account)));
+export function canStandIn(account: Pick<AccountView, "status" | "auth" | "family" | "plan" | "azure" | "bedrock" | "api">, paidFallback = false): boolean {
+  return account.status === "ready" && account.family !== "pi" && !onCodexApiKey(account) && (account.auth !== "api" || (paidFallback && paidStandIn(account)));
 }
 
 /**
