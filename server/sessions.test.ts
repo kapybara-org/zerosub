@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FamilyAdapter } from "./adapter";
 import { absentPi } from "./fakes.test-support";
 import type { FamilyResolver } from "./families";
@@ -87,18 +87,31 @@ interface Options {
   lookupFails?: string[];
   /** Answer an unknown ID, or a helper's, with an error, as Paseo 0.9 and 0.10 do. */
   notFoundError?: boolean;
+  /** Runs while Paseo looks an agent up, before it answers. */
+  onLookup?: (id: string) => Promise<void>;
 }
 
 async function setUp(state: Partial<StoredState>, agents: Agent[], options: Options = {}) {
   const store = new StateStore(join(root, "state.json"));
   await store.update((draft) => Object.assign(draft, state));
   const notes: Array<{ from: string | null; to: string; outcome: string; detail: string | null }> = [];
+  /** What ZeroSub asked Paseo: whether each list included archived agents, and each agent it looked up. */
+  const asked = { archivedLists: 0, lists: 0, lookups: [] as string[] };
   const paseo = {
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
-      list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }),
+      // Like Paseo, archived agents are only listed when asked for.
+      list: async (request?: { filter?: { includeArchived?: boolean } }) => {
+        const archived = request?.filter?.includeArchived === true;
+        asked.lists += 1;
+        if (archived) asked.archivedLists += 1;
+        const listed = agents.filter((agent) => archived || !agent.archivedAt);
+        return { entries: listed.map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } };
+      },
       ref: (id: string) => ({
         refresh: async () => {
+          asked.lookups.push(id);
+          await options.onLookup?.(id);
           if (options.lookupFails?.includes(id)) throw new Error("Timeout waiting for message");
           const agent = [...agents, ...(options.unlisted ?? [])].find((entry) => entry.id === id);
           if (options.notFoundError && (!agent || (agent as { internal?: boolean }).internal)) throw new Error(`Agent not found: ${id}`);
@@ -168,7 +181,7 @@ async function setUp(state: Partial<StoredState>, agents: Agent[], options: Opti
   services.push(service);
   service.setPreferences(preferences.schema.parse({}));
   service.attach(paseo as never);
-  return { service, store, paseo: paseo as never, context, open, reopened, notes, background };
+  return { service, store, paseo: paseo as never, context, open, reopened, notes, background, asked };
 }
 
 const live = (id: string, provider: "claude" | "codex" = "claude"): Agent => ({
@@ -387,8 +400,8 @@ describe("closed agents", () => {
     expect((await store.read()).sessions[AGENT]?.accountId).toBe(HELLO);
   });
 
-  it("left from before ZeroSub started are forgotten once Paseo lists them as closed", async () => {
-    const { service, store } = await setUp(
+  it("left from before ZeroSub started are forgotten once Paseo says they've closed, without listing archived agents", async () => {
+    const { service, store, asked } = await setUp(
       {
         accounts: claudeAccounts(),
         defaults: { claude: HELLO, codex: null, pi: null },
@@ -396,6 +409,7 @@ describe("closed agents", () => {
           closed: { accountId: HELLO, family: "claude", openedAt: EARLIER },
           archived: { accountId: HELLO, family: "claude", openedAt: EARLIER },
           open: { accountId: HELLO, family: "claude", openedAt: EARLIER },
+          deleted: { accountId: HELLO, family: "claude", openedAt: EARLIER },
         },
       },
       [
@@ -420,6 +434,11 @@ describe("closed agents", () => {
       expect(sessions.closed).toBeUndefined();
       expect(sessions.archived).toBeUndefined();
       expect(sessions.open?.accountId).toBe(HELLO);
+      // One Paseo doesn't know is left for pruning, which forgets agents that are gone.
+      expect(sessions.deleted?.accountId).toBe(HELLO);
+      // A host can have tens of thousands of archived agents: only the ones with a record are looked up.
+      expect(asked.archivedLists).toBe(0);
+      expect(asked.lookups).toEqual(["archived", "deleted"]);
     } finally {
       await service.stop();
       await Promise.all(ticks);
@@ -461,6 +480,189 @@ describe("agents Paseo doesn't list", () => {
     );
     await (service as unknown as { prune(paseo: unknown): Promise<void> }).prune(paseo);
     expect(Object.keys((await store.read()).sessions).sort()).toEqual(["background", "unsure"]);
+  });
+});
+
+// A host can keep tens of thousands of archived agents, and paging through them all keeps Paseo busy
+// for a minute. So ZeroSub lists only open agents, and looks up by ID the others it has a record for.
+describe("archived agents", () => {
+  const TEN_MINUTES = 10 * 60_000;
+  const DAY = 24 * 60 * 60_000;
+  const bound = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { accountId: HELLO, source: "user" as const, at: EARLIER }]));
+  const recorded = (...ids: string[]) => Object.fromEntries(ids.map((id) => [id, { accountId: HELLO, family: "claude" as const, openedAt: EARLIER }]));
+  const archived = (id: string): Agent => ({ ...live(id), status: "closed", archivedAt: EARLIER });
+  const prune = (service: Service, paseo: unknown) => (service as unknown as { prune(paseo: unknown): Promise<void> }).prune(paseo);
+  const switching = (service: Service) => (service as unknown as { switching: Map<string, Promise<void>> }).switching;
+  const accounts = () => ({ accounts: claudeAccounts(), defaults: { claude: MAIN, codex: null, pi: null } });
+  const member = { accountId: HELLO, identity: null, email: null, seen: {} };
+  /** A task whose first tab, `root`, handed off to `tab` and may have sent it its prompt. */
+  const handedOff = () => ({
+    root: { activeAgentId: "tab", members: { root: member }, pending: { agentId: "tab", messageId: "handoff-1", seen: {}, stage: "sending" as const } },
+  });
+
+  /** Runs `test` with the clock stopped; `after(ms)` moves it to `ms` past where it started. */
+  async function onClock(test: (after: (ms: number) => void) => Promise<void>): Promise<void> {
+    const start = Date.parse("2026-12-01T00:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(start);
+    try {
+      await test((ms) => vi.setSystemTime(start + ms));
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("keep their records when pruning lists only open agents, and a deleted one's go", async () => {
+    const { service, store, paseo, asked } = await setUp({ ...accounts(), bindings: bound("open", "archived", "deleted") }, [
+      live("open"),
+      archived("archived"),
+    ]);
+    await prune(service, paseo);
+    expect(asked.archivedLists).toBe(0);
+    expect(asked.lookups).toEqual(["archived", "deleted"]);
+    expect(Object.keys((await store.read()).bindings).sort()).toEqual(["archived", "open"]);
+  });
+
+  it("aren't looked up again by every pruning pass, only a day later", async () => {
+    await onClock(async (after) => {
+      const { service, paseo, asked } = await setUp({ ...accounts(), bindings: bound("archived") }, [archived("archived")]);
+      await prune(service, paseo);
+      after(TEN_MINUTES);
+      await prune(service, paseo);
+      after(DAY - TEN_MINUTES);
+      await prune(service, paseo);
+      expect(asked.lookups).toEqual(["archived"]);
+      after(DAY);
+      await prune(service, paseo);
+      expect(asked.lookups).toEqual(["archived", "archived"]);
+      // One page of open agents a pass, however many archived ones the host keeps.
+      expect(asked.lists).toBe(4);
+      expect(asked.archivedLists).toBe(0);
+    });
+  });
+
+  it("are looked up afresh after they've been open again, so one deleted since goes", async () => {
+    await onClock(async (after) => {
+      const agents = [archived("restored")];
+      const { service, store, paseo, asked } = await setUp({ ...accounts(), bindings: bound("restored") }, agents);
+      await prune(service, paseo);
+      Object.assign(agents[0]!, { status: "idle", archivedAt: null });
+      after(TEN_MINUTES);
+      await prune(service, paseo);
+      expect(asked.lookups).toEqual(["restored"]);
+      agents.splice(0);
+      after(2 * TEN_MINUTES);
+      await prune(service, paseo);
+      expect(asked.lookups).toEqual(["restored", "restored"]);
+      expect((await store.read()).bindings).toEqual({});
+    });
+  });
+
+  it("are looked up at most a page's worth a pass, the rest in the passes after", async () => {
+    await onClock(async (after) => {
+      const ids = Array.from({ length: 250 }, (_, index) => `archived-${index}`);
+      const { service, store, paseo, asked } = await setUp({ ...accounts(), bindings: bound(...ids) }, ids.map(archived));
+      await prune(service, paseo);
+      expect(asked.lookups).toHaveLength(200);
+      after(TEN_MINUTES);
+      await prune(service, paseo);
+      expect([...asked.lookups].sort()).toEqual([...ids].sort());
+      after(2 * TEN_MINUTES);
+      await prune(service, paseo);
+      expect(asked.lookups).toHaveLength(250);
+      expect(Object.keys((await store.read()).bindings)).toHaveLength(250);
+    });
+  });
+
+  it("wait for a later pass once Paseo can't say about one, which then waits behind the rest", async () => {
+    await onClock(async (after) => {
+      const { service, store, paseo, asked } = await setUp(
+        { ...accounts(), bindings: bound("unsure", "deleted", "archived") },
+        [archived("unsure"), archived("archived")],
+        { lookupFails: ["unsure"] },
+      );
+      await prune(service, paseo);
+      expect(asked.lookups).toEqual(["unsure"]);
+      expect(Object.keys((await store.read()).bindings).sort()).toEqual(["archived", "deleted", "unsure"]);
+      after(TEN_MINUTES);
+      await prune(service, paseo);
+      expect(asked.lookups).toEqual(["unsure", "deleted", "archived", "unsure"]);
+      expect(Object.keys((await store.read()).bindings).sort()).toEqual(["archived", "unsure"]);
+    });
+  });
+
+  it("keep a finished task on record while its hand-off may have reached one, until that one is deleted", async () => {
+    await onClock(async (after) => {
+      const agents = [archived("root"), archived("tab")];
+      const { service, store, paseo } = await setUp({ ...accounts(), continuations: handedOff() }, agents);
+      await prune(service, paseo);
+      expect(Object.keys((await store.read()).continuations)).toEqual(["root"]);
+      agents.splice(1);
+      after(DAY);
+      await prune(service, paseo);
+      expect((await store.read()).continuations).toEqual({});
+    });
+  });
+
+  it.each<[string, Options]>([
+    ["is in a background workspace", { unlisted: [live("tab")] }],
+    ["can't be looked up just now", { lookupFails: ["tab"] }],
+  ])("keep a finished task on record while the tab its hand-off may have reached %s", async (_, options) => {
+    const { service, store, paseo } = await setUp({ ...accounts(), continuations: handedOff() }, [archived("root")], options);
+    await prune(service, paseo);
+    expect(Object.keys((await store.read()).continuations)).toEqual(["root"]);
+  });
+
+  it.each<[string, (service: Service, store: StateStore) => Promise<unknown>]>([
+    // Never settles, like a hand-off still under way.
+    ["a switch starts on one of its tabs", async (service) => void switching(service).set("root", new Promise<void>(() => undefined))],
+    ["a hand-off adds a tab to it", (_, store) => store.update((draft) => void (draft.continuations.root!.members.next = member))],
+  ])("keep a finished task on record when, while Paseo is being asked, %s", async (_, change) => {
+    let during: (() => Promise<unknown>) | undefined;
+    const { service, store, paseo } = await setUp(
+      { ...accounts(), bindings: bound("root"), continuations: { root: { activeAgentId: "root", members: { root: member } } } },
+      [archived("root")],
+      { onLookup: async () => void (await during?.()) },
+    );
+    during = () => change(service, store);
+    try {
+      await prune(service, paseo);
+      expect(Object.keys((await store.read()).continuations)).toEqual(["root"]);
+    } finally {
+      switching(service).delete("root");
+    }
+  });
+
+  it("left from before ZeroSub started are asked about again at the next upkeep when Paseo can't say", async () => {
+    const lookupFails = ["archived"];
+    const { service, store, paseo, asked } = await setUp(
+      { ...accounts(), sessions: { archived: { accountId: HELLO, family: "claude", openedAt: EARLIER } } },
+      [archived("archived")],
+      { lookupFails },
+    );
+    const forget = () => (service as unknown as { forgetEndedSessions(paseo: unknown): Promise<void> }).forgetEndedSessions(paseo);
+    await forget();
+    expect((await store.read()).sessions.archived).toBeDefined();
+    lookupFails.splice(0);
+    await forget();
+    expect((await store.read()).sessions.archived).toBeUndefined();
+    await forget(); // Once a run.
+    expect(asked.lookups).toEqual(["archived", "archived"]);
+    expect(asked.archivedLists).toBe(0);
+  });
+
+  it("left from before ZeroSub started are left as they are once Paseo can't say about them a few times", async () => {
+    const { service, store, paseo, asked } = await setUp(
+      { ...accounts(), sessions: recorded("unsure", "deleted", "archived") },
+      [archived("unsure"), archived("archived")],
+      { lookupFails: ["unsure"] },
+    );
+    const forget = () => (service as unknown as { forgetEndedSessions(paseo: unknown): Promise<void> }).forgetEndedSessions(paseo);
+    for (let upkeep = 0; upkeep < 5; upkeep += 1) await forget();
+    // Asked about after the others once Paseo couldn't say, so they're answered; then given up on.
+    expect(asked.lookups).toEqual(["unsure", "deleted", "archived", "unsure", "deleted", "unsure", "deleted"]);
+    // One Paseo doesn't know is left for pruning, which forgets agents that are gone.
+    expect(Object.keys((await store.read()).sessions).sort()).toEqual(["deleted", "unsure"]);
   });
 });
 
