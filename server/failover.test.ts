@@ -1100,6 +1100,7 @@ describe("forking to the other provider", () => {
     ],
     codex: [
       { id: "auto", label: "Default Permissions", colorTier: "moderate" },
+      { id: "auto-review", label: "Auto-review", colorTier: "moderate" },
       { id: "full-access", label: "Full Access", colorTier: "dangerous" },
     ],
   };
@@ -1120,6 +1121,8 @@ describe("forking to the other provider", () => {
       catalogError?: string;
       /** OpenCode's modes. */
       opencodeModes?: Array<{ id: string; label: string; colorTier?: string }>;
+      /** Claude's modes, for a host that doesn't offer them all. */
+      claudeModes?: Array<{ id: string; label: string; colorTier?: string }>;
       /** No ChatGPT account is configured at all. */
       noChatGPT?: boolean;
       /** The source agent's status, for refusals the manual path checks before anything else. */
@@ -1200,6 +1203,7 @@ describe("forking to the other provider", () => {
     let sourceEpoch = "epoch-1";
     const modes: Record<string, Array<{ id: string; label: string; colorTier?: string }>> = {
       ...MODES,
+      claude: options.claudeModes ?? MODES.claude!,
       opencode: options.opencodeModes ?? [
         // Paseo's real OpenCode catalog.
         { id: "build", label: "Build", colorTier: "moderate" },
@@ -1378,10 +1382,10 @@ describe("forking to the other provider", () => {
     const KEY = "claude-key";
     /**
      * Every subscription out, paid fallback on: a ChatGPT agent's limit continues it on Claude, on Bedrock
-     * or, given `onto`, on a Claude key on Anthropic's own API.
+     * or, given `onto`, on a Claude key on Anthropic's own API. `modeId` is the ChatGPT agent's mode.
      */
-    async function forkOntoBedrock(by: "auto" | "user", onto: "bedrock" | "key" = "bedrock") {
-      const t = await setUpFork("full-access", [], {}, [], { prefs: { paidApiFallback: true }, sourceProvider: "codex" });
+    async function forkOntoBedrock(by: "auto" | "user", onto: "bedrock" | "key" = "bedrock", modeId = "full-access") {
+      const t = await setUpFork(modeId, [], {}, [], { prefs: { paidApiFallback: true }, sourceProvider: "codex" });
       const limit = { limitedUntil: inFuture(), limitKind: "window" as const, limitedAt: new Date().toISOString() };
       await t.store.update((draft) => {
         for (const entry of draft.accounts) Object.assign(entry, limit);
@@ -1464,6 +1468,76 @@ describe("forking to the other provider", () => {
       expect(summary.reopened).toEqual([]);
       expect((await t.store.read()).sessions[t.forkId]?.accountId).toBe(BEDROCK);
       expect((await t.service.view(t.paseo)).agents.find((route) => route.agentId === t.forkId)?.accountId).toBe(BEDROCK);
+    });
+
+    it("still continues an Auto-review agent there by itself, in Accept File Edits: Bedrock can't run Auto mode", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const t = await forkOntoBedrock("auto", "bedrock", "auto-review");
+      expect(t.created[0]?.config.modeId).toBe("acceptEdits");
+      expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", toFamily: "claude", to: "bedrock", continuedIn: { agentId: t.forkId } });
+    });
+
+    it("continues an Auto-review agent on a Claude key by itself in Auto mode, which Anthropic's API runs", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const t = await forkOntoBedrock("auto", "key", "auto-review");
+      expect(t.created[0]?.config.modeId).toBe("auto");
+    });
+  });
+
+  describe("a ChatGPT chat continued on Claude", () => {
+    /** A ChatGPT agent in `modeId` at its limit with every ChatGPT account out, continued on Claude by itself or by hand. */
+    async function forkFromChatGPT(modeId: string, by: "auto" | "user", options: Parameters<typeof setUpFork>[4] = {}) {
+      const t = await setUpFork(modeId, [], {}, [], { ...options, sourceProvider: "codex" });
+      await t.store.update((draft) => {
+        Object.assign(draft.accounts.find((entry) => entry.id === CODEX_MAIN)!, { limitedUntil: inFuture(), limitKind: "window", limitedAt: new Date().toISOString() });
+        draft.sessions[AGENT] = { accountId: CODEX_MAIN, family: "codex", openedAt: new Date().toISOString() };
+      });
+      if (by === "auto") {
+        await t.service.onTurnEnded(
+          { agent: { id: AGENT, provider: "codex" }, turnId: "t", outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never,
+          { paseo: t.paseo } as never,
+        );
+      } else {
+        await t.service.forkAgent(t.paseo, AGENT);
+      }
+      expect(t.created).toHaveLength(1);
+      expect(t.created[0]?.config.provider).toBe("claude/claude-opus-5-5");
+      expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", toFamily: "claude", to: "marketing", continuedIn: { agentId: t.created[0]?.agentId } });
+      return t.created[0]?.config.modeId;
+    }
+
+    // Paseo ranks Accept File Edits and Auto mode alike and lists Accept File Edits first, which asks
+    // before a command: an agent nobody was approving for would stop at its first one.
+    it("opens an automatic fork of an Auto-review agent in Auto mode, not Accept File Edits", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT("auto-review", "auto")).toBe("auto");
+    });
+
+    it("opens an automatic fork of a Full Access agent in Bypass, the same tier", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT("full-access", "auto")).toBe("bypassPermissions");
+    });
+
+    it("opens an automatic fork of a Full Access agent in Auto mode where Claude offers no Bypass", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const noBypass = MODES.claude!.filter((mode) => mode.id !== "bypassPermissions");
+      expect(await forkFromChatGPT("full-access", "auto", { claudeModes: noBypass })).toBe("auto");
+    });
+
+    it("keeps Accept File Edits for an agent that asked the user to approve (Default Permissions)", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT("auto", "auto")).toBe("acceptEdits");
+    });
+
+    it.each(["auto-review", "auto"])("keeps Accept File Edits for a fork asked for by hand (%s)", async (modeId) => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT(modeId, "user")).toBe("acceptEdits");
+    });
+
+    it("keeps Accept File Edits where Claude has no Auto mode", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const noAuto = MODES.claude!.filter((mode) => mode.id !== "auto");
+      expect(await forkFromChatGPT("auto-review", "auto", { claudeModes: noAuto })).toBe("acceptEdits");
     });
   });
 

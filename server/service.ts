@@ -2820,6 +2820,15 @@ export class Service {
       if (!subscription) return { skipped: autoModeSkipNote(account.label) };
       account = subscription;
     }
+    // Paseo ranks Claude's Accept File Edits and Auto mode alike and lists Accept File Edits first,
+    // but it asks before running a command, so an automatic fork of a ChatGPT agent nobody was
+    // approving for (see `CODEX_UNATTENDED_MODES`) would stop at the first one. Such a fork takes
+    // Auto mode, at that same tier and never a looser one; not on Bedrock, which can't run it. A fork
+    // asked for by hand keeps the first listed.
+    const forkModeId =
+      source === "auto" && other === "claude" && !isBedrockAccount(account) && CODEX_UNATTENDED_MODES.has(original.currentModeId ?? "")
+        ? (equivalentMode(sourceModes, original.currentModeId, targetModes, CLAUDE_AUTO_MODE) ?? modeId)
+        : modeId;
 
     // Every check that can refuse has passed, so the stale reservation goes now.
     if (reservation) {
@@ -2833,7 +2842,7 @@ export class Service {
       timeline,
       why: source === "auto" ? `every ${FAMILY_LABEL[family]} account reached its usage limit` : `the work was moved to ${name}`,
       previous: PROVIDER_NAME[family],
-      target: { provider, label: name, modeId },
+      target: { provider, label: name, modeId: forkModeId },
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: account.id,
       bind: async (newAgentId) => {
@@ -6651,6 +6660,13 @@ function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
 
 /** Claude's Auto mode, as Paseo names it: Paseo's default Claude mode, which Bedrock can't run. */
 const CLAUDE_AUTO_MODE = "auto";
+
+/**
+ * ChatGPT (Codex) modes that never wait for a person to approve anything, as Paseo names them:
+ * Auto-review (Paseo's default Codex mode) has Codex's auto-reviewer answer approval requests, and
+ * Full Access makes none. Default Permissions (`auto`) asks the user, so it isn't one.
+ */
+const CODEX_UNATTENDED_MODES: ReadonlySet<string> = new Set(["auto-review", "full-access"]);
 
 /** Whether a Claude agent runs in Auto mode. One whose mode isn't known counts too: Auto is Paseo's default. */
 function runsAutoMode(modeId: string | null | undefined): boolean {
