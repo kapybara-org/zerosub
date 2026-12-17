@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type {
   PluginBeforeRequests,
   PluginHookContext,
@@ -29,6 +30,7 @@ import {
   ANTHROPIC_API,
   isAzureAccount,
   isBedrockAccount,
+  onCodexApiKey,
   type AgentRoute,
   type ApiKeyKind,
   type Egress,
@@ -57,7 +59,8 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
-import { FamilyResolver } from "./families";
+import { normalizeAntigravityGatewayUrl } from "./antigravity";
+import { FamilyResolver, claudeCliFolderEnv, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
 import {
@@ -93,10 +96,11 @@ import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY, canUseCodexFast,
 import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
 import { claudePromptQuota } from "./claude-prompt-quota";
-import { PI_ACCOUNT_FILE, codexSessionsShared, prepareClaudeHome, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns, syncClaudePromptQuota } from "./homes";
+import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainHome, claudeMainSignedIn, claudeMainsOnDisk, forgetSyncs, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns, syncClaudePromptQuota } from "./homes";
 import { Mutex } from "./json-file";
 import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
+import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
@@ -104,7 +108,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -126,7 +130,7 @@ import {
 } from "./state";
 
 type PaseoApi = PluginHookContext["paseo"];
-type TurnEnded = PluginLifecycleEvents["agent.turn_ended"];
+type TurnEnded = Omit<PluginLifecycleEvents["agent.turn_ended"], "timeline"> & { timeline?: readonly AgentTimelineItem[] };
 
 const PROVIDER_NAME: Record<Family, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity" };
 /** How often to read usage: accounts in use, the defaults, and the rest. Adapters space reads further. */
@@ -156,8 +160,21 @@ const LOGIN_TTL_MS = 15 * 60_000;
 const LOGIN_GRACE_MS = 3_000;
 const REMOVED_WHILE_SIGNING_IN = "That account was removed while you were signing in, so it wasn't added back.";
 const PRUNE_MS = 10 * 60_000;
+/** The most agents one pruning pass looks up by ID, as many as a page of Paseo's list holds; the rest wait for a later pass. */
+const PRUNE_LOOKUPS = 200;
+/**
+ * An agent Paseo has but doesn't list as open (archived, or in a background workspace) isn't looked
+ * up again for this long, unless it's listed in between: a host can keep tens of thousands of
+ * archived agents, and seldom deletes one.
+ */
+const PRUNE_RECHECK_MS = 24 * 60 * 60_000;
 /** Cleanup passes a home's sign-out (or sign-in check) may fail in before it's given up on. */
 const CLEANUP_TRIES = 3;
+/**
+ * How many upkeeps Paseo may fail to say what became of an agent before the record of its session from
+ * an earlier run is left as it is (see `forgetEndedSessions`).
+ */
+const ENDED_TRIES = 3;
 /** After a reset, limit notices from turns that were already running are stale. */
 const RESET_GRACE_MS = 5 * 60_000;
 const AGENT_LIST_MS = 3_000;
@@ -216,6 +233,7 @@ const DEFAULT_PREFERENCES: Preferences = {
   moveAgentsOnDefaultChange: true,
   balanceNewAgents: false,
   shareMcpSignIns: false,
+  routeClaudeConfigDirs: false,
   showComposerPill: true,
   keepComposerPill: true,
   autoRedeem: false,
@@ -240,6 +258,8 @@ interface LoginSession {
   finishedAt: number | null;
   /** The account is being written to the registry: its home is in use for as long as that takes. */
   saving: boolean;
+  /** Signing the account in in its home in this config folder of an entry's own (see `startLogin`). */
+  scope?: string;
 }
 
 /** A move of an account's home under way; once `committed`, the account uses `to`. */
@@ -311,6 +331,11 @@ const uncertainDetail = (title: string, messageId: string): string =>
   `The last handoff to “${title}” couldn't be confirmed (transfer ${messageId}). Open that chat before retrying; ZeroSub won't send it a second copy. To continue in a new chat instead, archive that one.`;
 const alreadyContinued = (title: string): string =>
   `This agent was already continued in “${title}”. Nothing was started; carry on in that chat.`;
+/** An agent as a message lists it: by its title (or as an untitled one) and its full ID. */
+const agentLine = (agent: Pick<AgentInfo, "id" | "title">): string => {
+  const title = agent.title?.replace(/\s+/g, " ").trim();
+  return `• ${title ? `“${title}”` : "Untitled agent"} (${agent.id})`;
+};
 const MOVED_REFUSAL = "The existing OpenCode continuation moved, is working or is waiting for permission. Check that chat before retrying.";
 const MODE_REFUSAL =
   "This agent's mode changed since the OpenCode continuation was set up. Nothing was sent; check both chats before retrying.";
@@ -370,7 +395,7 @@ interface Opening {
   session?: LiveSession;
   /** A Codex thread's pin it wrote, and the one that pin replaced. */
   pin?: { wrote: Binding; replaced: Binding | undefined };
-  /** Routing left the session alone: its family isn't available here (see `route`). */
+  /** Routing left the session alone: its family isn't available here, or no account is signed in in its entry's own config folder (see `route`). */
   unavailable?: boolean;
 }
 type Problem = { kind: "limit"; hit: LimitHit } | { kind: "signed_out" };
@@ -576,6 +601,13 @@ export class Service {
   private readonly identityCheckedAt = new Map<string, number>();
   private readonly availability = new Map<Family, { ok: boolean; detail: string | null; at: number }>();
   private readonly logins = new Map<string, LoginSession>();
+  /**
+   * By config folder of a provider entry's own (see `claudeMainOf`): the subscription accounts not
+   * signed in in their home there, which routing takes as signed out for that entry's agents only.
+   */
+  private readonly scopeSignedOut = new Map<string, Set<string>>();
+  /** The config folder of its own each agent's provider entry runs Claude in, as its session last opened. */
+  private readonly agentMains = new Map<string, string>();
   private readonly loginLocks: Record<Family, Mutex> = { claude: new Mutex(), codex: new Mutex(), pi: new Mutex(), grok: new Mutex(), cursor: new Mutex(), antigravity: new Mutex() };
   /** Homes of API accounts being set up, which cleanup must leave alone. */
   private readonly creatingHomes = new Set<string>();
@@ -671,6 +703,11 @@ export class Service {
   private readonly agentModels = new Map<string, string | null>();
   private openCodeCache: { at: number; available: boolean } | null = null;
   private lastPrune = 0;
+  /**
+   * When pruning last asked Paseo about each agent with a record that it doesn't list as open, and
+   * whether Paseo said it still has it (`false`: it couldn't say). See `unlistedGone`.
+   */
+  private readonly lookedUp = new Map<string, { at: number; found: boolean }>();
   private cleaning: Promise<void> | null = null;
   /** Failed cleanup attempts this run, by home. */
   private readonly cleanupFailures = new Map<string, number>();
@@ -683,6 +720,8 @@ export class Service {
   private readonly startedAt = Date.now();
   /** Whether records of sessions that ended while ZeroSub was off are forgotten yet (once a run). */
   private endedForgotten = false;
+  /** How many upkeeps Paseo failed to say what became of each agent in (see `forgetEndedSessions`). */
+  private readonly endedUnanswered = new Map<string, number>();
 
   private readonly adapters: Record<Family, FamilyAdapter>;
 
@@ -709,6 +748,7 @@ export class Service {
     const routingChanged = prefs.autoSwitch !== this.prefs.autoSwitch || prefs.paidApiFallback !== this.prefs.paidApiFallback;
     this.prefs = prefs;
     setShareMcpSignIns(prefs.shareMcpSignIns);
+    setClaudeMains(prefs.routeClaudeConfigDirs);
     // Whether limited accounts are skipped, and paid API accounts may stand in, decides where agents
     // belong: move them now, not at the next upkeep.
     if (routingChanged && this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
@@ -770,13 +810,16 @@ export class Service {
     await this.store.update((draft) => {
       let main = findAccount(draft, MAIN_ACCOUNT_ID[family]);
       if (!main) {
+        // Antigravity can run on a gateway or on an isolated login. Leave the CLI out of its
+        // account list while a probe finds it signed out; a check that failed proves nothing.
+        if (family === "antigravity" && identity && !identity.signedIn) return;
         main = newAccount({ id: MAIN_ACCOUNT_ID[family], family, kind: "main", home: null });
         main.signedIn = false;
         // Kept until a sign-in names it: Pi's never does.
         main.label = `${FAMILY_LABEL[family]} (CLI login)`;
         draft.accounts.unshift(main);
       }
-      if (identity) handedOver = applyIdentity(main, identity, draft);
+      if (identity) handedOver = this.updateAccountIdentity(draft, main, identity);
       if (!main.label) main.label = `${FAMILY_LABEL[family]} (CLI login)`;
     });
     if (handedOver) this.forgetReading(MAIN_ACCOUNT_ID[family]);
@@ -796,6 +839,10 @@ export class Service {
     // sync further down would make the old one again.
     if (this.hasRecordedMoves(await this.store.read())) await this.finishRecordedMoves();
     const state = await this.store.read();
+    if (!mainAccount(state, "antigravity") && this.availability.get("antigravity")?.ok &&
+        now - (this.identityCheckedAt.get(MAIN_ACCOUNT_ID.antigravity) ?? 0) > IDENTITY_MS) {
+      void this.ensureFamily("antigravity").catch(() => undefined);
+    }
     for (const account of state.accounts) {
       // One still on record (both folders there, say) waits: its folder isn't settled.
       if (state.moves[account.id]) continue;
@@ -825,6 +872,7 @@ export class Service {
         await this.publishClaudePromptQuota(account);
       }
     }
+    await this.syncClaudeMainHomes().catch((error: unknown) => log("could not refresh Claude homes in other config folders", error));
     await this.placeHomes().catch((error: unknown) => log("moving accounts' homes failed", error));
     await this.refreshLaunchers().catch((error: unknown) => log("could not write the shell launchers", error));
     if (this.paseo) {
@@ -833,6 +881,155 @@ export class Service {
       void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
       await this.cleanUpHomes(this.paseo);
     }
+  }
+
+  /**
+   * Keeps each Claude account's homes in other config folders (see `prepareClaudeMainHome`) in step
+   * and reads which are signed in. Only homes already made: one is made when an agent first runs
+   * there. A removed account's go once no session runs on it, and so do a folder's once no entry uses
+   * it (see `pruneClaudeMainHomes`).
+   */
+  private async syncClaudeMainHomes(): Promise<void> {
+    const state = await this.store.read();
+    this.noteAccountHomes(state);
+    const claude = state.accounts.filter((account) => account.family === "claude");
+    // Folders no entry uses any more only go once the config has been read with the preference on:
+    // turned off, or before the config is first read, every home and its sign-in stays.
+    const configured = claudeMainDirs();
+    // A removed account's homes stay while a session still runs on it, as its own home does (see
+    // `cleanUpHome`): its turn finishes before it's moved, and signing out there would cut that short.
+    const running = Object.values(state.sessions).filter((session) => session.family === "claude").map((session) => session.accountId);
+    await pruneClaudeMainHomes(
+      new Set([...claude.map((account) => account.id), ...running]),
+      this.prefs.routeClaudeConfigDirs && configured ? new Set(configured) : undefined,
+      (home) => this.adapters.claude.logout(home),
+    );
+    // Turned off, no agent runs in them: they're kept as they are. A folder that's gone (the user
+    // deleted it) isn't made again by refreshing its homes.
+    if (!this.prefs.routeClaudeConfigDirs) return;
+    for (const main of await claudeMainsOnDisk()) {
+      if (!(await stat(main).catch(() => null))?.isDirectory()) continue;
+      for (const account of claude) {
+        if (this.moving.has(account.id) || !(await hasClaudeMainHome(main, account.id))) continue;
+        await this.prepareMainHome(main, account, this.homeNow(account)).catch((error: unknown) =>
+          log(`could not refresh the home of ${account.label} in ${main}`, error),
+        );
+      }
+      await this.checkScopeSignIns(main, state);
+    }
+  }
+
+  /** Tells `FamilyResolver` which folders are accounts' homes, so none is taken for a config folder of an entry's own. */
+  private noteAccountHomes(state: StoredState): void {
+    const homes: string[] = [];
+    for (const account of state.accounts) {
+      if (account.home) homes.push(account.home);
+      const now = this.homeNow(account);
+      if (now) homes.push(now);
+    }
+    for (const move of Object.values(state.moves)) homes.push(move.from, move.to);
+    setAccountHomes(homes);
+  }
+
+  /**
+   * Reads which subscription accounts aren't signed in in their home in `main`, as themselves (see
+   * `scopeSignedOut`, `claudeMainSignedIn`). An API or AWS Bedrock account needs no sign-in there, but
+   * an API account whose key would cross a proxy there as plain http:// is out too (see `folderClearText`).
+   */
+  private async checkScopeSignIns(main: string, state: StoredState): Promise<Set<string>> {
+    const out = new Set<string>();
+    for (const account of state.accounts) {
+      if (account.family !== "claude") continue;
+      if (account.auth === "api" ? await this.folderClearText(main, account) : !(await claudeMainSignedIn(main, account.id, account.identity))) out.add(account.id);
+    }
+    this.scopeSignedOut.set(main, out);
+    return out;
+  }
+
+  /**
+   * The proxy an API account's key would cross as plain http:// in `main`, read from its home there
+   * (made from `main`'s settings, whose env may carry a proxy) or, before it has one, from `main`'s
+   * own settings, also under the env of each entry that runs Claude there (see `claudeMainEnvs`);
+   * null when none would. A proxy of the account's own is the user's to trust, as when it was added
+   * (see `refuseClearText`).
+   */
+  private async folderClearText(main: string, account: StoredAccount): Promise<string | null> {
+    const adapter = this.adapters.claude;
+    const home = this.homeNow(account);
+    if (!home || account.auth !== "api" || isBedrockAccount(account) || !adapter.clearTextProxy) return null;
+    const api = await adapter.api?.(home).catch(() => null);
+    if (!api || !plainHttp(api.baseUrl) || (await adapter.proxyState?.(home).catch(() => null))?.own) return null;
+    const there = (await hasClaudeMainHome(main, account.id)) ? claudeMainHome(main, account.id) : main;
+    for (const entryEnv of [{}, ...claudeMainEnvs(main)]) {
+      const through = await adapter.clearTextProxy(there, api.baseUrl, undefined, entryEnv);
+      if (through) return through;
+    }
+    return null;
+  }
+
+  /**
+   * As `folderClearText`, for a session of `provider` opening on `home`, the account's own home, when
+   * the config folder of its own `provider` is routed for is the CLI's (see `claudeCliFolderEnv`):
+   * Paseo starts it with that entry's env, whose proxy would carry the key too. While the home is being
+   * moved its key can't be read, and a session opening on it makes the move give way, folder and key
+   * coming back, so an API account isn't opened there then.
+   */
+  private async cliFolderClearText(provider: string, account: StoredAccount, home: string | null): Promise<string | null> {
+    const adapter = this.adapters.claude;
+    const entryEnv = claudeCliFolderEnv(provider);
+    if (!entryEnv || !home || account.auth !== "api" || isBedrockAccount(account) || !adapter.clearTextProxy) return null;
+    if (this.moving.has(account.id) || (await this.store.read()).moves[account.id] !== undefined) {
+      throw new Error(`${account.label}'s folder is being moved. Try again once that's done (its card says when).`);
+    }
+    const api = await adapter.api?.(home).catch(() => null);
+    if (!api || !plainHttp(api.baseUrl) || (await adapter.proxyState?.(home).catch(() => null))?.own) return null;
+    return adapter.clearTextProxy(home, api.baseUrl, undefined, entryEnv);
+  }
+
+  /**
+   * Whether no subscription account is signed in in its home in `main`, a config folder of an entry's
+   * own (see `scopeSignedOut`): that entry's agents then run on whatever the folder itself is signed
+   * in to, which paid fallback doesn't take them off. A paid account the user chose still takes them.
+   */
+  private noneSignedIn(state: StoredState, main: string | null | undefined): boolean {
+    const out = main ? this.scopeSignedOut.get(main) : undefined;
+    return !!out && state.accounts.every((account) => account.family !== "claude" || account.auth === "api" || out.has(account.id));
+  }
+
+  /**
+   * `state` as routing sees it for an agent of an entry with a config folder of its own: an account
+   * not signed in in that folder reads as signed out, for this agent only.
+   */
+  private scopedState(state: StoredState, main: string | null | undefined): StoredState {
+    const out = main ? this.scopeSignedOut.get(main) : undefined;
+    if (!out || out.size === 0) return state;
+    return { ...state, accounts: state.accounts.map((account) => (out.has(account.id) ? { ...account, signedIn: false } : account)) };
+  }
+
+  /** `state` as every choice for this agent sees it (see `scopedState`). */
+  private agentState(state: StoredState, agentId: string): StoredState {
+    return this.scopedState(state, this.agentMains.get(agentId));
+  }
+
+  /**
+   * Notes the config folder of its own an agent's entry runs Claude in (see `agentMains`) for one
+   * whose session hasn't opened since the entry was routed (it opened before the preference was on),
+   * so it's judged by the sign-ins there too.
+   */
+  private async noteAgentMain(agent: { id: string; provider: string }, family: Family, state: StoredState): Promise<void> {
+    const main = family === "claude" && !this.agentMains.has(agent.id) ? claudeMainOf(agent.provider) : null;
+    if (!main) return;
+    this.agentMains.set(agent.id, main);
+    if (!this.scopeSignedOut.has(main)) await this.checkScopeSignIns(main, state);
+  }
+
+  /**
+   * Whether an agent runs on its config folder's own sign-in, which no account stands for: one of an
+   * entry with a config folder of its own (see `agentMains`) with no session on record, as it opened
+   * while no account was signed in there, or before the preference was on (see `unrecordedOn`).
+   */
+  private onFolderLogin(state: StoredState, agentId: string): boolean {
+    return this.agentMains.has(agentId) && !state.sessions[agentId];
   }
 
   private async refreshIdentity(accountId: string, livePlan = false): Promise<void> {
@@ -856,9 +1053,32 @@ export class Service {
     let handedOver = false;
     await this.store.update((draft) => {
       const target = findAccount(draft, accountId);
-      if (target) handedOver = applyIdentity(target, identity, draft);
+      if (target) handedOver = this.updateAccountIdentity(draft, target, identity);
     });
     if (handedOver) this.forgetReading(accountId);
+  }
+
+  private updateAccountIdentity(state: StoredState, account: StoredAccount, identity: Identity): boolean {
+    const handedOver = applyIdentity(account, identity, state);
+    if (account.family !== "antigravity" || account.auth !== "subscription") return handedOver;
+
+    for (const paused of accountsOf(state, "antigravity")) {
+      if (!paused.pausedFor || (paused.id !== account.id && paused.pausedFor !== account.id)) continue;
+      const preferred = findAccount(state, paused.pausedFor);
+      if (preferred?.signedIn && (!preferred.identity || !paused.identity || canPairSubscription("antigravity", preferred, paused))) continue;
+      delete paused.pausedFor;
+      paused.disabled = false;
+    }
+
+    const cli = mainAccount(state, "antigravity");
+    if (!cli?.signedIn || cli.disabled) return handedOver;
+    const peer = subscriptionLoginPeer(state, cli);
+    if (!peer?.signedIn || peer.disabled) return handedOver;
+    const next = state.nextAgent.antigravity;
+    if (next && Date.parse(next.until) > Date.now() && (next.accountId === cli.id || next.accountId === peer.id)) return handedOver;
+    if (state.defaults.antigravity === cli.id) preferSubscriptionLogin(state, cli, peer, this.adapters.antigravity.portable);
+    else preferSubscriptionLogin(state, peer, cli, this.adapters.antigravity.portable);
+    return handedOver;
   }
 
   /** The CLI login now belongs to someone else, so the last reading, its refresh timing and a reset just spent were the previous person's. */
@@ -876,71 +1096,125 @@ export class Service {
   /**
    * Forgets records from before this run of sessions that have ended since: an agent that closed
    * while ZeroSub was off sent no `agent.closed`, and opened again while ZeroSub is off it runs on
-   * the CLI login. Once a run, when Paseo lists every agent. One that closed and opened again while
-   * ZeroSub was off looks like one that stayed open, so its record stays until its session next opens.
+   * the CLI login. Once a run, once Paseo has said what became of each. Only open agents are listed,
+   * and the others with a record looked up: listing archived agents too would page through every
+   * agent the host has ever had. One that closed and opened again while ZeroSub was off looks like
+   * one that stayed open, so its record stays until its session next opens.
    */
   private async forgetEndedSessions(paseo: PaseoApi): Promise<void> {
     if (this.endedForgotten) return;
-    const { agents, complete } = await listAgents(paseo, true);
-    if (!complete) return;
-    const ended = new Set(agents.filter((agent) => agent.archived || agent.status === "closed").map((agent) => agent.id));
     // Every session routing opens this run is recorded afresh, so only older records can be stale.
-    const stale = ([agentId, session]: [string, LiveSession]) => ended.has(agentId) && Date.parse(session.openedAt) < this.startedAt;
-    if (Object.entries((await this.store.read()).sessions).some(stale)) {
-      await this.store.update((draft) => {
-        for (const entry of Object.entries(draft.sessions)) if (stale(entry)) delete draft.sessions[entry[0]];
-      });
+    const older = (session: LiveSession) => Date.parse(session.openedAt) < this.startedAt;
+    const tries = (agentId: string) => this.endedUnanswered.get(agentId) ?? 0;
+    // One Paseo couldn't say about is asked about after the rest, and left as it is after ENDED_TRIES.
+    const recorded = Object.entries((await this.store.read()).sessions)
+      .filter(([agentId, session]) => older(session) && tries(agentId) < ENDED_TRIES)
+      .map(([agentId]) => agentId)
+      .sort((left, right) => tries(left) - tries(right));
+    let answered = true;
+    if (recorded.length > 0) {
+      const open = new Map((await listAgents(paseo, false)).agents.map((agent) => [agent.id, agent]));
+      const ended = new Set<string>();
+      for (const agentId of recorded) {
+        const agent = open.get(agentId) ?? (await findAgent(paseo, agentId));
+        // Paseo isn't answering: the rest are asked about at the next upkeep.
+        if (agent === undefined) {
+          this.endedUnanswered.set(agentId, tries(agentId) + 1);
+          answered = false;
+          break;
+        }
+        if (agent && (agent.archived || agent.status === "closed")) ended.add(agentId);
+      }
+      if (ended.size > 0) {
+        await this.store.update((draft) => {
+          for (const [agentId, session] of Object.entries(draft.sessions)) if (ended.has(agentId) && older(session)) delete draft.sessions[agentId];
+        });
+      }
     }
-    this.endedForgotten = true;
+    if (answered) this.endedForgotten = true;
   }
 
-  /** Forget bindings and sessions of agents that no longer exist (including Paseo's internal helpers). */
+  /**
+   * Forget bindings and sessions of agents that no longer exist (including Paseo's internal helpers),
+   * and tasks none of whose tabs is open any more.
+   */
   private async prune(paseo: PaseoApi): Promise<void> {
     const now = Date.now();
     if (now - this.lastPrune < PRUNE_MS) return;
     this.lastPrune = now;
-    const { agents, complete } = await listAgents(paseo, true);
-    if (!complete) return; // Can't tell "gone" from "not listed".
-    const known = new Set(agents.map((agent) => agent.id));
+    // Only open agents are listed: with archived ones too, the list is every agent the host has ever
+    // had, and paging through tens of thousands of them kept Paseo busy for a minute each pass.
+    const { agents, complete } = await listAgents(paseo, false);
+    if (!complete) return; // Can't tell "not open" from "not listed".
+    const listed = new Set(agents.map((agent) => agent.id));
+    const active = new Set(agents.filter((agent) => !agent.archived).map((agent) => agent.id));
     const state = await this.store.read();
     const old = (at: string) => now - (Date.parse(at) || 0) > PRUNE_MS;
-    // Paseo's list leaves out agents in background workspaces, which still run and open sessions, so
-    // one missing from it is looked up: only one Paseo doesn't know, or one of its hidden helpers, is
-    // gone. One it can't say about now stays for a later pass.
+    // A task none of whose tabs is open or switching is over. A hand-off that may have sent its prompt
+    // stays on record while its tab could come back. A failed creation sent nothing, so it doesn't keep
+    // the task's record alive.
+    const over = (chain: ContinuationChain) => Object.keys(chain.members).every((id) => !active.has(id) && !this.switching.has(id));
+    const sentTo = (chain: ContinuationChain) => (chain.pending?.stage === "sending" ? chain.pending.agentId : undefined);
+    const finished = Object.entries(state.continuations).filter(([, chain]) => over(chain));
+    // An agent that isn't listed is archived, gone, or in a background workspace (which Paseo's list
+    // leaves out, though it still runs and opens sessions), so one with a record is looked up: only
+    // one Paseo doesn't know, or one of its hidden helpers, is gone.
     const unlisted = new Set(
       [
-        ...Object.entries(state.sessions).map(([id, session]) => [id, session.openedAt] as const),
-        ...Object.entries(state.bindings).map(([id, binding]) => [id, binding.at] as const),
-      ]
-        .filter(([id, at]) => !known.has(id) && old(at))
-        .map(([id]) => id),
+        ...Object.entries(state.sessions).filter(([, session]) => old(session.openedAt)).map(([id]) => id),
+        ...Object.entries(state.bindings).filter(([, binding]) => old(binding.at)).map(([id]) => id),
+        ...finished.flatMap(([, chain]) => sentTo(chain) ?? []),
+      ].filter((id) => !listed.has(id)),
     );
-    const gone = new Set<string>();
-    for (const id of unlisted) {
-      const agent = await paseo.agents
-        .ref(id)
-        .refresh()
-        .then((result) => result?.agent ?? null)
-        // Paseo 0.9 and 0.10 answer an ID they don't know (their own helpers' included) with an error
-        // rather than no agent. Any other error means no answer yet.
-        .catch((error: unknown) => (/Agent not found/.test(describe(error)) ? null : undefined));
-      if (agent === null || (agent && (agent as { internal?: boolean }).internal)) gone.add(id);
-    }
+    const gone = await this.unlistedGone(paseo, unlisted, now);
     const staleSessions = Object.entries(state.sessions).filter(([id, session]) => gone.has(id) && old(session.openedAt));
     const staleBindings = Object.entries(state.bindings).filter(([id, binding]) => gone.has(id) && old(binding.at));
-    const active = new Set(agents.filter((agent) => !agent.archived).map((agent) => agent.id));
-    // A hand-off that may have sent its prompt stays on record while its tab could come back. A
-    // failed creation sent nothing, so it doesn't keep the task's record alive.
-    const unsettled = (pending: ContinuationChain["pending"]) => pending?.stage === "sending" && known.has(pending.agentId);
-    const staleChains = Object.entries(state.continuations).filter(([, chain]) =>
-      !unsettled(chain.pending) && Object.keys(chain.members).every((id) => !active.has(id) && !this.switching.has(id)),
-    );
+    // An archived agent's folder is dropped when it's archived (see `onAgentArchived`).
+    for (const id of this.agentMains.keys()) if (gone.has(id)) this.agentMains.delete(id);
+    const staleChains = finished.filter(([, chain]) => {
+      const tab = sentTo(chain);
+      // Asked again: a switch may have started on one of its tabs while Paseo was being asked.
+      return over(chain) && (tab === undefined || gone.has(tab));
+    });
     if (staleSessions.length === 0 && staleBindings.length === 0 && staleChains.length === 0) return;
     await this.store.update((draft) => {
       for (const [id] of staleSessions) delete draft.sessions[id];
       for (const [id] of staleBindings) delete draft.bindings[id];
-      for (const [id] of staleChains) delete draft.continuations[id];
+      // A task a hand-off has changed since (a tab added, a prompt on its way) stays for a later pass.
+      for (const [id, chain] of staleChains) if (isDeepStrictEqual(draft.continuations[id], chain)) delete draft.continuations[id];
     });
+  }
+
+  /**
+   * The agents among these, none of them listed as open, that Paseo says are gone. One it still has
+   * isn't asked about again for PRUNE_RECHECK_MS, and a pass asks about at most PRUNE_LOOKUPS: ones
+   * never asked about first, then those asked about longest ago. A pass stops at the first one Paseo
+   * can't say about, rather than keep a daemon that isn't answering busy; that one waits behind the
+   * others next time.
+   */
+  private async unlistedGone(paseo: PaseoApi, unlisted: ReadonlySet<string>, now: number): Promise<Set<string>> {
+    // One listed since (unarchived, say) is asked about afresh once it leaves the list again.
+    for (const id of this.lookedUp.keys()) if (!unlisted.has(id)) this.lookedUp.delete(id);
+    const askedAt = (id: string) => this.lookedUp.get(id)?.at ?? 0;
+    const due = [...unlisted]
+      .filter((id) => {
+        const last = this.lookedUp.get(id);
+        return !last?.found || now - last.at >= PRUNE_RECHECK_MS;
+      })
+      .sort((left, right) => askedAt(left) - askedAt(right))
+      .slice(0, PRUNE_LOOKUPS);
+    const gone = new Set<string>();
+    for (const id of due) {
+      const agent = await findAgent(paseo, id);
+      if (agent === null) {
+        gone.add(id);
+        this.lookedUp.delete(id);
+        continue;
+      }
+      this.lookedUp.set(id, { at: now, found: agent !== undefined });
+      if (agent === undefined) break;
+    }
+    return gone;
   }
 
   /**
@@ -1426,12 +1700,13 @@ export class Service {
     this.usageHistory.set(accountId, list);
   }
 
-  /** One log line per balanced placement: every candidate's pace scores and recent 5-hour readings. */
+  /** One log line per balanced placement: every candidate's pace scores (and a Claude account's weekly room) and recent 5-hour readings. */
   private logPlacement(state: StoredState, family: Family, agentId: string, chosen: StoredAccount, now: number, why: string): void {
     const parts = accountsOf(state, family).filter((account) => canStandIn(account, now, null, this.usage.get(account.id))).map((account) => {
       const pace = paceScore(this.usage.get(account.id), this.pendingOn(account.id, now), now);
       const seen = (this.usageHistory.get(account.id) ?? []).slice(-4).map((entry) => entry.fiveHour ?? "?").join("/") || "none";
-      return `${account.label} 5h ${pace.fiveHour.toFixed(1)} wk ${pace.weekly.toFixed(1)} score ${pace.score.toFixed(1)} gated ${pace.gated ? "yes" : "no"} pending ${this.pendingOn(account.id, now)} seen 5h ${seen}`;
+      const room = family === "claude" ? weeklyRoomScore(this.usage.get(account.id), this.pendingOn(account.id, now), now) : null;
+      return `${account.label} 5h ${pace.fiveHour.toFixed(1)} wk ${pace.weekly.toFixed(1)} score ${pace.score.toFixed(1)} gated ${pace.gated ? "yes" : "no"} pending ${this.pendingOn(account.id, now)} seen 5h ${seen}${family === "claude" ? ` week room ${room === null ? "?" : room.toFixed(2)}` : ""}`;
     });
     console.log(`[ZeroSub] placed ${agentId} on ${chosen.label} (${why}): ${parts.join("; ")}`);
   }
@@ -1459,6 +1734,7 @@ export class Service {
     abandoned?: AbortSignal,
   ): Promise<PluginSessionOpenRequest | undefined> {
     this.attach(context.paseo);
+    this.noteAccountHomes(await this.store.read());
     const family = (await this.families.resolve(context.paseo))[request.provider];
     if (!family) return undefined;
     // A family known not to work here (Cursor off Linux, with a registry made on Linux, say) gives an
@@ -1478,7 +1754,16 @@ export class Service {
     const reload = interactive ? this.reloads.get(request.agentId) : undefined;
     if (reload) reload.opens += 1;
     const ownReload = reload?.opens === 1;
-    const state = await this.store.read();
+    // An entry with a Claude config folder of its own runs each account from its home there, which
+    // has a sign-in of its own: an account not signed in there can't take this agent.
+    const main = family === "claude" ? claudeMainOf(request.provider) : null;
+    if (main) {
+      this.agentMains.set(request.agentId, main);
+      await this.checkScopeSignIns(main, await this.store.read());
+    } else {
+      this.agentMains.delete(request.agentId);
+    }
+    const state = this.scopedState(await this.store.read(), main);
     // Paseo's session_open says nothing of the model, so ask once; `routeFor` reads the same value.
     await withTimeout(this.modelOf(context.paseo, request.agentId), 3_000);
     const input: RouteInput = {
@@ -1488,7 +1773,7 @@ export class Service {
       now,
       autoSwitch: this.prefs.autoSwitch,
       balanceNewAgents: this.prefs.balanceNewAgents,
-      paidFallback: this.prefs.paidApiFallback,
+      paidFallback: this.prefs.paidApiFallback && !this.noneSignedIn(state, main),
       paidApi: this.prefs.paidApiFallback,
       autoRedeem: this.prefs.autoRedeem,
       portable: adapter.portable,
@@ -1512,7 +1797,14 @@ export class Service {
       }
     }
     if (!first) return undefined;
-    if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, "new agent");
+    if (main && !first.account.signedIn) {
+      // Every account is out for this entry: its agent runs on whatever its folder is signed in to,
+      // which no account stands for, so the account recorded for its last session goes (see `openedUnavailable`).
+      if (opening) opening.unavailable = true;
+      console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: no account is signed in in ${shownPath(main)}`);
+      return undefined;
+    }
+    if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent");
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
     const placement =
@@ -1539,7 +1831,7 @@ export class Service {
         // The pick is claimed here, with the binding it brings, so only one session gets it: one that
         // finds it taken or changed since it decided decides again on what's there now.
         if (decision.nextPick && !samePick(draft.nextAgent[family], decision.nextPick)) {
-          decision = chooseAccount(draft, input) ?? { ...first, nextPick: undefined };
+          decision = chooseAccount(this.scopedState(draft, main), input) ?? { ...first, nextPick: undefined };
         }
         if (decision.nextPick) draft.nextAgent[family] = null;
         const { bind } = decision;
@@ -1582,7 +1874,53 @@ export class Service {
     );
     const home = this.homeNow(account);
     const session = typeof request.cwd === "string" && request.cwd ? { cwd: request.cwd } : undefined;
-    return { ...request, env: applyEnv(await adapter.env(home, session), request.env) };
+    const patch = await adapter.env(home, session);
+    // One that can't be made throws, as a missing Bedrock setting does: the session isn't opened on
+    // whatever that folder itself is signed in to.
+    if (main) {
+      const own = await this.claudeMainHomeFor(main, account, home);
+      // Read again as just made: a proxy the folder gained since its sign-ins were read would carry the key too.
+      const through = await this.folderClearText(main, account);
+      if (through) throw new Error(`${account.label} sends its key over plain http://, and in ${shownPath(main)} it would go through ${maskProxy(through)}, which could read it.`);
+      patch.CLAUDE_CONFIG_DIR = own;
+      patch.CLAUDE_SECURESTORAGE_CONFIG_DIR = own;
+    } else if (family === "claude") {
+      const through = await this.cliFolderClearText(request.provider, account, home);
+      if (through) throw new Error(`${account.label} sends its key over plain http://, and for ${request.provider} it would go through ${maskProxy(through)}, which could read it.`);
+    }
+    return { ...request, env: applyEnv(patch, request.env) };
+  }
+
+  /**
+   * Makes or brings in step the account's home in `main` (see `prepareClaudeMainHome`), with the
+   * overrides of `home`, its own home now. The CLI login has none: its own proxy, the one its card
+   * shows (see `readMainProxy`), goes there instead.
+   */
+  private async prepareMainHome(main: string, account: StoredAccount, home: string | null): Promise<string> {
+    const proxy = account.kind === "main" ? (await readMainProxy()).proxy : null;
+    return prepareClaudeMainHome(main, account.id, home, this.stillHas(account), proxy);
+  }
+
+  /**
+   * The account's home in `main` for a session opening there (see `prepareClaudeMainHome`). Routing
+   * doesn't wait for a move of the account's own home, which that home's settings are made from: while
+   * one is under way or on record, the home in `main` is used as it was last made, and one not made
+   * yet has to wait for the move. So does an API account's: whether its key would cross a proxy
+   * there as plain http:// is read from its own home (see `folderClearText`), which may be gone meanwhile.
+   */
+  private async claudeMainHomeFor(main: string, account: StoredAccount, home: string | null): Promise<string> {
+    const moving = async () => this.moving.has(account.id) || (await this.store.read()).moves[account.id] !== undefined;
+    if (!(await moving())) {
+      try {
+        return await this.prepareMainHome(main, account, home);
+      } catch (error) {
+        // A move that started meanwhile is why, not the account being gone.
+        if (!(await moving())) throw error;
+      }
+    }
+    const key = account.auth === "api" && !isBedrockAccount(account);
+    if (!key && (await hasClaudeMainHome(main, account.id))) return claudeMainHome(main, account.id);
+    throw new Error(`${account.label}'s folder is being moved. Try again once that's done (its card says when).`);
   }
 
   /**
@@ -1601,7 +1939,8 @@ export class Service {
     this.attach(context.paseo);
     const family = (await this.families.resolve(context.paseo))[agent.provider];
     if (!family) return;
-    const accountId = this.runningOn(await this.store.read(), agent.id, family);
+    const state = await this.store.read();
+    const accountId = state.sessions[agent.id]?.accountId ?? this.unrecordedOn(state, agent.id, agent.provider, family);
     if (accountId) this.activeAt.set(accountId, Date.now());
   }
 
@@ -1615,10 +1954,12 @@ export class Service {
     // The account the turn ran on, read before anything that takes a while: the agent may be moved
     // meanwhile, and the limit is still this account's. While a reload of ours is under way, it's the
     // account of the session that reload's record replaced: Paseo asks where the new session opens
-    // before it closes the old one, which can go on answering until then.
+    // before it closes the old one, which can go on answering until then. With none on record, it's
+    // the CLI login, or no account in a config folder of the entry's own (see `unrecordedOn`).
     const ranOn = await this.store.read();
     const { opened } = this.reloads.get(agentId) ?? {};
-    const accountId = (opened ? (opened.replaced?.accountId ?? mainAccount(ranOn, family)?.id) : this.runningOn(ranOn, agentId, family)) ?? null;
+    const recorded = opened ? opened.replaced : ranOn.sessions[agentId];
+    const accountId = recorded?.accountId ?? this.unrecordedOn(ranOn, agentId, event.agent.provider, family) ?? null;
     if (accountId) this.activeAt.set(accountId, Date.now());
     // An Azure OpenAI or AWS Bedrock account fails on the API's errors, not the subscription's
     // notices, and only a failed turn's (see `detectAzureLimit` and `detectBedrockLimit`).
@@ -1643,7 +1984,7 @@ export class Service {
       }
       if (probe) this.sameConversationProbe.delete(agentId);
       // A hand-off quotes the whole conversation, not just this turn. Paseo 0.13 sends none, so the hand-off pages it.
-      const conversation = event.timeline.length > 0 ? event.timeline : undefined;
+      const conversation = event.timeline?.length ? event.timeline : undefined;
       // A model the account's region doesn't offer is that model's problem, not the account's: the
       // agent stays, and its timeline says how to fix it (see `detectBedrockModelUnavailable`).
       // Paseo refuses Claude's Auto mode on Bedrock. The account is fine: the agent's mode isn't.
@@ -1667,7 +2008,7 @@ export class Service {
       const refusal = azure ? detectAzureSignOut(turn) : bedrock ? (bedrockRefusal?.message ?? null) : adapter.detectSignOut(turn);
       const problem: Problem | null = hit
         ? { kind: "limit", hit }
-        : refusal && (await this.confirmSignedOut(accountId, refusal, bedrockRefusal?.model === true))
+        : refusal && (await this.signedOutFor(agentId, accountId, refusal, bedrockRefusal?.model === true))
           ? { kind: "signed_out" }
           : null;
       if (problem) {
@@ -1699,7 +2040,8 @@ export class Service {
    * has no message to stop at, and must not find the last turn's limit again. Paseo's
    * `[System Error]` row carries no turn id, but it repeats the failure the hook still sends.
    */
-  private async turnWithTimeline(paseo: PaseoApi, event: TurnEnded): Promise<TurnEnded> {
+  private async turnWithTimeline(paseo: PaseoApi, input: TurnEnded): Promise<TurnEnded & { timeline: readonly AgentTimelineItem[] }> {
+    const event = { ...input, timeline: input.timeline ?? [] };
     const { turnId } = event;
     if (!turnId || event.timeline.length > 0) return event;
     try {
@@ -1748,6 +2090,7 @@ export class Service {
   }
 
   async onAgentArchived(agentId: string): Promise<void> {
+    this.agentMains.delete(agentId);
     this.deferred.delete(agentId);
     this.alignedAt.delete(agentId);
     this.failedMoves.delete(agentId);
@@ -1781,6 +2124,19 @@ export class Service {
       detail,
       at: new Date().toISOString(),
     });
+  }
+
+  /**
+   * `confirmSignedOut` for the account a turn of this agent ran on. In a config folder of its own,
+   * a subscription account's home there signs in by itself, so that sign-in is what's read, and a dead
+   * one there signs the account out for the folder's agents only (see `scopeSignedOut`).
+   */
+  private async signedOutFor(agentId: string, accountId: string | null, refusal?: string | boolean, checked = false): Promise<boolean> {
+    const main = this.agentMains.get(agentId);
+    const state = await this.store.read();
+    const account = main ? findAccount(state, accountId) : undefined;
+    if (!main || account?.family !== "claude" || account.auth === "api") return this.confirmSignedOut(accountId, refusal, checked);
+    return (await this.checkScopeSignIns(main, state)).has(account.id);
   }
 
   /** Re-checks the account an agent was using; true when it really is signed out now. */
@@ -1861,7 +2217,8 @@ export class Service {
       const state = await this.store.read();
       const current = this.runningOn(state, agentId, family);
       const target = this.targetFor(state, agentId, family, current);
-      if (!current || !target || target === current) return; // Switched back meanwhile.
+      // Switched back meanwhile. One on its config folder's own sign-in runs on no account (see `alignSessions`).
+      if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) return;
       if (entry.unattended) {
         // Left by alignment for a turn, during which the account may have come back (a limit lifted):
         // nobody asked for this move, so it only goes ahead off an account the agent can't work on.
@@ -2074,11 +2431,15 @@ export class Service {
       }
       return;
     }
+    // Its config folder's sign-ins as they are now: an account added since they were last read would
+    // count as signed in there (see `scopeSignedOut`).
+    const main = this.agentMains.get(agentId);
+    if (main) await this.checkScopeSignIns(main, latest);
     // Another subscription account comes first, then a banked reset (free), and a paid Azure or
     // Bedrock account (with `paidApiFallback` on) only once neither is to be had.
     let move = adapter.portable ? this.nextAccount(latest, agentId, family, account.id, false) : null;
     let autoModeSkip: string | null = null;
-    let next = adapter.portable ? move?.account : mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([account.id]), false, this.pacing(now), this.agentModels.get(agentId));
+    let next = adapter.portable ? move?.account : mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([account.id]), false, this.pacing(now), this.agentModels.get(agentId));
     if (!next) {
       if (problem.kind === "limit" && problem.hit.kind === "window" && !problem.hit.scope && this.prefs.autoRedeem && !account.disabled && account.auth !== "api") {
         // Opt-in: every subscription account is out, so spend a banked reset rather than stop (or pay).
@@ -2119,7 +2480,7 @@ export class Service {
           next = undefined;
         }
       } else if (this.prefs.paidApiFallback) {
-        next = mostAvailable(await this.store.read(), family, (id) => this.usage.get(id), Date.now(), new Set([account.id]), true, undefined, this.agentModels.get(agentId));
+        next = mostAvailable(this.agentState(await this.store.read(), agentId), family, (id) => this.usage.get(id), Date.now(), new Set([account.id]), true, undefined, this.agentModels.get(agentId));
       }
     }
     if (!next) {
@@ -2494,10 +2855,22 @@ export class Service {
   /**
    * The account an agent's live session really runs on. ZeroSub records every session it routes; one
    * it never routed (opened before ZeroSub was installed, or while it was stopped) has no account
-   * override, so it runs on the CLI login.
+   * override, so it runs on the CLI login. One on its config folder's own sign-in runs on none (see
+   * `onFolderLogin`).
    */
   private runningOn(state: StoredState, agentId: string, family: Family): string | undefined {
+    if (this.onFolderLogin(state, agentId)) return undefined;
     return state.sessions[agentId]?.accountId ?? mainAccount(state, family)?.id;
+  }
+
+  /**
+   * The account a turn of an agent with no session on record runs on: the CLI login (see
+   * `runningOn`), but none for an agent of an entry with a config folder of its own (as its session
+   * last opened, or as the entry is now: one opened before the preference was on), which then runs
+   * on whatever that folder is signed in to. Its limits and sign-outs are no account's.
+   */
+  private unrecordedOn(state: StoredState, agentId: string, provider: string, family: Family): string | undefined {
+    return this.agentMains.has(agentId) || claudeMainOf(provider) ? undefined : mainAccount(state, family)?.id;
   }
 
   /**
@@ -2620,6 +2993,8 @@ export class Service {
   ): { account: StoredAccount; pin: boolean } | undefined {
     const now = Date.now();
     const model = this.agentModels.get(agentId);
+    state = this.agentState(state, agentId);
+    if (this.noneSignedIn(state, this.agentMains.get(agentId))) paid = false;
     const routed = this.routeFor(state, agentId, family, exhausted, paid);
     if (routed && routed.account.id !== exhausted && !routed.skipped) {
       const usage = this.usage.get(routed.account.id);
@@ -2697,15 +3072,25 @@ export class Service {
         if (reason === "pacing" && latest.bindings[agentId]?.source === "user") continue;
         // Or pinned it there with `allowLimited` since.
         if (reason === "limit" && this.keptAtLimit(latest, agentId, accountId)) continue;
+        // As in `failover`: its config folder's sign-ins as they are now.
+        const main = this.agentMains.get(agentId);
+        if (main) await this.checkScopeSignIns(main, latest);
         let move: { account: StoredAccount; pin: boolean } | undefined;
         if (reason === "pacing") {
           // Turning either preference off stops a pass that's already running.
           if (!this.prefs.balanceNewAgents || !this.prefs.autoSwitch || !this.paced(findAccount(latest, accountId), now)) return;
-          const next = mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([accountId]), false, this.pacing(now), this.agentModels.get(agentId));
           // Only to an account with room in both windows that stays under the gate with this agent.
-          if (!next || headroomScore(this.usage.get(next.id), now) >= 100) continue;
-          const pace = paceScore(this.usage.get(next.id), this.pendingOn(next.id, now) + 1, now);
-          if (pace.gated || pace.weekHeld) continue;
+          const fits = (other: StoredAccount) => {
+            const usage = this.usage.get(other.id);
+            if (headroomScore(usage, now) >= 100) return false;
+            const pace = paceScore(usage, this.pendingOn(other.id, now) + 1, now);
+            return !pace.gated && !pace.weekHeld;
+          };
+          // The user's order ranks ahead of the gate (see `mostAvailable`): a numbered account that
+          // can't take the agent mustn't keep it from the next number.
+          const unfit = accountsOf(latest, family).filter((other) => other.priority && !fits(other)).map((other) => other.id);
+          const next = mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([accountId, ...unfit]), false, this.pacing(now), this.agentModels.get(agentId));
+          if (!next || !fits(next)) continue;
           move = { account: next, pin: true };
           this.logPlacement(latest, family, agentId, next, now, "pacing move");
         } else {
@@ -2798,11 +3183,11 @@ export class Service {
       account = withBankedReset(state, other, (id) => this.usage.get(id), now) ?? account;
     }
     if (!account) {
-      // API accounts are billed per use, so they take work over by themselves only with
-      // `paidApiFallback`; say so rather than "at its limit".
+      // API accounts (and a ChatGPT login on an API key) are billed per use, so they take work over
+      // by themselves only with `paidApiFallback`; say so rather than "at its limit".
       // The setting is suggested only where it would help: off, and an account it would let stand in
       // has room. A key on another endpoint, or a ChatGPT key that isn't Azure's, never stands in.
-      const api = accountsOf(state, other).filter((entry) => entry.auth === "api" && isUsable(entry, now));
+      const api = accountsOf(state, other).filter((entry) => (entry.auth === "api" || onCodexApiKey(entry)) && isUsable(entry, now));
       const setting = !this.prefs.paidApiFallback && api.some((entry) => isPaidStandIn(entry, true));
       return {
         skipped: api.length > 0
@@ -2830,6 +3215,15 @@ export class Service {
       if (!subscription) return { skipped: autoModeSkipNote(account.label) };
       account = subscription;
     }
+    // Paseo ranks Claude's Accept File Edits and Auto mode alike and lists Accept File Edits first,
+    // but it asks before running a command, so an automatic fork of a ChatGPT agent nobody was
+    // approving for (see `CODEX_UNATTENDED_MODES`) would stop at the first one. Such a fork takes
+    // Auto mode, at that same tier and never a looser one; not on Bedrock, which can't run it. A fork
+    // asked for by hand keeps the first listed.
+    const forkModeId =
+      source === "auto" && other === "claude" && !isBedrockAccount(account) && CODEX_UNATTENDED_MODES.has(original.currentModeId ?? "")
+        ? (equivalentMode(sourceModes, original.currentModeId, targetModes, CLAUDE_AUTO_MODE) ?? modeId)
+        : modeId;
 
     // Every check that can refuse has passed, so the stale reservation goes now.
     if (reservation) {
@@ -2843,7 +3237,7 @@ export class Service {
       timeline,
       why: source === "auto" ? `every ${FAMILY_LABEL[family]} account reached its usage limit` : `the work was moved to ${name}`,
       previous: PROVIDER_NAME[family],
-      target: { provider, label: name, modeId },
+      target: { provider, label: name, modeId: forkModeId },
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: account.id,
       bind: async (newAgentId) => {
@@ -3710,14 +4104,14 @@ export class Service {
    */
   private routeFor(state: StoredState, agentId: string, family: Family, current?: string, paid = this.paidFor(family, agentId)): RouteDecision | null {
     const now = Date.now();
-    return chooseAccount(state, {
+    return chooseAccount(this.agentState(state, agentId), {
       agentId,
       family,
       reason: "refresh",
       now,
       autoSwitch: this.prefs.autoSwitch,
       balanceNewAgents: this.prefs.balanceNewAgents,
-      paidFallback: paid,
+      paidFallback: paid && !this.noneSignedIn(state, this.agentMains.get(agentId)),
       paidApi: this.prefs.paidApiFallback,
       autoRedeem: this.prefs.autoRedeem,
       portable: this.adapters[family].portable,
@@ -3758,7 +4152,11 @@ export class Service {
    * belongs where it is.
    */
   private targetFor(state: StoredState, agentId: string, family: Family, current: string | undefined): string | undefined {
-    return this.routeFor(state, agentId, family, current)?.account.id;
+    const target = this.routeFor(state, agentId, family, current)?.account.id;
+    // Not one signed out in the agent's own config folder: the agent stays where it is (its folder's own login, say).
+    const main = this.agentMains.get(agentId);
+    if (target && main && this.scopeSignedOut.get(main)?.has(target)) return undefined;
+    return target;
   }
 
   /** Names the account the agent actually reopened on in its timeline note. */
@@ -3986,9 +4384,10 @@ export class Service {
     for (const agent of await this.liveAgents(paseo, agentIds)) {
       const family = families[agent.provider];
       if (!family) continue;
+      await this.noteAgentMain(agent, family, initial);
       const current = this.runningOn(initial, agent.id, family);
       const target = this.targetFor(initial, agent.id, family, current);
-      if (current && target && target !== current) due.push({ agentId: agent.id, family });
+      if (target && target !== current && (current || this.onFolderLogin(initial, agent.id))) due.push({ agentId: agent.id, family });
     }
     summary.pending.push(...due.map(({ agentId }) => agentId));
     for (const { agentId, family } of due) {
@@ -3998,12 +4397,13 @@ export class Service {
         const state = await this.store.read();
         const current = this.runningOn(state, agentId, family);
         const target = this.targetFor(state, agentId, family, current);
-        if (!current || !target || target === current) continue; // Moved, or no longer wanted, meanwhile.
+        // Moved, or no longer wanted, meanwhile.
+        if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) continue;
         if (options.expected && options.expected.get(agentId) !== target) continue;
         const why = reason ?? this.driftReason(state, agentId, current, target, Date.now());
         const row: SwitchRow = {
           family,
-          from: findAccount(state, current)?.label ?? fromLabels.get(current) ?? null,
+          from: findAccount(state, current)?.label ?? (current ? fromLabels.get(current) : undefined) ?? null,
           to: findAccount(state, target)?.label ?? target,
           reason: why,
           resetsAt: why === "limit" ? limitEnd(findAccount(state, current), this.agentModels.get(agentId), Date.now()) : null,
@@ -4081,6 +4481,7 @@ export class Service {
         // A reload can't move an agent of a family that isn't available here: its session opens on
         // the CLI login again (see `route`).
         if (!family || this.availability.get(family)?.ok === false || routing.has(agentId) || this.switching.has(agentId)) continue;
+        await this.noteAgentMain(agent, family, state);
         const active = this.recentlyActive(agent, now);
         if (this.deferred.has(agentId)) {
           // Its switch waited for a turn that never came (it was only starting), or ended without it.
@@ -4090,7 +4491,8 @@ export class Service {
         const current = this.runningOn(state, agentId, family);
         if (active && !this.atQuotaCeiling(state, current, now, this.agentModels.get(agentId) ?? null)) continue;
         const target = this.targetFor(state, agentId, family, current);
-        if (!current || !target || target === current) continue;
+        // One on its config folder's own sign-in runs on no account: any it's routed to is a move.
+        if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) continue;
         // A reload cancels what the agent is doing, so nobody having asked, it only leaves an account
         // it can't work on. One whose account still works moves when its session next opens. A
         // ChatGPT thread with history can't work anywhere but the account holding it (see `reopenAgent`).
@@ -4141,7 +4543,7 @@ export class Service {
    * Whether alignment's next passes try to move the agent from `current` to `target`: a move it makes
    * (see `movesUnattended`), not tried just now without landing, and not held back by the switch guard.
    */
-  private alignmentTries(state: StoredState, agent: AgentInfo, family: Family, current: string, target: string, now: number): boolean {
+  private alignmentTries(state: StoredState, agent: AgentInfo, family: Family, current: string | undefined, target: string, now: number): boolean {
     if (!this.movesUnattended(state, agent, family, current, target, now)) return false;
     const tried = this.alignedAt.get(agent.id);
     if (tried?.accountId === target && now - tried.at < ALIGN_RETRY_MS) return false;
@@ -4150,9 +4552,12 @@ export class Service {
 
   /**
    * Whether alignment moves the agent by itself: only off an account it can't work on, or a ChatGPT
-   * thread with history away from the account holding it.
+   * thread with history away from the account holding it. One on its config folder's own sign-in
+   * (`current` none, see `onFolderLogin`) runs on no account, so it moves onto one as soon as it can.
    */
-  private movesUnattended(state: StoredState, agent: AgentInfo, family: Family, current: string, target: string, now: number): boolean {
+  private movesUnattended(state: StoredState, agent: AgentInfo, family: Family, current: string | undefined, target: string, now: number): boolean {
+    if (current === undefined) return true;
+    state = this.agentState(state, agent.id);
     const reason = this.driftReason(state, agent.id, current, target, now);
     const stranded = !this.adapters[family].portable && agent.hasHistory;
     // A throttled paid stand-in (Bedrock) is no reason to move: the target can only be an account
@@ -4164,7 +4569,10 @@ export class Service {
   }
 
   /** Why an agent's session no longer runs on the account it's routed to, for its timeline note. */
-  private driftReason(state: StoredState, agentId: string, current: string, target: string, now: number): SwitchRow["reason"] {
+  private driftReason(state: StoredState, agentId: string, current: string | undefined, target: string, now: number): SwitchRow["reason"] {
+    state = this.agentState(state, agentId);
+    // On its config folder's own sign-in (none), which still works: it goes where it's routed.
+    if (current === undefined) return state.bindings[agentId]?.accountId === target ? "manual" : "default";
     const from = findAccount(state, current);
     if (!from) return "removed";
     if (!from.signedIn) return "signed_out";
@@ -4399,6 +4807,9 @@ export class Service {
         await this.refreshUsage(account.id, true, true);
         if (account.family === "claude" || account.family === "antigravity") await this.refreshIdentity(account.id, true);
       })), USAGE_REPLY_MS);
+      if (!accountId && !mainAccount(state, "antigravity") && this.availability.get("antigravity")?.ok) {
+        void this.ensureFamily("antigravity").catch(() => undefined);
+      }
     }
     void this.prune(paseo).catch(() => undefined);
     const state = await this.store.read();
@@ -4412,6 +4823,7 @@ export class Service {
     for (const agent of agents) {
       const family = families[agent.provider];
       if (!family || agent.archived) continue;
+      await this.noteAgentMain(agent, family, state);
       const live = isLive(agent.status);
       const accountId = this.targetFor(state, agent.id, family, this.standingIn(state, agent.id, family, live));
       if (!accountId) continue;
@@ -4426,8 +4838,9 @@ export class Service {
         pinned: Boolean(binding && binding.source !== "thread"),
         // Only while the agent is still on the account that was picked for it.
         selectionReason:
-          binding?.source === "balance" && binding.selectionReason === "weekly_reset" && binding.accountId === accountId
-            ? "weekly_reset"
+          binding?.source === "balance" && binding.accountId === accountId &&
+          (binding.selectionReason === "weekly_reset" || binding.selectionReason === "weekly_room")
+            ? binding.selectionReason
             : undefined,
         pendingAccountId: pending,
         waiting: !pending ? null : this.movesWhen(state, agent, family, pending, accountId, canReopen, now),
@@ -4452,7 +4865,8 @@ export class Service {
       state.accounts.map(async (account) => {
         const adapter = this.adapters[account.family];
         // A home of null is the CLI's own login; its files are only read here.
-        if (adapter.proxyState && (account.kind === "main" || account.home)) {
+        if (adapter.proxyState && (account.kind === "main" || account.home) &&
+            (account.family !== "antigravity" || account.auth === "api")) {
           const unknown = (error: unknown): ProxyState => ({ own: null, file: null, inherited: null, blocked: describe(error) });
           proxies.set(account.id, await adapter.proxyState(account.home).catch(unknown));
         }
@@ -4479,6 +4893,15 @@ export class Service {
       state.accounts.filter((other) => other.family === family && other.kind === "managed" && proxies.get(other.id)?.own === null).map((other) => other.label);
     const homesNow = (family: PlacedFamily) => homesDirFor(family, state[HOMES_KEY[family]]);
     const due = new Set((await this.dueMoves(state)).map((account) => account.id));
+    // Each Claude account's homes in the config folders of entries ZeroSub routes (see `claudeMainOf`).
+    const scopeHomes = new Map<string, NonNullable<AccountView["scopeHomes"]>>();
+    for (const main of this.prefs.routeClaudeConfigDirs ? (claudeMainDirs() ?? []) : []) {
+      const out = await this.checkScopeSignIns(main, state);
+      for (const account of state.accounts) {
+        if (account.family !== "claude" || account.auth === "api") continue;
+        scopeHomes.set(account.id, [...(scopeHomes.get(account.id) ?? []), { folder: main, signedIn: !out.has(account.id) }]);
+      }
+    }
     const moving = (account: StoredAccount): AccountView["moving"] => {
       const move = state.moves[account.id];
       if (!move && !due.has(account.id)) return null;
@@ -4495,7 +4918,10 @@ export class Service {
     const pacedFamilies = new Set(
       FAMILIES.filter((family) => state.accounts.filter((other) => other.family === family && canStandIn(other, now, null, this.usage.get(other.id))).length > 1),
     );
-    const accounts: AccountView[] = state.accounts.map((account) => {
+    const visibleAccounts = state.accounts.filter((account) =>
+      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || (counts.get(account.id) ?? 0) > 0,
+    );
+    const accounts: AccountView[] = visibleAccounts.map((account) => {
       const ceiling = quotaCeilingHit(account, this.usage.get(account.id), now, null);
       const limited = isLimited(account, now) || !!ceiling;
       const proxy = proxies.get(account.id);
@@ -4513,11 +4939,13 @@ export class Service {
         nextAgentUntil: nextPickUntil(state, account.id, account.family, now),
         limitedUntil: isLimited(account, now) ? account.limitedUntil : ceiling?.resetsAt ?? null,
         quotaCeilings: account.quotaCeilings,
+        ...(account.priority ? { priority: account.priority } : {}),
         codexFastUntil: account.codexFastUntil,
         ceilingHit: !!ceiling,
         usage: this.usage.get(account.id) ?? null,
         agentCount: counts.get(account.id) ?? 0,
         home: account.home,
+        ...(scopeHomes.has(account.id) ? { scopeHomes: scopeHomes.get(account.id) } : {}),
         auth: account.auth,
         api: apiView(apis.get(account.id)),
         // Azure and Bedrock accounts have forms of their own (see `azure`, `bedrock`).
@@ -4548,8 +4976,10 @@ export class Service {
       agents: routes,
       logins: [...this.logins.values()].map((login) => login.view),
       providers: families,
+      antigravityAvailable: this.availability.get("antigravity")?.ok === true && Object.values(families).includes("antigravity"),
       canReopen,
       browserSignIn: this.browserSignIn,
+      claudeConfigDirs: claudeMainsSupported(),
       showComposerPill: this.prefs.showComposerPill,
       keepComposerPill: this.prefs.keepComposerPill,
       openCodeAvailable: await this.openCodeAvailable(paseo),
@@ -4837,7 +5267,8 @@ export class Service {
       for (const agent of unpinned) {
         if (draft.bindings[agent.id]) continue;
         // A thread lives where its session ran: the CLI login when ZeroSub never routed it.
-        draft.bindings[agent.id] = { accountId: this.runningOn(draft, agent.id, family) ?? current.id, source: "thread", at };
+        const accountId = this.runningOn(draft, agent.id, family) ?? (family === "antigravity" ? undefined : current.id);
+        if (accountId) draft.bindings[agent.id] = { accountId, source: "thread", at };
       }
     });
   }
@@ -4940,6 +5371,15 @@ export class Service {
     const target = accountId ? findAccount(state, accountId) : defaultAccount(state, family);
     if (!target || target.family !== family) throw new Error("That account can't be used with this agent.");
     if (!target.signedIn) throw new Error(`${target.label} is signed out. Sign it in first.`);
+    // An agent of an entry with a config folder of its own runs only on an account signed in there (see `scopedState`).
+    const main = family === "claude" ? (this.agentMains.get(agentId) ?? claudeMainOf(info.provider)) : null;
+    if (main && accountId && (await this.checkScopeSignIns(main, state)).has(target.id)) {
+      throw new Error(
+        target.auth === "api"
+          ? `${target.label} sends its key over plain http://, and in ${shownPath(main)} it would go through a proxy that could read it.`
+          : `${target.label} isn't signed in for ${shownPath(main)} yet. Sign it in for that folder from its card first.`,
+      );
+    }
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
     // limit couldn't follow: refused rather than ignored.
@@ -5044,6 +5484,15 @@ export class Service {
     if (this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
   }
 
+  async setPriority(accountId: string, priority: number | null): Promise<void> {
+    await this.store.update((draft) => {
+      const account = findAccount(draft, accountId);
+      if (!account) throw new Error("That account no longer exists.");
+      if (priority === null) delete account.priority;
+      else account.priority = priority;
+    });
+  }
+
   async setCodexFastUntil(paseo: PaseoApi, accountId: string, until: string): Promise<void> {
     if (until && (!takesAgentMetadata(paseo) || !(paseo.providers as CodexSpeedCatalog | undefined)?.listControls)) {
       throw new Error("Temporary Fast mode needs Paseo 0.16 or later.");
@@ -5115,6 +5564,12 @@ export class Service {
       return reply("refused", "ineligible_target", "That account can't take it now.");
     }
     if (current === target.id) return reply("already", null, null);
+    // As in `setAgentAccount`: routing would pass over one its config folder of its own takes as signed
+    // out, so it's refused before any work is stopped or the agent reloaded for it.
+    const main = family === "claude" ? (this.agentMains.get(agentId) ?? claudeMainOf(info.provider)) : null;
+    if (main && (await this.checkScopeSignIns(main, state)).has(target.id)) {
+      return reply("refused", "ineligible_target", `${target.label} isn't signed in for ${shownPath(main)}.`);
+    }
     if (state.bindings[agentId]?.source === "user") return reply("refused", "user_pinned", "It stays on the account picked for it.");
     if (busy(info)) return waitTurn();
     let work = await this.workingInBackground(paseo, info);
@@ -5269,8 +5724,10 @@ export class Service {
       if (stranded.length > 0) {
         const one = stranded.length === 1;
         const elsewhere = !HAND_OFF[account.family] ? "" : ` or continue ${one ? "it" : "them"} on another account from the account button`;
+        // Each one named, so the user can tell which conversations to deal with first.
+        const listed = stranded.map(agentLine).join("\n");
         throw new Error(
-          `${stranded.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account. Archive ${
+          `${stranded.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account:\n${listed}\nArchive ${
             one ? "it" : "them"
           } (the work stays in your files)${elsewhere}, then remove ${account.label}.`,
         );
@@ -5554,6 +6011,8 @@ export class Service {
       }
       if (!(await this.stillHas(stored)())) throw new Error("That account no longer exists.");
       await writeBedrockAccount(home, account);
+      // Its homes in other config folders are made from bedrock.json too (see `prepareClaudeMainHome`): have their next sync remake them.
+      forgetSyncs();
       // Its settings.json follows bedrock.json (see bedrockSettings): remade now, not at the next sync.
       await prepareClaudeHome(home, true, this.stillHas(stored)).catch((error: unknown) => log(`could not refresh the home of ${stored.label}`, error));
       await this.store.update((draft) => {
@@ -5696,7 +6155,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const main = account.kind === "main";
-      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy can only be set for Claude and Pi accounts.");
+      if (!adapter.setProxy || !(main || (account.kind === "managed" && account.home))) throw new Error("A proxy cannot be set for this account.");
       const proxy = input.trim() ? normalizeProxy(input) : null;
       const kept = main ? await adapter.proxyState?.(null).catch(() => null) : null;
       if (main && account.family === "pi" && proxy && proxy !== kept?.own) await this.refuseClearTextFollowers(account.family);
@@ -5855,11 +6314,10 @@ export class Service {
   }
 
   /**
-   * Adds a Pi account: an Anthropic API key, optionally sent to another base URL, with an optional
-   * proxy. Set up in `homes/`, then moved to where Pi accounts are kept (see `placeHomes`).
+   * Adds an isolated API account with an optional proxy.
    */
   async addApiAccount(
-    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi"; shareSessions?: boolean },
+    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi" | "antigravity"; shareSessions?: boolean },
   ): Promise<string> {
     // Pi's are an Anthropic API key and nothing else, so its form sends no kind; Claude's always says which.
     const family = input.family ?? (input.keyKind ? "claude" : "pi");
@@ -5868,7 +6326,7 @@ export class Service {
     if (!adapter.setApi) throw new Error("API accounts aren't supported here.");
     if (family === "pi" && keyKind !== "api_key") throw new Error("Pi accounts use an API key (x-api-key), not an auth token.");
     this.canShareSessions(family, input.shareSessions === true);
-    const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+    const baseUrl = apiBaseUrl(family, input.baseUrl);
     const proxy = input.proxy?.trim() ? normalizeProxy(input.proxy) : null;
     const key = input.key.trim();
     if (!key) throw new Error(family === "pi" ? "Enter the API key." : "Enter the API key or token.");
@@ -5886,8 +6344,9 @@ export class Service {
       await this.store.update((draft) => {
         draft.cleanup[home] = { family, accountId: id, why: "unfinished", at: new Date().toISOString() };
       });
-      if (proxy) await adapter.setProxy?.(home, proxy);
+      if (proxy && family !== "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.setApi(home, { ...trafficSwitches(input), keyKind, key, baseUrl });
+      if (proxy && family === "antigravity") await adapter.setProxy?.(home, proxy);
       await adapter.prepareHome(home);
       if (input.shareSessions) await adapter.shareSessions?.(home, true);
       // A proxy typed in along with the key is the user's to trust; one the account would only inherit isn't.
@@ -5927,7 +6386,7 @@ export class Service {
       if (!account) throw new Error("That account no longer exists.");
       const adapter = this.adapters[account.family];
       const key = input.key?.trim() || null;
-      const baseUrl = input.baseUrl?.trim() ? normalizeBaseUrl(input.baseUrl) : null;
+      const baseUrl = apiBaseUrl(account.family, input.baseUrl);
       // Pi's own login keeps its key in Pi's own files, which the adapter changes in place.
       if (account.kind === "main" && adapter.mainApi && adapter.setApi) {
         await adapter.setApi(null, { ...trafficSwitches(input), keyKind: "api_key", key, baseUrl });
@@ -6395,11 +6854,17 @@ export class Service {
 
   // ------------------------------------------------------------------ RPC: sign-in
 
-  startLogin(family: Family, method: LoginMethod, accountId?: string, proxy?: string, shareSessions?: boolean): Promise<LoginView> {
-    return this.loginLocks[family].run(() => this.beginLogin(family, method, accountId, proxy, shareSessions));
+  /**
+   * Starts a sign-in: a new account's, or an existing one's again. With `scope`, a config folder a
+   * provider entry runs Claude in (see `claudeMainOf`), it signs the existing Claude account in in its
+   * home there instead, a sign-in of that home's own that has to be the same account (see
+   * `prepareClaudeMainHome`).
+   */
+  startLogin(family: Family, method: LoginMethod, accountId?: string, proxy?: string, shareSessions?: boolean, scope?: string): Promise<LoginView> {
+    return this.loginLocks[family].run(() => this.beginLogin(family, method, accountId, proxy, shareSessions, scope));
   }
 
-  private async beginLogin(family: Family, method: LoginMethod, accountId?: string, proxyInput?: string, shareSessions?: boolean): Promise<LoginView> {
+  private async beginLogin(family: Family, method: LoginMethod, accountId?: string, proxyInput?: string, shareSessions?: boolean, scope?: string): Promise<LoginView> {
     // Pi's added accounts are API keys, and its own login signs in inside Pi.
     if (family === "pi") throw new Error("Pi accounts use an Anthropic API key: add one with Add account, or change its key from its card. Sign Pi's own login in with /login inside Pi.");
     let availability = this.availability.get(family);
@@ -6417,6 +6882,12 @@ export class Service {
     if (accountId && (!existing || existing.family !== family)) throw new Error("That account no longer exists.");
     if (existing && isBedrockAccount(existing)) throw new Error(`${existing.label} uses AWS credentials. Change them from its card instead.`);
     if (existing?.auth === "api") throw new Error(`${existing.label} uses an API key. Change the key from its card instead.`);
+    const main = scope === undefined ? null : resolve(scope);
+    if (main !== null) {
+      if (family !== "claude" || !existing) throw new Error("Only an existing Claude account signs in for a provider's own config folder.");
+      if (!existing.identity) throw new Error(`ZeroSub doesn't know who ${existing.label} is signed in as yet. Refresh it, then try again.`);
+      if (!(claudeMainDirs() ?? []).includes(main)) throw new Error(`No Claude provider routed by ZeroSub uses ${shownPath(main)} as its config folder.`);
+    }
     // The CLI would sign in into the folder the account is leaving, and the sign-in go with it.
     if (existing && (this.moving.has(existing.id) || state.moves[existing.id])) {
       throw new Error(`${existing.label}'s folder is being moved. Sign it in again once that's done (its card says when).`);
@@ -6429,7 +6900,12 @@ export class Service {
     this.canShareSessions(family, share);
 
     const id = randomBytes(6).toString("hex");
-    const home = existing ? existing.home : join(homesDir(), `${family}-${id}`);
+    const home =
+      main !== null && existing
+        ? await this.prepareMainHome(main, existing, this.homeNow(existing))
+        : existing
+          ? existing.home
+          : join(homesDir(), `${family}-${id}`);
     const session: LoginSession = {
       id,
       family,
@@ -6438,11 +6914,13 @@ export class Service {
       handle: null,
       finishedAt: null,
       saving: false,
+      ...(main !== null ? { scope: main } : {}),
       view: {
         id,
         family,
         method,
         accountId: existing?.id ?? null,
+        ...(main !== null ? { scope: main } : {}),
         step: "starting",
         url: null,
         codeUrl: null,
@@ -6461,7 +6939,7 @@ export class Service {
         });
       }
       if (home && proxy) await this.adapters[family].setProxy?.(home, proxy);
-      if (home) await this.adapters[family].prepareHome(home, existing ? this.stillHas(existing) : undefined);
+      if (home && main === null) await this.adapters[family].prepareHome(home, existing ? this.stillHas(existing) : undefined);
       // Shared before the CLI starts, as the proxy is; an abandoned sign-in's home goes with its link.
       if (home && share) await this.adapters[family].shareSessions?.(home, true);
       const handle = await this.adapters[family].login(home, method);
@@ -6510,21 +6988,27 @@ export class Service {
     const adapter = this.adapters[session.family];
     const identity = await adapter.identity(session.home).catch(() => null);
     if (session.finishedAt) return; // Canceled while verifying.
-    if (!identity?.signedIn) return this.failLogin(session, "Sign-in finished, but the account isn't signed in. Try again.");
+    if (!identity?.signedIn) {
+      // A folder's home keeps no sign-in that couldn't be checked: it may be another account's (see `finishScopeLogin`).
+      if (session.scope && session.home) await adapter.logout(session.home).catch(() => undefined);
+      return this.failLogin(session, "Sign-in finished, but the account isn't signed in. Try again.");
+    }
 
     const state = await this.store.read();
     const existing = findAccount(state, session.accountId);
     if (session.accountId && !existing) return this.failLogin(session, REMOVED_WHILE_SIGNING_IN);
+    if (session.scope && existing) return this.finishScopeLogin(session, existing, identity);
     if (existing?.kind === "managed" && existing.identity && identity.identity && !sameAccountIdentity(session.family, existing, identity)) {
       // Signing an account back in must not quietly turn it into a different login.
       if (session.home) await adapter.logout(session.home).catch(() => undefined);
       const expected = existing.email ?? existing.label;
-      // Only a Codex key can come without the email, and then it doesn't say which member signed in.
       return this.failLogin(
         session,
         identity.email
           ? `You signed in as ${identity.email}, but this is ${expected}. Sign in as ${expected}, or use Add account for the other one.`
-          : `Couldn't tell which workspace member signed in, because Codex didn't return an email. Sign in again as ${expected}.`,
+          : session.family === "codex"
+            ? `Couldn't tell which workspace member signed in, because Codex didn't return an email. Sign in again as ${expected}.`
+            : `Couldn't verify that this sign-in belongs to ${expected}. Sign in using the original ${FAMILY_LABEL[session.family]} account, or use Add account for a different login.`,
       );
     }
     const refreshCli = session.family === "antigravity" && existing?.kind !== "main";
@@ -6593,6 +7077,26 @@ export class Service {
     session.view = { ...session.view, step: "done", accountId, message: null };
     void this.placeHomes().catch((error: unknown) => log("moving accounts' homes failed", error));
     if (accountId) void this.refreshUsage(accountId, true).catch(() => undefined);
+  }
+
+  /**
+   * Ends a sign-in of an account in its home in a config folder of an entry's own: kept only when it
+   * is the same account, as `sameAccountIdentity` tells, and signed out there again otherwise. Nothing
+   * about the account itself changes.
+   */
+  private async finishScopeLogin(session: LoginSession, account: StoredAccount, identity: Identity): Promise<void> {
+    if (session.finishedAt) return; // Canceled meanwhile: a sign-in started since may be using the home.
+    const adapter = this.adapters.claude;
+    if (!identity.identity || !sameAccountIdentity("claude", account, identity)) {
+      if (session.home) await adapter.logout(session.home).catch(() => undefined);
+      const expected = account.email ?? account.label;
+      return this.failLogin(session, `You signed in as ${identity.email ?? "another account"}, but this is ${expected}. Sign in as ${expected}.`);
+    }
+    if (session.finishedAt) return;
+    session.finishedAt = Date.now();
+    if (session.scope) await this.checkScopeSignIns(session.scope, await this.store.read());
+    session.view = { ...session.view, step: "done", message: null };
+    console.log(`[ZeroSub] ${account.label} signed in for ${session.scope}`);
   }
 
   private failLogin(session: LoginSession, message: string): void {
@@ -6670,6 +7174,11 @@ function apiView(api: ApiSummary | null | undefined): AccountView["api"] {
 /** An API account's fields as the app sends them. */
 type ApiAccountInput = Partial<TrafficSwitches> & { keyKind?: ApiKeyKind; baseUrl?: string };
 
+function apiBaseUrl(family: Family, input: string | undefined): string | null {
+  if (family === "antigravity") return normalizeAntigravityGatewayUrl(input?.trim() || null);
+  return input?.trim() ? normalizeBaseUrl(input) : null;
+}
+
 /** The traffic switches in `input`, each off unless it's on. */
 function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
   return {
@@ -6681,6 +7190,13 @@ function trafficSwitches(input: Partial<TrafficSwitches>): TrafficSwitches {
 
 /** Claude's Auto mode, as Paseo names it: Paseo's default Claude mode, which Bedrock can't run. */
 const CLAUDE_AUTO_MODE = "auto";
+
+/**
+ * ChatGPT (Codex) modes that never wait for a person to approve anything, as Paseo names them:
+ * Auto-review (Paseo's default Codex mode) has Codex's auto-reviewer answer approval requests, and
+ * Full Access makes none. Default Permissions (`auto`) asks the user, so it isn't one.
+ */
+const CODEX_UNATTENDED_MODES: ReadonlySet<string> = new Set(["auto-review", "full-access"]);
 
 /** Whether a Claude agent runs in Auto mode. One whose mode isn't known counts too: Auto is Paseo's default. */
 function runsAutoMode(modeId: string | null | undefined): boolean {
@@ -6793,11 +7309,12 @@ function subscriptionLoginPeer(state: StoredState, account: StoredAccount): Stor
 
 /** The two logins share a subscription. Transfer routing and known limits without changing either sign-in. */
 function preferSubscriptionLogin(state: StoredState, account: StoredAccount, peer: StoredAccount, portable: boolean): void {
+  const { family } = account;
+  const peerWasDefault = defaultAccount(state, family)?.id === peer.id;
   delete account.pausedFor;
   if (!peer.disabled) peer.pausedFor = account.id;
   peer.disabled = true;
-  const { family } = account;
-  if (defaultAccount(state, family)?.id === peer.id) state.defaults[family] = account.id;
+  if (peerWasDefault) state.defaults[family] = account.id;
   const next = state.nextAgent[family];
   if (next?.accountId === peer.id) next.accountId = account.id;
   if (portable) {
@@ -6924,6 +7441,22 @@ async function lookUpAgent(paseo: PaseoApi, agentId: string): Promise<AgentInfo 
 /** The agent, or null when it's gone or can't be looked up: for callers that then leave it alone. */
 async function agentInfo(paseo: PaseoApi, agentId: string): Promise<AgentInfo | null> {
   return lookUpAgent(paseo, agentId).catch(() => null);
+}
+
+/**
+ * The agent; null once Paseo says it has no such agent, or the ID is one of its hidden helpers';
+ * undefined while Paseo can't say.
+ */
+async function findAgent(paseo: PaseoApi, agentId: string): Promise<AgentInfo | null | undefined> {
+  const agent = await paseo.agents
+    .ref(agentId)
+    .refresh()
+    .then((result) => result?.agent ?? null)
+    // Paseo 0.9 and 0.10 answer an ID they don't know (their own helpers' included) with an error
+    // rather than no agent. Any other error means no answer yet.
+    .catch((error: unknown) => (/Agent not found/.test(describe(error)) ? null : undefined));
+  if (agent === undefined) return undefined;
+  return agent && !(agent as { internal?: boolean }).internal ? toAgentInfo(agent) : null;
 }
 
 function unchecked(error: unknown): ReopenResult {

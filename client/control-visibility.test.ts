@@ -83,4 +83,15 @@ describe("which agents' Account controls are on screen", () => {
       vi.useRealTimers();
     }
   });
+
+  it("says when a mount is gone, as one in the composer's sheet goes when the sheet closes", async () => {
+    const watcher = watchControl("a", () => ({ checkVisibility: () => true, closest: () => ({}) }), () => undefined, 500);
+    const gone = vi.fn();
+    void watcher.gone.then(gone);
+    await Promise.resolve();
+    expect(gone).not.toHaveBeenCalled();
+    watcher.stop();
+    await watcher.gone;
+    expect(gone).toHaveBeenCalledOnce();
+  });
 });

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { Credits, LoginMethod, ResetOffer, Usage, UsageWindow } from "../shared/model";
+import { CODEX_API_KEY_PLAN, type Credits, type LoginMethod, type ResetOffer, type Usage, type UsageWindow } from "../shared/model";
 import {
   ProgressEmitter,
   spawnEnv,
@@ -71,7 +71,7 @@ class AppServer {
     try {
       await server.request(
         "initialize",
-        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.35.0" }, capabilities: { experimentalApi: false } },
+        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.41.0" }, capabilities: { experimentalApi: false } },
         60_000,
       );
       server.send({ method: "initialized" });
@@ -299,7 +299,7 @@ export class CodexAdapter implements FamilyAdapter {
       if (!details || details.type !== "chatgpt") {
         const signedIn = Boolean(details);
         return {
-          identity: { signedIn, email: null, plan: signedIn ? "API key" : null, organization: null, identity: null },
+          identity: { signedIn, email: null, plan: signedIn ? CODEX_API_KEY_PLAN : null, organization: null, identity: null },
           usage: {
             fetchedAt,
             windows: [],
