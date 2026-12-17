@@ -38,7 +38,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   const { theme, layout, host, store } = props;
   const { state, error, updatedAt } = useStore(store);
   const text = useText(theme);
-  const [adding, setAdding] = useState<{ family: Family; accountId?: string } | null>(null);
+  const [adding, setAdding] = useState<{ family: Family; accountId?: string; scope?: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const refreshUsage = useCallback(async () => {
     setRefreshing(true);
@@ -142,12 +142,12 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
                 compact={layout.compact}
                 store={store}
                 onAdd={() => setAdding({ family })}
-                onSignIn={(account) => setAdding({ family, accountId: account.id })}
+                onSignIn={(account, scope) => setAdding({ family, accountId: account.id, scope })}
               />
             ))
           : null}
 
-        <AutomationSettings theme={theme} compact={layout.compact} />
+        <AutomationSettings theme={theme} compact={layout.compact} claudeConfigDirs={state?.claudeConfigDirs === true} />
       </ScrollView>
 
       {adding?.family === "pi" ? (
@@ -161,6 +161,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
           store={store}
           family={adding.family}
           accountId={adding.accountId}
+          scope={adding.scope}
           onClose={() => setAdding(null)}
         />
       ) : null}
@@ -251,7 +252,7 @@ function FamilySection({
   compact: boolean;
   store: ZeroSubStore;
   onAdd(): void;
-  onSignIn(account: AccountView): void;
+  onSignIn(account: AccountView, scope?: string): void;
 }) {
   const text = useText(theme);
   return (
@@ -311,7 +312,7 @@ function FamilySection({
               paidFallback={state.paidApiFallback ?? false}
               ranks={accounts.filter((other) => other.family !== "pi" && other.auth !== "api").length}
               compact={compact}
-              onSignIn={() => onSignIn(account)}
+              onSignIn={(scope) => onSignIn(account, scope)}
             />
           ))}
           {!compact && row.length === 1 ? <View style={{ flex: 1 }} /> : null}
@@ -350,7 +351,8 @@ function AccountCard({
   ranks: number;
   /** A phone-sized screen: the header's buttons get a row of their own, so the name keeps its room. */
   compact: boolean;
-  onSignIn(): void;
+  /** With `scope`, signs the account in in its home in that provider's own config folder. */
+  onSignIn(scope?: string): void;
 }) {
   const text = useText(theme);
   const toast = useToast();
@@ -818,6 +820,27 @@ function AccountCard({
           <Text style={text.small}>Check for banked Fable resets in Claude under Settings → Usage.</Text>
         ) : null}
         {!signedOut && resets?.blockedReason ? <Text style={text.small}>{resets.blockedReason}</Text> : null}
+        {!signedOut && account.scopeHomes?.length ? (
+          <View style={{ gap: 6, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10 }}>
+            {account.scopeHomes.map((scope) => (
+              <View key={scope.folder} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text selectable style={[text.small, { flexShrink: 1 }]} numberOfLines={2}>
+                  {scope.folder} · {scope.signedIn ? "signed in" : "not signed in: its provider's agents don't use this account"}
+                </Text>
+                {scope.signedIn ? null : (
+                  <Button
+                    theme={theme}
+                    size="small"
+                    label="Sign in for this folder"
+                    accessibilityLabel={`Sign in for ${scope.folder}`}
+                    tooltip={`Sign ${account.label} in for agents of the provider whose config folder is ${scope.folder}, as the same account.`}
+                    onPress={() => onSignIn(scope.folder)}
+                  />
+                )}
+              </View>
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {/* Pinned to the bottom, so cards side by side line up however much each one shows. */}
@@ -861,7 +884,7 @@ function AccountCard({
               label={bedrock ? "Fix settings" : api ? "Fix key" : "Sign in"}
               tooltip={bedrock ? "Fix this account's AWS credentials, region or models" : api ? "Enter a working key for this account" : "Sign this account in again"}
               tooltipAlign="end"
-              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : onSignIn}
+              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : () => onSignIn()}
             />
           </View>
         ) : disabled ? (
@@ -1087,7 +1110,7 @@ function Avatar({ theme, label }: { theme: Theme; label: string }) {
   );
 }
 
-function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean }) {
+function AutomationSettings({ theme, compact, claudeConfigDirs }: { theme: Theme; compact: boolean; claudeConfigDirs: boolean }) {
   const settings = useSettings(preferences);
   const text = useText(theme);
   if (settings.status === "loading") return null;
@@ -1139,6 +1162,15 @@ function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean
             disabled={settings.saving}
             onValueChange={(shareMcpSignIns) => save({ shareMcpSignIns })}
           />
+          {claudeConfigDirs ? (
+            <SettingsSwitch
+              label="Route Claude providers with their own config folder"
+              hint="Off unless you turn it on. A Claude provider whose only own setting is a CLAUDE_CONFIG_DIR (a folder with other MCP servers, say) uses your Claude accounts too: each account gets a home in that folder, with that folder's MCP servers, settings and history, and is signed in there once from its card. Off, such a provider runs on whatever its folder is signed in to."
+              value={settings.values.routeClaudeConfigDirs}
+              disabled={settings.saving}
+              onValueChange={(routeClaudeConfigDirs) => save({ routeClaudeConfigDirs })}
+            />
+          ) : null}
           <SettingsSwitch
             label="Use banked resets when every account is out"
             hint="Spends one of the account's banked resets instead of stopping. Resets are scarce, so this is off unless you turn it on."

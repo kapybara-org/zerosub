@@ -142,7 +142,8 @@ describe("the preferences screen", () => {
       reset: vi.fn(async () => false),
     };
     paseo.settings = settings;
-    const draw = mount(PreferencesScreen, { theme, host: { label: "This Mac" }, onOpenAccounts: () => undefined } as never);
+    const store = { subscribe: () => () => undefined, getSnapshot: () => ({ state: null }) };
+    const draw = mount(PreferencesScreen, { theme, host: { label: "This Mac" }, store, onOpenAccounts: () => undefined } as never);
     // The box is uncontrolled, as Paseo's is: it shows the text it was mounted with, then what's typed.
     // A new key from one render to the next makes a new box, even a key it had before, and so does a
     // render without the box.
@@ -576,6 +577,25 @@ describe("the accounts screen", () => {
       expect(shown).not.toContain("Couldn't move");
       expect(shown).not.toContain("Moving its folder");
     });
+  });
+
+  it("signs a signed-out account in again from its card, for no config folder of a provider's own", () => {
+    const { surface, card } = setUp({ accounts: [account("work", { isDefault: true }), account("home", { status: "signed_out" })] });
+    const signIn = find(card("home")(), (element) => element.type === "Button" && element.props.label === "Sign in");
+    // React Native hands `onPress` the press event.
+    (signIn.props.onPress as (event: unknown) => void)({ nativeEvent: { pageX: 0, pageY: 0 } });
+    const modal = find(surface(), named("AddAccountModal"));
+    expect(modal.props).toMatchObject({ family: "claude", accountId: "home" });
+    expect(modal.props.scope).toBeUndefined();
+  });
+
+  it("signs an account in for a provider's config folder from its card", () => {
+    const { surface, card } = setUp({
+      accounts: [account("work", { isDefault: true, scopeHomes: [{ folder: "/srv/claude-a", signedIn: false }] }), account("home")],
+    });
+    const signIn = find(card("work")(), (element) => element.type === "Button" && element.props.label === "Sign in for this folder");
+    (signIn.props.onPress as (event: unknown) => void)({ nativeEvent: { pageX: 0, pageY: 0 } });
+    expect(find(surface(), named("AddAccountModal")).props).toMatchObject({ family: "claude", accountId: "work", scope: "/srv/claude-a" });
   });
 
   it("refreshes one Claude subscription account's usage from its card", () => {

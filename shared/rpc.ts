@@ -24,6 +24,11 @@ export const startLogin = defineRpc({
     proxy: z.string().trim().max(2048).optional(),
     /** A new Claude account starts on the default sessions folder, `~/.claude/sessions` (see `setAccountSessionsShared`). */
     shareSessions: z.boolean().optional(),
+    /**
+     * With `accountId`, sign that Claude account in in its home in this config folder of a provider's
+     * own (an entry of `scopeHomes` in `zerosub.state`), as the same account.
+     */
+    scope: z.string().min(1).max(4096).optional(),
   }),
   output: LoginViewSchema,
 });
