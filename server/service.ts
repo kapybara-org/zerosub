@@ -930,16 +930,26 @@ export class Service {
   }
 
   /**
-   * Reads which subscription accounts aren't signed in in their home in `main` (see
-   * `scopeSignedOut`). An API or AWS Bedrock account needs no sign-in there.
+   * Reads which subscription accounts aren't signed in in their home in `main`, as themselves (see
+   * `scopeSignedOut`, `claudeMainSignedIn`). An API or AWS Bedrock account needs no sign-in there.
    */
   private async checkScopeSignIns(main: string, state: StoredState): Promise<Set<string>> {
     const out = new Set<string>();
     for (const account of state.accounts) {
-      if (account.family === "claude" && account.auth !== "api" && !(await claudeMainSignedIn(main, account.id))) out.add(account.id);
+      if (account.family === "claude" && account.auth !== "api" && !(await claudeMainSignedIn(main, account.id, account.identity))) out.add(account.id);
     }
     this.scopeSignedOut.set(main, out);
     return out;
+  }
+
+  /**
+   * Whether no subscription account is signed in in its home in `main`, a config folder of an entry's
+   * own (see `scopeSignedOut`): that entry's agents then run on whatever the folder itself is signed
+   * in to, which paid fallback doesn't take them off. A paid account the user chose still takes them.
+   */
+  private noneSignedIn(state: StoredState, main: string | null | undefined): boolean {
+    const out = main ? this.scopeSignedOut.get(main) : undefined;
+    return !!out && state.accounts.every((account) => account.family !== "claude" || account.auth === "api" || out.has(account.id));
   }
 
   /**
@@ -1718,7 +1728,7 @@ export class Service {
       now,
       autoSwitch: this.prefs.autoSwitch,
       balanceNewAgents: this.prefs.balanceNewAgents,
-      paidFallback: this.prefs.paidApiFallback,
+      paidFallback: this.prefs.paidApiFallback && !this.noneSignedIn(state, main),
       paidApi: this.prefs.paidApiFallback,
       autoRedeem: this.prefs.autoRedeem,
       portable: adapter.portable,
@@ -2919,6 +2929,7 @@ export class Service {
     const now = Date.now();
     const model = this.agentModels.get(agentId);
     state = this.agentState(state, agentId);
+    if (this.noneSignedIn(state, this.agentMains.get(agentId))) paid = false;
     const routed = this.routeFor(state, agentId, family, exhausted, paid);
     if (routed && routed.account.id !== exhausted && !routed.skipped) {
       const usage = this.usage.get(routed.account.id);
@@ -4032,7 +4043,7 @@ export class Service {
       now,
       autoSwitch: this.prefs.autoSwitch,
       balanceNewAgents: this.prefs.balanceNewAgents,
-      paidFallback: paid,
+      paidFallback: paid && !this.noneSignedIn(state, this.agentMains.get(agentId)),
       paidApi: this.prefs.paidApiFallback,
       autoRedeem: this.prefs.autoRedeem,
       portable: this.adapters[family].portable,
@@ -6872,7 +6883,11 @@ export class Service {
     const adapter = this.adapters[session.family];
     const identity = await adapter.identity(session.home).catch(() => null);
     if (session.finishedAt) return; // Canceled while verifying.
-    if (!identity?.signedIn) return this.failLogin(session, "Sign-in finished, but the account isn't signed in. Try again.");
+    if (!identity?.signedIn) {
+      // A folder's home keeps no sign-in that couldn't be checked: it may be another account's (see `finishScopeLogin`).
+      if (session.scope && session.home) await adapter.logout(session.home).catch(() => undefined);
+      return this.failLogin(session, "Sign-in finished, but the account isn't signed in. Try again.");
+    }
 
     const state = await this.store.read();
     const existing = findAccount(state, session.accountId);

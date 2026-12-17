@@ -1198,14 +1198,30 @@ export function prepareClaudeMainHome(main: string, accountId: string, accountHo
 }
 
 /**
- * Whether the account is signed in in its home in `main`: its credential store there holds a Claude
- * sign-in with a token. Claude Code marks a sign-in whose refresh was refused by blanking its tokens
- * (`accessToken` and `refreshToken` empty, `expiresAt` 0), which counts as not signed in here, and
- * only here: it says nothing of the account's sign-in anywhere else.
+ * Whether the account is signed in in its home in `main`, as itself: its credential store there
+ * holds a Claude sign-in with a token, and Claude Code recorded that sign-in (`oauthAccount` in the
+ * home's `.claude.json`) as `identity`, the account's. One as anyone else (a `/login` in a session
+ * there, or a sign-in whose check never finished) isn't the account's. Claude Code marks a sign-in
+ * whose refresh was refused by blanking its tokens (`accessToken` and `refreshToken` empty,
+ * `expiresAt` 0), which counts as not signed in here, and only here: it says nothing of the
+ * account's sign-in anywhere else.
  */
-export async function claudeMainSignedIn(main: string, accountId: string): Promise<boolean> {
-  const store = await readJsonObject(join(claudeMainHome(main, accountId), CLAUDE_CREDENTIALS));
-  return holdsMcpToken(store?.claudeAiOauth);
+export async function claudeMainSignedIn(main: string, accountId: string, identity: string | null): Promise<boolean> {
+  const home = claudeMainHome(main, accountId);
+  const store = await readJsonObject(join(home, CLAUDE_CREDENTIALS));
+  return holdsMcpToken(store?.claudeAiOauth) && signedInAs((await readJsonObject(join(home, ".claude.json")))?.oauthAccount, identity);
+}
+
+/**
+ * Whether `profile`, the `oauthAccount` Claude Code recorded, is the account known as `identity`:
+ * `<organization>|<email>`, or `personal|<email>` when Claude named no organization (see
+ * `ClaudeAdapter.identity`).
+ */
+function signedInAs(profile: unknown, identity: string | null): boolean {
+  const split = identity?.indexOf("|") ?? -1;
+  if (!identity || split < 0 || !isObject(profile) || typeof profile.emailAddress !== "string") return false;
+  const organization = identity.slice(0, split);
+  return profile.emailAddress.toLowerCase() === identity.slice(split + 1) && (organization === "personal" || profile.organizationUuid === organization);
 }
 
 /** Whether the account already has a home in `main` (see `claudeMainHome`). */
@@ -1247,7 +1263,12 @@ export async function pruneClaudeMainHomes(
     if (mains !== undefined && marker && mains.has(marker.main)) {
       if (marker.unusedSince !== undefined) await writeJsonAtomically(join(folder, MAIN_MARKER), { main: marker.main } satisfies MainMarker);
     } else if (mains !== undefined && marker) {
-      const gone = !(await lstat(marker.main).catch(() => null));
+      // Only a folder that's missing is gone: one that can't be looked at just now (EACCES, EIO, a
+      // network mount away) waits out the week, as one missing from the config does.
+      const gone = await lstat(marker.main).then(
+        () => false,
+        (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""),
+      );
       unused = gone || (marker.unusedSince !== undefined && now - marker.unusedSince >= UNUSED_MAIN_KEEP_MS);
       if (!unused && marker.unusedSince === undefined) await writeJsonAtomically(join(folder, MAIN_MARKER), { main: marker.main, unusedSince: now } satisfies MainMarker);
     } else {

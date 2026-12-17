@@ -1,6 +1,6 @@
 import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { preferences } from "../shared/preferences";
 import type { EnvPatch, FamilyAdapter, Identity, LoginHandle } from "./adapter";
@@ -87,8 +87,19 @@ async function folder(dir: string, name: string): Promise<void> {
   await writeFile(join(dir, "CLAUDE.md"), `# ${name}\n`);
 }
 
-/** Claude Code signing an account in in `home` (`claude auth login` there). */
-const signIn = (home: string, token: string) => write(join(home, ".credentials.json"), { claudeAiOauth: login(token, 9_000) });
+/**
+ * Claude Code signing `as` in in `home` (`claude auth login` there): its token, and who it is in
+ * `.claude.json`. The account whose home it is, as `stored` names it, unless given.
+ */
+async function signIn(home: string, token: string, as = `org|${basename(home)}@example.com`): Promise<void> {
+  await write(join(home, ".credentials.json"), { claudeAiOauth: login(token, 9_000) });
+  const [organizationUuid, emailAddress] = as.split("|");
+  const config = await read(join(home, ".claude.json")).catch(() => ({}));
+  await write(join(home, ".claude.json"), { ...config, oauthAccount: { emailAddress, organizationUuid } });
+}
+
+/** Whether the account is signed in for `dir` as itself, as `stored` names it. */
+const signedInFor = (dir: string, id: string) => claudeMainSignedIn(dir, id, `org|${id}@example.com`);
 
 describe.skipIf(notLinux)("which Claude provider entries have a config folder of their own", () => {
   it("is one whose only credential setting is an absolute CLAUDE_CONFIG_DIR that's a folder", () => {
@@ -242,13 +253,26 @@ describe("an account's home in a config folder of its own", () => {
     const primary = await account("claude-a", "a");
     const home = await prepareClaudeMainHome(scope, "claude-a", primary);
     expect(await lstat(join(home, ".credentials.json")).catch(() => null)).toBeNull();
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(false);
+    expect(await signedInFor(scope, "claude-a")).toBe(false);
 
     await signIn(home, "scope-grant");
     await prepareClaudeMainHome(scope, "claude-a", primary);
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     expect((await read(join(home, ".credentials.json"))).claudeAiOauth).toEqual(login("scope-grant", 9_000));
     expect((await read(join(primary, ".credentials.json"))).claudeAiOauth).toEqual(login("a", 1_000));
+  });
+
+  it("is signed in there only as the account itself, never as whoever a /login in a session there signed in", async () => {
+    const home = await prepareClaudeMainHome(scope, "claude-a", null);
+    await signIn(home, "grant-a");
+    expect(await claudeMainSignedIn(scope, "claude-a", "org|claude-a@example.com")).toBe(true);
+    // Claude named no organization for the account: its email tells.
+    expect(await claudeMainSignedIn(scope, "claude-a", "personal|claude-a@example.com")).toBe(true);
+    // The same person in another organization is another subscription.
+    expect(await claudeMainSignedIn(scope, "claude-a", "other|claude-a@example.com")).toBe(false);
+    expect(await claudeMainSignedIn(scope, "claude-a", null)).toBe(false);
+    await signIn(home, "grant-b", "org|someone-else@example.com");
+    expect(await signedInFor(scope, "claude-a")).toBe(false);
   });
 
   it("takes Claude Code's mark of a refused refresh as signed out in that home only, never anywhere else", async () => {
@@ -263,8 +287,8 @@ describe("an account's home in a config folder of its own", () => {
     await prepareClaudeMainHome(scope, "claude-a", primary);
     await prepareClaudeMainHome(other, "claude-a", primary);
     await prepareClaudeHome(primary, true);
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(false);
-    expect(await claudeMainSignedIn(other, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(false);
+    expect(await signedInFor(other, "claude-a")).toBe(true);
     expect(await readFile(join(primary, ".credentials.json"), "utf8")).toBe(before);
     expect((await read(join(inB, ".credentials.json"))).claudeAiOauth).toEqual(login("grant-b", 9_000));
 
@@ -315,7 +339,7 @@ describe("an account's home in a config folder of its own", () => {
     } finally {
       vi.useRealTimers();
     }
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     expect((await read(join(home, "settings.json"))).env).toEqual({ MOVED: "1" });
     // Its new place is an account's home: an entry pointing there pins it, as at the old place.
     setAccountHomes([moved]);
@@ -352,18 +376,41 @@ describe("an account's home in a config folder of its own", () => {
     const start = Date.now();
     // A read that missed the folder (its settings.json half written, the entry renamed): nothing goes.
     await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start);
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     // Used again: the week starts over.
     await pruneClaudeMainHomes(new Set(["claude-a"]), new Set([scope]), logout, start + 1_000);
     await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + UNUSED_MAIN_KEEP_MS);
     await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + UNUSED_MAIN_KEEP_MS + 2_000);
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     expect(loggedOut).toEqual([]);
     // Unused for a whole week: signed out, then gone.
     await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + 2 * UNUSED_MAIN_KEEP_MS);
     expect(loggedOut).toEqual([home]);
     expect(await lstat(home).catch(() => null)).toBeNull();
     expect(await claudeMainsOnDisk()).toEqual([]);
+  });
+
+  it("keeps a folder's homes for the week while the folder can't be looked at, and only drops them at once when it's gone", async () => {
+    const home = await prepareClaudeMainHome(scope, "claude-a", null);
+    await signIn(home, "grant");
+    const loggedOut: string[] = [];
+    const logout = async (target: string) => {
+      loggedOut.push(target);
+    };
+    // A link to itself on its path can't be looked at (ELOOP), as a mount that's away can't (EIO, ESTALE).
+    const scopes = join(root, "scopes");
+    await rm(scopes, { recursive: true });
+    await symlink(scopes, scopes);
+    const start = Date.now();
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start);
+    expect(loggedOut).toEqual([]);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
+    // A file where a folder on its path was: it's gone.
+    await rm(scopes);
+    await writeFile(scopes, "");
+    await pruneClaudeMainHomes(new Set(["claude-a"]), new Set(), logout, start + 1_000);
+    expect(loggedOut).toEqual([home]);
+    expect(await lstat(home).catch(() => null)).toBeNull();
   });
 
   it("signs a removed account's home out before deleting it, and only one signed in", async () => {
@@ -413,7 +460,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
         return { signedIn, email: signedIn ? signsInAs.identity.split("|")[1]! : null, plan: null, organization: null, identity: signedIn ? signsInAs.identity : null };
       },
       login: async (home: string | null): Promise<LoginHandle> => {
-        if (home) await signIn(home, "fresh");
+        if (home) await signIn(home, "fresh", signsInAs.identity);
         return { progress: { step: "starting", url: null, codeUrl: null, userCode: null, message: null }, onProgress: () => undefined, submitCode: async () => undefined, cancel: () => undefined, finished: Promise.resolve({ ok: true, message: null }) };
       },
       logout: async (home: string) => {
@@ -491,7 +538,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     const login = await service.startLogin("claude", "browser", "claude-a", undefined, undefined, scope);
     expect(login.scope).toBe(scope);
     await vi.waitFor(async () => expect((await service.view(paseo as never)).logins.find((entry) => entry.id === login.id)?.step).toBe("done"));
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     expect((await service.view(paseo as never)).accounts.find((entry) => entry.id === "claude-a")?.scopeHomes).toEqual([{ folder: scope, signedIn: true }]);
     expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
     await service.stop();
@@ -503,8 +550,42 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     const login = await service.startLogin("claude", "browser", "claude-a", undefined, undefined, scope);
     await vi.waitFor(async () => expect((await service.view(paseo as never)).logins.find((entry) => entry.id === login.id)?.step).toBe("failed"));
     expect(claude.loggedOut).toEqual([claudeMainHome(scope, "claude-a")]);
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(false);
+    expect(await signedInFor(scope, "claude-a")).toBe(false);
     await expect(service.startLogin("claude", "browser", "claude-a", undefined, undefined, other)).rejects.toThrow(/No Claude provider/);
+    await service.stop();
+  });
+
+  it("signs its folder's home out again when who signed in there can't be checked", async () => {
+    const { service, claude, paseo, open } = await setUp(true, { identity: "org|someone-else@example.com" });
+    await open("agent-0", "claude-a"); // Reads the config.
+    // `claude auth status` fails once the sign-in has finished.
+    claude.identity = async () => {
+      throw new Error("Could not read Claude sign-in status");
+    };
+    const login = await service.startLogin("claude", "browser", "claude-a", undefined, undefined, scope);
+    await vi.waitFor(async () => expect((await service.view(paseo as never)).logins.find((entry) => entry.id === login.id)?.step).toBe("failed"));
+    expect(claude.loggedOut).toEqual([claudeMainHome(scope, "claude-a")]);
+    expect((await service.view(paseo as never)).accounts.find((entry) => entry.id === "claude-a")?.scopeHomes).toEqual([{ folder: scope, signedIn: false }]);
+    await service.stop();
+  });
+
+  it("never takes a sign-in there as another account for the account's, one whose check was canceled included", async () => {
+    const { service, claude, paseo, open } = await setUp(true, { identity: "org|someone-else@example.com" });
+    await open("agent-0", "claude-a"); // Reads the config.
+    // `claude auth status` in the folder's home answers only once the sign-in has been canceled.
+    const home = claudeMainHome(scope, "claude-a");
+    const status = claude.identity;
+    let answer = () => undefined as void;
+    claude.identity = (target) => (target === home ? new Promise((resolve) => (answer = () => resolve(status(target)))) : status(target));
+    const login = await service.startLogin("claude", "browser", "claude-a", undefined, undefined, scope);
+    await vi.waitFor(async () => expect((await service.view(paseo as never)).logins.find((entry) => entry.id === login.id)?.step).toBe("verifying"));
+    await service.cancelLogin(login.id);
+    answer();
+    // Left as it is (a sign-in started since may be using the home), but not taken for the account's.
+    expect(claude.loggedOut).toEqual([]);
+    expect(await signedInFor(scope, "claude-a")).toBe(false);
+    expect((await service.view(paseo as never)).accounts.find((entry) => entry.id === "claude-a")?.scopeHomes).toEqual([{ folder: scope, signedIn: false }]);
+    expect(await open("agent-1", "claude-a")).toBeUndefined();
     await service.stop();
   });
 
@@ -525,7 +606,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
    * `paseo` with these agents open and idle, whose reload opens the session again through the
    * session-open hook, as Paseo 0.16's does. Each reload's environment and each timeline note is kept.
    */
-  const withAgents = (service: Service, paseo: object, agents: Array<{ id: string; provider: string }>) => {
+  const withAgents = (service: Service, paseo: object, agents: Array<{ id: string; provider: string; currentModeId?: string }>) => {
     const notes: Array<Record<string, unknown>> = [];
     const opened: Array<Record<string, unknown> | undefined> = [];
     const snapshot = (agent: { id: string; provider: string }) => ({ ...agent, status: "idle", archivedAt: null, lastUserMessageAt: new Date(Date.now() - 10 * 60_000).toISOString(), labels: {} });
@@ -560,7 +641,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     await open("agent-0", "claude-a"); // Reads the config with the preference off: no folder is routed.
     service.setPreferences(preferences.schema.parse({ routeClaudeConfigDirs: true }));
     await internals(service).syncClaudeMainHomes();
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     await service.stop();
   });
 
@@ -656,7 +737,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     });
     await internals(service).syncClaudeMainHomes();
     expect(claude.loggedOut).toEqual([]);
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     // Moved off it: now its home there is signed out, then deleted.
     await store.update((draft) => {
       delete draft.sessions["agent-1"];
@@ -683,7 +764,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     } finally {
       vi.useRealTimers();
     }
-    expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    expect(await signedInFor(scope, "claude-a")).toBe(true);
     await service.stop();
   });
 
@@ -779,6 +860,30 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     } finally {
       vi.useRealTimers();
     }
+    await service.stop();
+  });
+
+  it("isn't put on a paid key by paid fallback while no account is signed in for its folder: it runs on what the folder is signed in to", async () => {
+    const { service, store, paseo, a, b, open } = await setUp(true);
+    service.setPreferences(preferences.schema.parse({ routeClaudeConfigDirs: true, paidApiFallback: true }));
+    const key = await account("claude-key");
+    await store.update((draft) => {
+      draft.accounts.push({ ...stored("claude-key", key), auth: "api", identity: "api|anthropic|0123456789abcdef" });
+    });
+    expect(await open("agent-1", "claude-a")).toBeUndefined();
+    // A plain agent starts on the default, which has room.
+    expect((await open("agent-2", "claude"))?.env.CLAUDE_CONFIG_DIR).toBe(b);
+    // Nor is one on its folder's own login moved onto the key, in a mode the key can run.
+    const { host, opened } = withAgents(service, paseo, [{ id: "agent-0", provider: "claude-a", currentModeId: "acceptEdits" }]);
+    expect((await service.view(host)).agents.find((entry) => entry.agentId === "agent-0")).toBeUndefined();
+    expect((await service.alignSessions(host)).reopened).toEqual([]);
+    expect(opened).toEqual([]);
+    // Once an account is signed in there, paid fallback takes the folder's agents as any other once that's out.
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    await store.update((draft) => {
+      Object.assign(draft.accounts.find((entry) => entry.id === "claude-a")!, { limitedUntil: new Date(Date.now() + 3_600_000).toISOString(), limitKind: "window" });
+    });
+    expect((await open("agent-3", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-key"));
     await service.stop();
   });
 });
