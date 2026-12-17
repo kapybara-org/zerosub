@@ -119,6 +119,15 @@ function realOrSame(path: string): string {
   }
 }
 
+/** Whether `path` is a folder; false when it can't be looked at (EACCES, ELOOP and the like), not only when it's missing. */
+function isFolder(path: string): boolean {
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  } catch {
+    return false;
+  }
+}
+
 function isInside(path: string, folder: string): boolean {
   const inside = relative(folder, path);
   return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
@@ -144,7 +153,7 @@ export function ownClaudeMain(entry: Record<string, unknown> | undefined): strin
   if (typeof dir !== "string" || !isAbsolute(dir.trim())) return null;
   if (signsInOtherwise(env)) return null;
   const path = resolve(dir.trim());
-  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return null;
+  if (!isFolder(path)) return null;
   const real = realOrSame(path);
   const ours = [dataDir(), realOrSame(dataDir())];
   if ([path, real].some((candidate) => accountHomes.has(candidate) || ours.some((folder) => isInside(candidate, folder)))) return null;

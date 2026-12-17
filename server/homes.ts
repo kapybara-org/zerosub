@@ -7,7 +7,7 @@ import { BEDROCK_FILE, bedrockSettings, isBedrockHome, readBedrockAccount } from
 import { Mutex, readJson } from "./json-file";
 import { NO_PROXY_KEYS, PROXY_KEYS, REQUIRED_NO_PROXY, bypassesProxy, maskProxy, noProxyFromEnv, proxyFromEnv, withClaudeNoProxy, withRequiredNoProxy, withoutClaudeDomains, withoutDomains } from "./proxy";
 import { providerEnv } from "./provider-env";
-import { homesDir, isOwnHome, mainClaudeDir, mainClaudeGlobalConfig, mainClaudeStorageDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, mainsDir } from "./paths";
+import { homesDir, isOwnHome, isOwnMainHome, mainClaudeDir, mainClaudeGlobalConfig, mainClaudeStorageDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, mainsDir } from "./paths";
 
 /**
  * A managed account home is a real directory holding that account's own credentials and account
@@ -61,9 +61,9 @@ async function syncOverlay(home: string, spec: OverlaySpec): Promise<void> {
   await mkdir(home, { recursive: true, mode: 0o700 });
   await mkdir(spec.main, { recursive: true, mode: 0o700 });
   for (const directory of spec.shareDirs) await mkdir(join(spec.main, directory), { recursive: true });
-  // A home that isn't ZeroSub's own (see `isOwnHome`) is the user's: a link there is only changed or
-  // dropped when it points into main, as the ones made here do. One the user made elsewhere stays.
-  const own = await isOwnHome(home);
+  // A home that isn't ZeroSub's own (see `isOwnHome`, `isOwnMainHome`) is the user's: a link there is
+  // only changed or dropped when it points into main, as the ones made here do. One the user made elsewhere stays.
+  const own = (await isOwnHome(home)) || (await isOwnMainHome(home));
   const mains = [resolve(spec.main), await realpath(spec.main).catch(() => resolve(spec.main))];
   const ours = async (link: string) => {
     if (own) return true;
@@ -635,9 +635,10 @@ async function readSettings(path: string): Promise<Json | null> {
  * `from` says where main's settings are (the CLI's own folder unless given) and which account the
  * home is: its own unless given. A home in another config folder (see `prepareClaudeMainHome`) is
  * given the account's home, or null for the CLI login: the account's overrides there (its proxy,
- * key or AWS Bedrock settings) then go under the ones this home saved itself.
+ * key or AWS Bedrock settings) then go under the ones this home saved itself. For the CLI login,
+ * `proxy` is its own (see `readMainProxy`), which goes there as an added account's own does.
  */
-async function syncClaudeSettings(home: string, from: { main: string; account: string | null } = { main: mainClaudeDir(), account: home }): Promise<void> {
+async function syncClaudeSettings(home: string, from: { main: string; account: string | null; proxy?: string | null } = { main: mainClaudeDir(), account: home }): Promise<void> {
   const target = join(home, "settings.json");
   const overrides = join(home, ACCOUNT_SETTINGS);
   const current = await lstat(target).catch(() => null);
@@ -655,7 +656,7 @@ async function syncClaudeSettings(home: string, from: { main: string; account: s
   }
   // Read before folding: it tells main's entries in a saved list from the account's own.
   const main = (await readSettings(join(from.main, "settings.json"))) ?? {};
-  const base = from.account && from.account !== home ? ((await readSettings(join(from.account, ACCOUNT_SETTINGS))) ?? {}) : {};
+  const base = from.account && from.account !== home ? ((await readSettings(join(from.account, ACCOUNT_SETTINGS))) ?? {}) : proxySettings(from.proxy ?? null);
   if (current?.isFile()) {
     const folded = await foldSavedSettings(home, account, mergeSettings(main, base));
     if (folded) {
@@ -810,6 +811,11 @@ function stringEnv(settings: Json | null): Record<string, string> {
 /** The proxy set in the account's own settings, or null when it uses whatever it inherits. */
 export async function readAccountProxy(home: string): Promise<string | null> {
   return proxyFromEnv(stringEnv(await readSettings(join(home, ACCOUNT_SETTINGS)).catch(() => null)));
+}
+
+/** Overrides that send Claude Code through `proxy`, all four proxy variables set as `writeAccountProxy` sets them; none without one. */
+function proxySettings(proxy: string | null): Json {
+  return proxy ? { env: Object.fromEntries(PROXY_KEYS.map((key) => [key, proxy])) } : {};
 }
 
 /**
@@ -1163,7 +1169,8 @@ async function syncApprovedKeys(home: string, from: string): Promise<void> {
  * ones linked into it, its `.claude.json` seeded and kept in step from `main`'s, its settings
  * generated from `main`'s, and MCP sign-ins shared with `main`'s store only. The account's overrides
  * (its proxy, key or AWS Bedrock settings) come from `accountHome`, its own home (null for the CLI
- * login), under the ones this home saved itself.
+ * login), under the ones this home saved itself. The CLI login's own proxy (`mainProxy`, see
+ * `readMainProxy`) goes there the same way, in all four proxy variables.
  *
  * Its Claude sign-in is its own, never a copy of the account's: Claude Code coordinates a token
  * refresh only between processes that share the credential store (its `.storage-write.lock`), and
@@ -1171,7 +1178,7 @@ async function syncApprovedKeys(home: string, from: string): Promise<void> {
  * shared store would mix `main`'s MCP sign-ins with every other folder's. A subscription account is
  * signed in here once with `claude auth login` (see `Service.startLogin`), as the same account.
  */
-export function prepareClaudeMainHome(main: string, accountId: string, accountHome: string | null, wanted?: () => Promise<boolean>): Promise<string> {
+export function prepareClaudeMainHome(main: string, accountId: string, accountHome: string | null, wanted?: () => Promise<boolean>, mainProxy: string | null = null): Promise<string> {
   const home = claudeMainHome(main, accountId);
   return withHome(home, async () => {
     await stillWanted(wanted);
@@ -1182,7 +1189,7 @@ export function prepareClaudeMainHome(main: string, accountId: string, accountHo
     if (!(await readMainMarker(folder))) await writeJsonAtomically(join(folder, MAIN_MARKER), { main: resolve(main) } satisfies MainMarker);
     await syncOverlay(home, { main, shareDirs: CLAUDE_SHARED_DIRS, isPrivate: claudePrivate });
     await syncClaudeGlobalConfig(home, join(main, ".claude.json"));
-    await syncClaudeSettings(home, { main, account: accountHome });
+    await syncClaudeSettings(home, { main, account: accountHome, proxy: mainProxy });
     await syncApprovedKeys(home, accountHome ? join(accountHome, ".claude.json") : mainClaudeGlobalConfig());
     await syncClaudeMcpOAuth(home, main).catch((error: unknown) => console.warn(`[ZeroSub] could not share MCP sign-ins with ${home}`, error instanceof Error ? error.message : error));
     lastSync.set(home, Date.now());

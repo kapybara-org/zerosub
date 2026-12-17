@@ -99,6 +99,7 @@ import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainHome, claudeMainSignedI
 import { Mutex } from "./json-file";
 import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
+import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
@@ -908,7 +909,7 @@ export class Service {
       if (!(await stat(main).catch(() => null))?.isDirectory()) continue;
       for (const account of claude) {
         if (this.moving.has(account.id) || !(await hasClaudeMainHome(main, account.id))) continue;
-        await prepareClaudeMainHome(main, account.id, this.homeNow(account), this.stillHas(account)).catch((error: unknown) =>
+        await this.prepareMainHome(main, account, this.homeNow(account)).catch((error: unknown) =>
           log(`could not refresh the home of ${account.label} in ${main}`, error),
         );
       }
@@ -1829,6 +1830,16 @@ export class Service {
   }
 
   /**
+   * Makes or brings in step the account's home in `main` (see `prepareClaudeMainHome`), with the
+   * overrides of `home`, its own home now. The CLI login has none: its own proxy, the one its card
+   * shows (see `readMainProxy`), goes there instead.
+   */
+  private async prepareMainHome(main: string, account: StoredAccount, home: string | null): Promise<string> {
+    const proxy = account.kind === "main" ? (await readMainProxy()).proxy : null;
+    return prepareClaudeMainHome(main, account.id, home, this.stillHas(account), proxy);
+  }
+
+  /**
    * The account's home in `main` for a session opening there (see `prepareClaudeMainHome`). Routing
    * doesn't wait for a move of the account's own home, which that home's settings are made from: while
    * one is under way or on record, the home in `main` is used as it was last made, and one not made
@@ -1838,7 +1849,7 @@ export class Service {
     const moving = async () => this.moving.has(account.id) || (await this.store.read()).moves[account.id] !== undefined;
     if (!(await moving())) {
       try {
-        return await prepareClaudeMainHome(main, account.id, home, this.stillHas(account));
+        return await this.prepareMainHome(main, account, home);
       } catch (error) {
         // A move that started meanwhile is why, not the account being gone.
         if (!(await moving())) throw error;
@@ -6775,7 +6786,7 @@ export class Service {
     const id = randomBytes(6).toString("hex");
     const home =
       main !== null && existing
-        ? await prepareClaudeMainHome(main, existing.id, this.homeNow(existing), this.stillHas(existing))
+        ? await this.prepareMainHome(main, existing, this.homeNow(existing))
         : existing
           ? existing.home
           : join(homesDir(), `${family}-${id}`);

@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ import {
   setShareMcpSignIns,
   UNUSED_MAIN_KEEP_MS,
 } from "./homes";
+import { writeMainProxy } from "./main-proxy";
 import { providerEnv, rememberProviderEnvs } from "./provider-env";
 import { Reopener } from "./reopen";
 import { Service } from "./service";
@@ -161,6 +162,27 @@ describe.skipIf(notLinux)("which Claude provider entries have a config folder of
     expect(claudeMainOf("claude")).toBe(scope);
     expect(providerEnv("claude")).toEqual({ HTTPS_PROXY: "http://provider:1" });
   });
+
+  it("leaves an entry whose folder can't be looked at as configured, and routes every other entry as before", async () => {
+    // A link to itself can't be looked at (ELOOP), as a folder in another user's home can't (EACCES).
+    const loop = join(root, "loop");
+    await symlink(loop, loop);
+    expect(ownClaudeMain({ env: { CLAUDE_CONFIG_DIR: loop } })).toBeNull();
+    setClaudeMains(true);
+    const routed = await new FamilyResolver().resolve(
+      paseoWith({
+        claude: { env: { ANTHROPIC_API_KEY: "sk-own" } },
+        "claude-a": { extends: "claude", env: { CLAUDE_CONFIG_DIR: scope } },
+        "claude-loop": { extends: "claude", env: { CLAUDE_CONFIG_DIR: loop } },
+        "codex-team": { extends: "codex" },
+      }),
+    );
+    expect(routed.claude).toBeUndefined();
+    expect(routed["claude-loop"]).toBeUndefined();
+    expect(routed["claude-a"]).toBe("claude");
+    expect(routed["codex-team"]).toBe("codex");
+    expect(claudeMainOf("claude-a")).toBe(scope);
+  });
 });
 
 describe("an account's home in a config folder of its own", () => {
@@ -189,6 +211,31 @@ describe("an account's home in a config folder of its own", () => {
     // The account's home in the CLI's folder is where it always was, with the CLI's folder's entries.
     expect(await readlink(join(primary, "CLAUDE.md"))).toBe(join(main, "CLAUDE.md"));
     expect((await read(join(primary, ".claude.json"))).mcpServers).toEqual({ cli: { url: "https://cli.example" } });
+  });
+
+  it("follows a link in that folder that's pointed elsewhere or replaced, as a home in the CLI's folder does", async () => {
+    const dotfiles = join(root, "dotfiles");
+    for (const dir of ["skills-a", "skills-b"]) await mkdir(join(dotfiles, dir), { recursive: true });
+    await writeFile(join(dotfiles, "CLAUDE.md"), "# dotfiles\n");
+    await symlink(join(dotfiles, "skills-a"), join(scope, "skills"));
+    await symlink(join(dotfiles, "CLAUDE.md"), join(scope, "CLAUDE.md"));
+    const home = await prepareClaudeMainHome(scope, "claude-a", null);
+    expect(await readlink(join(home, "skills"))).toBe(join(dotfiles, "skills-a"));
+    expect(await readlink(join(home, "CLAUDE.md"))).toBe(join(dotfiles, "CLAUDE.md"));
+
+    await rm(join(scope, "skills"));
+    await symlink(join(dotfiles, "skills-b"), join(scope, "skills"));
+    await rm(join(scope, "CLAUDE.md"));
+    await writeFile(join(scope, "CLAUDE.md"), "# scope\n");
+    // Past the 30-second gap between full syncs.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+    try {
+      await prepareClaudeMainHome(scope, "claude-a", null);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await readlink(join(home, "skills"))).toBe(join(dotfiles, "skills-b"));
+    expect(await readlink(join(home, "CLAUDE.md"))).toBe(join(scope, "CLAUDE.md"));
   });
 
   it("holds no copy of the account's sign-in: it's signed in only once signed in there itself", async () => {
@@ -657,6 +704,36 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     expect((await store.read()).sessions["agent-1"]?.accountId).toBe("claude-main");
     // It ran on no account before: the note names none.
     expect(notes).toMatchObject([{ from: null, to: "claude-main", outcome: "switched" }]);
+    await service.stop();
+  });
+
+  it("gives the CLI login's home there the CLI login's own proxy, the one its card shows, and a change of it at once", async () => {
+    const { service, store, paseo, open } = await setUp(true, { identity: "org|claude-main@example.com" });
+    await write(join(scope, "settings.json"), { env: { CLIENT: "a" } });
+    // Set in the CLI's own settings, which ZeroSub reads as the CLI login's own proxy.
+    await write(join(main, "settings.json"), { env: { HTTPS_PROXY: "http://proxy-a:3128" } });
+    await store.update((draft) => {
+      draft.defaults.claude = "claude-main";
+    });
+    await open("agent-0", "claude-a"); // Reads the config.
+    const login = await service.startLogin("claude", "browser", "claude-main", undefined, undefined, scope);
+    await vi.waitFor(async () => expect((await service.view(paseo as never)).logins.find((entry) => entry.id === login.id)?.step).toBe("done"));
+    const home = claudeMainHome(scope, "claude-main");
+    const proxied = (proxy: string) => ({ CLIENT: "a", https_proxy: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, HTTP_PROXY: proxy });
+    expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(home);
+    const env = (await read(join(home, "settings.json"))).env;
+    expect(env).toMatchObject(proxied("http://proxy-a:3128"));
+    // With the no-proxy list an added account's own proxy gets.
+    expect(env.NO_PROXY).toContain("localhost");
+
+    // Kept in ZeroSub instead, and changed there: the next session goes through the new one.
+    await write(join(main, "settings.json"), {});
+    await writeMainProxy("http://proxy-b:3128");
+    await open("agent-2", "claude-a");
+    expect((await read(join(home, "settings.json"))).env).toMatchObject(proxied("http://proxy-b:3128"));
+    await writeMainProxy(null);
+    await open("agent-3", "claude-a");
+    expect((await read(join(home, "settings.json"))).env).toEqual({ CLIENT: "a" });
     await service.stop();
   });
 

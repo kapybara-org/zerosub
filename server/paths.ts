@@ -162,3 +162,15 @@ export async function isOwnHome(home: string): Promise<boolean> {
   const entry = await lstat(path).catch(() => null);
   return !entry?.isSymbolicLink();
 }
+
+/**
+ * Whether `home` is a folder ZeroSub made for an account in a provider entry's own Claude config
+ * folder (see `claudeMainHome`): one of its own two levels down in `mainsDir()`, not a link to one
+ * elsewhere, and never a CLI's own home.
+ */
+export async function isOwnMainHome(home: string): Promise<boolean> {
+  const path = resolve(home);
+  if (dirname(dirname(path)) !== mainsDir() || holdsCliHome(path)) return false;
+  const entry = await lstat(path).catch(() => null);
+  return !entry?.isSymbolicLink();
+}
