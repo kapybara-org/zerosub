@@ -931,15 +931,33 @@ export class Service {
 
   /**
    * Reads which subscription accounts aren't signed in in their home in `main`, as themselves (see
-   * `scopeSignedOut`, `claudeMainSignedIn`). An API or AWS Bedrock account needs no sign-in there.
+   * `scopeSignedOut`, `claudeMainSignedIn`). An API or AWS Bedrock account needs no sign-in there, but
+   * an API account whose key would cross a proxy there as plain http:// is out too (see `folderClearText`).
    */
   private async checkScopeSignIns(main: string, state: StoredState): Promise<Set<string>> {
     const out = new Set<string>();
     for (const account of state.accounts) {
-      if (account.family === "claude" && account.auth !== "api" && !(await claudeMainSignedIn(main, account.id, account.identity))) out.add(account.id);
+      if (account.family !== "claude") continue;
+      if (account.auth === "api" ? await this.folderClearText(main, account) : !(await claudeMainSignedIn(main, account.id, account.identity))) out.add(account.id);
     }
     this.scopeSignedOut.set(main, out);
     return out;
+  }
+
+  /**
+   * The proxy an API account's key would cross as plain http:// in `main`, read from its home there
+   * (made from `main`'s settings, whose env may carry a proxy) or, before it has one, from `main`'s
+   * own settings; null when none would. A proxy of the account's own is the user's to trust, as when
+   * it was added (see `refuseClearText`).
+   */
+  private async folderClearText(main: string, account: StoredAccount): Promise<string | null> {
+    const adapter = this.adapters.claude;
+    const home = this.homeNow(account);
+    if (!home || account.auth !== "api" || isBedrockAccount(account) || !adapter.clearTextProxy) return null;
+    const api = await adapter.api?.(home).catch(() => null);
+    if (!api || !plainHttp(api.baseUrl) || (await adapter.proxyState?.(home).catch(() => null))?.own) return null;
+    const there = (await hasClaudeMainHome(main, account.id)) ? claudeMainHome(main, account.id) : main;
+    return adapter.clearTextProxy(there, api.baseUrl);
   }
 
   /**
@@ -1833,6 +1851,9 @@ export class Service {
     // whatever that folder itself is signed in to.
     if (main) {
       const own = await this.claudeMainHomeFor(main, account, home);
+      // Read again as just made: a proxy the folder gained since its sign-ins were read would carry the key too.
+      const through = await this.folderClearText(main, account);
+      if (through) throw new Error(`${account.label} sends its key over plain http://, and in ${shownPath(main)} it would go through ${maskProxy(through)}, which could read it.`);
       patch.CLAUDE_CONFIG_DIR = own;
       patch.CLAUDE_SECURESTORAGE_CONFIG_DIR = own;
     }
@@ -5299,8 +5320,12 @@ export class Service {
     if (!target.signedIn) throw new Error(`${target.label} is signed out. Sign it in first.`);
     // An agent of an entry with a config folder of its own runs only on an account signed in there (see `scopedState`).
     const main = family === "claude" ? (this.agentMains.get(agentId) ?? claudeMainOf(info.provider)) : null;
-    if (main && accountId && target.auth !== "api" && (await this.checkScopeSignIns(main, state)).has(target.id)) {
-      throw new Error(`${target.label} isn't signed in for ${shownPath(main)} yet. Sign it in for that folder from its card first.`);
+    if (main && accountId && (await this.checkScopeSignIns(main, state)).has(target.id)) {
+      throw new Error(
+        target.auth === "api"
+          ? `${target.label} sends its key over plain http://, and in ${shownPath(main)} it would go through a proxy that could read it.`
+          : `${target.label} isn't signed in for ${shownPath(main)} yet. Sign it in for that folder from its card first.`,
+      );
     }
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
@@ -5485,6 +5510,12 @@ export class Service {
       return reply("refused", "ineligible_target", "That account can't take it now.");
     }
     if (current === target.id) return reply("already", null, null);
+    // As in `setAgentAccount`: routing would pass over one its config folder of its own takes as signed
+    // out, so it's refused before any work is stopped or the agent reloaded for it.
+    const main = family === "claude" ? (this.agentMains.get(agentId) ?? claudeMainOf(info.provider)) : null;
+    if (main && (await this.checkScopeSignIns(main, state)).has(target.id)) {
+      return reply("refused", "ineligible_target", `${target.label} isn't signed in for ${shownPath(main)}.`);
+    }
     if (state.bindings[agentId]?.source === "user") return reply("refused", "user_pinned", "It stays on the account picked for it.");
     if (busy(info)) return waitTurn();
     let work = await this.workingInBackground(paseo, info);

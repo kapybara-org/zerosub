@@ -7,13 +7,17 @@ import type { EnvPatch, FamilyAdapter, Identity, LoginHandle } from "./adapter";
 import { absentPi } from "./fakes.test-support";
 import { FamilyResolver, claudeMainOf, claudeMainsFromConfig, familiesFromConfig, ownClaudeMain, setAccountHomes, setClaudeMains } from "./families";
 import {
+  claudeClearTextProxy,
   claudeMainHome,
   claudeMainSignedIn,
   claudeMainsOnDisk,
+  hasClaudeMainHome,
   moveHome,
   prepareClaudeHome,
   prepareClaudeMainHome,
   pruneClaudeMainHomes,
+  readAccountApi,
+  readAccountProxy,
   setShareMcpSignIns,
   UNUSED_MAIN_KEEP_MS,
   writeAccountApi,
@@ -962,5 +966,117 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     expect(opened).toEqual([]);
     expect((await store.read()).sessions["agent-1"]?.accountId).toBe("claude-a");
     await service.stop();
+  });
+
+  it("is never moved before a limit onto an account not signed in for its folder, nor are its jobs stopped for one", async () => {
+    const { service, store, paseo, a, b, open } = await setUp(true);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
+    let reloads = 0;
+    const stopped: string[] = [];
+    const snapshot = () => ({ id: "agent-1", provider: "claude-a", status: "idle", archivedAt: null, lastUserMessageAt: EARLIER, labels: {}, backgroundWork: { count: 1 } });
+    const host = {
+      ...paseo,
+      agents: {
+        list: async () => ({ entries: [{ agent: snapshot() }], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({
+          refresh: async () => ({ agent: snapshot() }),
+          reload: async () => void (reloads += 1),
+          backgroundWork: { list: async () => [{ id: "job-1", kind: "shell", canStop: true }], stop: async (item: { id: string }) => void stopped.push(item.id) },
+        }),
+      },
+    } as never;
+    const before = (await store.read()).bindings["agent-1"];
+    // claude-b is signed in, but not for this folder.
+    expect(await service.moveBeforeLimit(host, "agent-1", "claude-b", { stopBackgroundWork: true })).toMatchObject({ outcome: "refused", reason: "ineligible_target", stopped: [] });
+    expect({ stopped, reloads }).toEqual({ stopped: [], reloads: 0 });
+    expect((await store.read()).bindings["agent-1"]).toEqual(before);
+    // Once it is, the move goes on to the agent's job, which it waits for unless told to stop it.
+    await signIn(await prepareClaudeMainHome(scope, "claude-b", b), "grant-b");
+    expect(await service.moveBeforeLimit(host, "agent-1", "claude-b")).toMatchObject({ outcome: "waiting", reason: "background_work" });
+    await service.stop();
+  });
+
+  describe("on an API account sending its key over plain http://", () => {
+    // Only a proxy a test sets carries the key, never one the run inherits.
+    beforeEach(() => {
+      for (const key of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"]) vi.stubEnv(key, undefined);
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    /** `claude` reading API accounts' keys and proxies, and where a key would cross a proxy as plain http://, as Claude's adapter does. */
+    const readsKeys = (claude: FamilyAdapter) =>
+      Object.assign(claude, {
+        api: (home: string | null) => (home ? readAccountApi(home) : Promise.resolve(null)),
+        proxyState: async (home: string | null) => ({ own: home ? await readAccountProxy(home) : null, file: null, inherited: null, blocked: null }),
+        clearTextProxy: (home: string, baseUrl: string | null) => claudeClearTextProxy(home, baseUrl),
+      });
+    /** An added API account sending its key to `baseUrl`, through a proxy of its own if given, made the default. */
+    const keyAccount = async (store: StateStore, id: string, baseUrl: string, proxy?: string) => {
+      const home = join(root, "paseo", "zerosub", "homes", id);
+      await mkdir(home, { recursive: true });
+      if (proxy) await writeAccountProxy(home, proxy);
+      await writeAccountApi(home, { keyKind: "api_key", key: `sk-ant-${id}-00000000000000000000`, baseUrl, disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false });
+      await prepareClaudeHome(home, true);
+      await store.update((draft) => {
+        draft.accounts.push({ ...stored(id, home), auth: "api", identity: `api|${baseUrl}|${id}` });
+        draft.defaults.claude = id;
+      });
+      return home;
+    };
+    /** The folder's settings sending everything through `proxy`. */
+    const folderProxy = (proxy: string) => write(join(scope, "settings.json"), { model: "scope", env: { HTTPS_PROXY: proxy } });
+
+    it("never runs there while its folder's settings would send the key through a proxy, nor is it taken when picked", async () => {
+      const { service, store, paseo, claude, a, open } = await setUp(true);
+      readsKeys(claude);
+      await folderProxy("http://proxy.example:3128");
+      await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+      const key = await keyAccount(store, "claude-key", "http://gateway.example:8080");
+      // The default, but its key would go through the folder's proxy: the agent runs on claude-a,
+      // and no home with the key is made there.
+      expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
+      expect(await hasClaudeMainHome(scope, "claude-key")).toBe(false);
+      // A plain agent runs on it from its own home, as before.
+      expect((await open("agent-2", "claude"))?.env.CLAUDE_CONFIG_DIR).toBe(key);
+      const { host } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
+      await expect(service.setAgentAccount(host, "agent-1", "claude-key")).rejects.toThrow("claude-key sends its key over plain http://");
+      expect((await store.read()).bindings["agent-1"]?.accountId).not.toBe("claude-key");
+      await service.stop();
+    });
+
+    it("refuses to open there once its folder gains such a proxy, and runs the folder's agents elsewhere from then on", async () => {
+      const { service, store, claude, a, open } = await setUp(true);
+      readsKeys(claude);
+      await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+      await keyAccount(store, "claude-key", "http://gateway.example:8080");
+      expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-key"));
+      await folderProxy("http://user:hunter2@proxy.example:3128");
+      // Past the 30-second gap between full syncs: its home there is made again with the folder's proxy.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+      try {
+        const refused = await open("agent-2", "claude-a").then(() => null, (error: unknown) => error as Error);
+        expect(refused?.message).toMatch(/^claude-key sends its key over plain http:\/\/, and in .* it would go through .*proxy\.example:3128, which could read it\.$/);
+        expect(refused?.message).not.toContain("hunter2");
+        expect(await open("agent-3", "claude-a").then((routed) => routed?.env.CLAUDE_CONFIG_DIR)).toBe(claudeMainHome(scope, "claude-a"));
+      } finally {
+        vi.useRealTimers();
+      }
+      await service.stop();
+    });
+
+    it("still runs there with an https:// base URL, or a proxy of its own, which its home there goes through", async () => {
+      const { service, store, claude, open } = await setUp(true);
+      readsKeys(claude);
+      await folderProxy("http://proxy.example:3128");
+      await keyAccount(store, "claude-tls", "https://gateway.example");
+      expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-tls"));
+      await keyAccount(store, "claude-own", "http://gateway.example:8080", "http://trusted.example:3128");
+      expect((await open("agent-2", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-own"));
+      expect((await read(join(claudeMainHome(scope, "claude-own"), "settings.json"))).env.HTTPS_PROXY).toBe("http://trusted.example:3128");
+      await service.stop();
+    });
   });
 });
