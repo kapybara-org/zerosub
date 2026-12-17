@@ -231,6 +231,10 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
+function stringValues(record: Record<string, unknown> | undefined): Record<string, string> {
+  return Object.fromEntries(Object.entries(record ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+}
+
 /** The families matched by command (see `ACP_COMMANDS`), in the order they're tried. */
 const ACP_FAMILIES = Object.keys(ACP_COMMANDS) as Family[];
 
@@ -312,6 +316,8 @@ export function claudeMainsFromConfig(providers: Record<string, unknown> | undef
 let claudeMains = false;
 /** What `claudeMainsFromConfig` said at the last `FamilyResolver.resolve` that read the config. */
 let mains: Record<string, string> | null = null;
+/** The string values of each of those entries' `env`, by provider ID, read with them. */
+let mainEnvs: Record<string, Record<string, string>> = {};
 
 /**
  * Sets the `routeClaudeConfigDirs` preference (see `ownClaudeMain`); a change is read at the next
@@ -335,6 +341,14 @@ export function claudeMainDirs(): string[] | null {
   return mains && [...new Set(Object.values(mains))];
 }
 
+/**
+ * The `env` of every provider entry that runs Claude in `main` (see `claudeMainOf`), as last resolved:
+ * Paseo starts those entries' sessions with it, so a proxy set there carries what they send.
+ */
+export function claudeMainEnvs(main: string): Array<Record<string, string>> {
+  return Object.entries(mains ?? {}).filter(([, dir]) => dir === main).map(([id]) => mainEnvs[id] ?? {});
+}
+
 const CACHE_MS = 30_000;
 
 /** Reads provider profiles from the daemon config, cached briefly because session opens are hot. */
@@ -351,6 +365,7 @@ export class FamilyResolver {
       value = familiesFromConfig(providers, { claudeMains });
       rememberProviderEnvs(value, providers);
       mains = claudeMainsFromConfig(providers, value);
+      mainEnvs = Object.fromEntries(Object.keys(mains).map((id) => [id, stringValues(asRecord(asRecord(providers?.[id])?.env))]));
     } catch (error) {
       console.warn("[ZeroSub] could not read provider config; using built-in providers only", describe(error));
       value = Object.fromEntries(BUILT_IN.map((family) => [family, family]));

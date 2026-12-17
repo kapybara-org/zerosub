@@ -60,7 +60,7 @@ import {
   type UsageRead,
 } from "./adapter";
 import { normalizeAntigravityGatewayUrl } from "./antigravity";
-import { FamilyResolver, claudeMainDirs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
+import { FamilyResolver, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
 import {
@@ -947,8 +947,9 @@ export class Service {
   /**
    * The proxy an API account's key would cross as plain http:// in `main`, read from its home there
    * (made from `main`'s settings, whose env may carry a proxy) or, before it has one, from `main`'s
-   * own settings; null when none would. A proxy of the account's own is the user's to trust, as when
-   * it was added (see `refuseClearText`).
+   * own settings, also under the env of each entry that runs Claude there (see `claudeMainEnvs`);
+   * null when none would. A proxy of the account's own is the user's to trust, as when it was added
+   * (see `refuseClearText`).
    */
   private async folderClearText(main: string, account: StoredAccount): Promise<string | null> {
     const adapter = this.adapters.claude;
@@ -957,7 +958,11 @@ export class Service {
     const api = await adapter.api?.(home).catch(() => null);
     if (!api || !plainHttp(api.baseUrl) || (await adapter.proxyState?.(home).catch(() => null))?.own) return null;
     const there = (await hasClaudeMainHome(main, account.id)) ? claudeMainHome(main, account.id) : main;
-    return adapter.clearTextProxy(there, api.baseUrl);
+    for (const entryEnv of [{}, ...claudeMainEnvs(main)]) {
+      const through = await adapter.clearTextProxy(there, api.baseUrl, undefined, entryEnv);
+      if (through) return through;
+    }
+    return null;
   }
 
   /**
