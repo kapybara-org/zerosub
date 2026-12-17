@@ -326,6 +326,11 @@ const uncertainDetail = (title: string, messageId: string): string =>
   `The last handoff to “${title}” couldn't be confirmed (transfer ${messageId}). Open that chat before retrying; ZeroSub won't send it a second copy. To continue in a new chat instead, archive that one.`;
 const alreadyContinued = (title: string): string =>
   `This agent was already continued in “${title}”. Nothing was started; carry on in that chat.`;
+/** An agent as a message lists it: by its title (or as an untitled one) and its full ID. */
+const agentLine = (agent: Pick<AgentInfo, "id" | "title">): string => {
+  const title = agent.title?.replace(/\s+/g, " ").trim();
+  return `• ${title ? `“${title}”` : "Untitled agent"} (${agent.id})`;
+};
 const MOVED_REFUSAL = "The existing OpenCode continuation moved, is working or is waiting for permission. Check that chat before retrying.";
 const MODE_REFUSAL =
   "This agent's mode changed since the OpenCode continuation was set up. Nothing was sent; check both chats before retrying.";
@@ -5387,8 +5392,10 @@ export class Service {
       if (stranded.length > 0) {
         const one = stranded.length === 1;
         const elsewhere = !HAND_OFF[account.family] ? "" : ` or continue ${one ? "it" : "them"} on another account from the account button`;
+        // Each one named, so the user can tell which conversations to deal with first.
+        const listed = stranded.map(agentLine).join("\n");
         throw new Error(
-          `${stranded.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account. Archive ${
+          `${stranded.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account:\n${listed}\nArchive ${
             one ? "it" : "them"
           } (the work stays in your files)${elsewhere}, then remove ${account.label}.`,
         );
