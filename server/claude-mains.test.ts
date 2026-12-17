@@ -593,6 +593,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
   type Internals = {
     syncClaudeMainHomes(): Promise<void>;
     nextAccount(state: unknown, agentId: string, family: string, exhausted: string): { account: StoredAccount } | undefined;
+    moveIdleAgentsOff(paseo: unknown, accountId: string, family: string, except: string, reason: string): Promise<void>;
     targetFor(state: unknown, agentId: string, family: string, current: string | undefined): string | undefined;
     driftReason(state: unknown, agentId: string, current: string, target: string, now: number): string;
     signedOutFor(agentId: string, accountId: string, refusal: string): Promise<boolean>;
@@ -884,6 +885,58 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
       Object.assign(draft.accounts.find((entry) => entry.id === "claude-a")!, { limitedUntil: new Date(Date.now() + 3_600_000).toISOString(), limitKind: "window" });
     });
     expect((await open("agent-3", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-key"));
+    await service.stop();
+  });
+
+  it("refuses an account picked for it that isn't signed in for its folder, as one that's signed out", async () => {
+    const { service, store, paseo, a, b, open } = await setUp(true);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
+    const { host } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
+    const before = (await store.read()).bindings["agent-1"];
+    // claude-b is signed in, but not for this folder.
+    await expect(service.setAgentAccount(host, "agent-1", "claude-b")).rejects.toThrow("claude-b isn't signed in for");
+    expect((await store.read()).bindings["agent-1"]).toEqual(before);
+    // Once it is there, it's taken.
+    await signIn(await prepareClaudeMainHome(scope, "claude-b", b), "grant-b");
+    await service.setAgentAccount(host, "agent-1", "claude-b");
+    expect((await store.read()).bindings["agent-1"]).toMatchObject({ accountId: "claude-b", source: "user" });
+    await service.stop();
+  });
+
+  it("fails over by its folder's sign-ins as they are then: an account added since they were read isn't signed in there", async () => {
+    const { service, store, paseo, a, open } = await setUp(true);
+    service.failoverReloadWaitMs = 1;
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
+    // Signed in, but not for this folder.
+    const c = await account("claude-c", "c");
+    await store.update((draft) => {
+      draft.accounts.push(stored("claude-c", c));
+    });
+    const { host, notes, opened } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
+    await hitLimit(service, host, "agent-1", "claude-a");
+    // No account it can run on is left: it stays on claude-a, and says so.
+    expect(opened).toEqual([]);
+    expect((await store.read()).sessions["agent-1"]?.accountId).toBe("claude-a");
+    expect(notes).toMatchObject([{ from: "claude-a", to: "claude-a", reason: "exhausted", outcome: "stayed" }]);
+    await service.stop();
+  });
+
+  it("is moved off a limited account while idle by its folder's sign-ins as they are then, as in failover", async () => {
+    const { service, store, paseo, a, open } = await setUp(true);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
+    // Added since, signed in but not for this folder, as another agent's turn takes claude-a to its limit.
+    const c = await account("claude-c", "c");
+    await store.update((draft) => {
+      draft.accounts.push(stored("claude-c", c));
+      Object.assign(draft.accounts.find((entry) => entry.id === "claude-a")!, { limitedUntil: new Date(Date.now() + 3_600_000).toISOString(), limitKind: "window" });
+    });
+    const { host, opened } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
+    await internals(service).moveIdleAgentsOff(host, "claude-a", "claude", "", "limit");
+    expect(opened).toEqual([]);
+    expect((await store.read()).sessions["agent-1"]?.accountId).toBe("claude-a");
     await service.stop();
   });
 });

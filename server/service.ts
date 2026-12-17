@@ -2374,6 +2374,10 @@ export class Service {
       }
       return;
     }
+    // Its config folder's sign-ins as they are now: an account added since they were last read would
+    // count as signed in there (see `scopeSignedOut`).
+    const main = this.agentMains.get(agentId);
+    if (main) await this.checkScopeSignIns(main, latest);
     // Another subscription account comes first, then a banked reset (free), and a paid Azure or
     // Bedrock account (with `paidApiFallback` on) only once neither is to be had.
     let move = adapter.portable ? this.nextAccount(latest, agentId, family, account.id, false) : null;
@@ -3007,6 +3011,9 @@ export class Service {
         if (reason === "pacing" && latest.bindings[agentId]?.source === "user") continue;
         // Or pinned it there with `allowLimited` since.
         if (reason === "limit" && this.keptAtLimit(latest, agentId, accountId)) continue;
+        // As in `failover`: its config folder's sign-ins as they are now.
+        const main = this.agentMains.get(agentId);
+        if (main) await this.checkScopeSignIns(main, latest);
         let move: { account: StoredAccount; pin: boolean } | undefined;
         if (reason === "pacing") {
           // Turning either preference off stops a pass that's already running.
@@ -5290,6 +5297,11 @@ export class Service {
     const target = accountId ? findAccount(state, accountId) : defaultAccount(state, family);
     if (!target || target.family !== family) throw new Error("That account can't be used with this agent.");
     if (!target.signedIn) throw new Error(`${target.label} is signed out. Sign it in first.`);
+    // An agent of an entry with a config folder of its own runs only on an account signed in there (see `scopedState`).
+    const main = family === "claude" ? (this.agentMains.get(agentId) ?? claudeMainOf(info.provider)) : null;
+    if (main && accountId && target.auth !== "api" && (await this.checkScopeSignIns(main, state)).has(target.id)) {
+      throw new Error(`${target.label} isn't signed in for ${shownPath(main)} yet. Sign it in for that folder from its card first.`);
+    }
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
     // limit couldn't follow: refused rather than ignored.
