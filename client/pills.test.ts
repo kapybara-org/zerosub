@@ -416,6 +416,14 @@ describe("account pills", () => {
     expect(pill.items().map((item) => item.id)).toContain("fork-other");
   });
 
+  it("offers to continue on the other provider when only the CLI login on an OpenAI API key is ready", async () => {
+    // The server never moves work onto a ChatGPT login signed in with an API key, paid API fallback or not.
+    const chatgpt = account("chatgpt", { family: "codex", isDefault: true, status: "limited" });
+    const cli = account("cli", { family: "codex", kind: "main", plan: "API key" });
+    const pill = await harness(view([chatgpt, cli, account("max")], { paidApiFallback: true }, "codex"), "codex");
+    expect(pill.items().map((item) => item.id)).toContain("fork-other");
+  });
+
   it("doesn't offer the other provider when an API account of this one may stand in", async () => {
     const work = account("work", { isDefault: true, status: "limited" });
     const bedrock = account("bedrock", { auth: "api", bedrock: {} as NonNullable<AccountView["bedrock"]> });
@@ -553,7 +561,7 @@ describe("the account button's reason row", () => {
   beforeEach(() => void vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function routed(selectionReason?: "weekly_reset"): StateView {
+  function routed(selectionReason?: "weekly_reset" | "weekly_room"): StateView {
     const state = view([account("work", { family: "codex", isDefault: true }), account("home", { family: "codex" })], {}, "codex");
     return { ...state, agents: state.agents.map((route) => ({ ...route, pinned: true, movable: false, selectionReason })) };
   }
@@ -562,6 +570,13 @@ describe("the account button's reason row", () => {
     const pill = await harness(routed("weekly_reset"), "codex");
     expect(pill.items()).toContainEqual(
       expect.objectContaining({ id: "selection-reason", title: "Started here: weekly reset was near", disabled: true }),
+    );
+  });
+
+  it("says when an agent started on its account because its week would reset unused", async () => {
+    const pill = await harness(routed("weekly_room"), "codex");
+    expect(pill.items()).toContainEqual(
+      expect.objectContaining({ id: "selection-reason", title: "Started here: week would reset unused", disabled: true }),
     );
   });
 

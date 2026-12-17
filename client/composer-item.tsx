@@ -3,7 +3,7 @@ import * as paseoClient from "@getpaseo/plugin/client";
 import * as paseoUi from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { View } from "react-native";
-import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, paceVerdict, pillText } from "../shared/format";
+import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, paceVerdict, pillText, selectionNote } from "../shared/format";
 import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY, HAND_OFF, type AccountView, type StateView } from "../shared/model";
 import { AccountPillButton } from "./account-pill-button";
 import { watchControl } from "./control-visibility";
@@ -20,6 +20,11 @@ interface Composer {
   readonly agent: { readonly provider: string | null; readonly metadata: Readonly<Record<string, unknown>> };
   /** In a composer without an agent, what's set is sent when the agent is created. `null` removes a key. */
   setMetadata(patch: Record<string, string | null>): Promise<void>;
+  /**
+   * Puts the cursor in the composer. Paseo first closes what the composer opened over itself, its
+   * sheet among them, which a composer item has no other way to close (see `openFromSheet`).
+   */
+  focus?(): Promise<void>;
 }
 
 interface SelectProps {
@@ -63,9 +68,6 @@ export interface AccountChoices {
   title: string;
 }
 
-/** Beside an agent's account in its list, when the agent started there because the account's weekly reset was near. */
-export const WEEKLY_RESET_NOTE = "Weekly reset was near";
-
 /** The option that names no account: the agent starts, or goes back to, where the default sends it. */
 export const FOLLOW = "follow";
 /** The option that opens the Accounts screen. */
@@ -87,9 +89,11 @@ export function accountChoices(state: StateView, provider: string | null, chosen
   if (accounts.length < 2) return null;
   const offered = accounts.filter((account) => takesAgents(state, account));
 
-  // Without a choice: the one-time pick, else (when spreading) the account with the most room, else the default.
+  // A gateway default takes precedence over spreading, as in server routing.
   const picked = offered.find((account) => account.nextAgentUntil);
-  const usual = picked ?? (state.balanceNewAgents ? undefined : offered.find((account) => account.isDefault));
+  const preferred = offered.find((account) => account.isDefault);
+  const gatewayDefault = family === "antigravity" && preferred?.auth === "api";
+  const usual = picked ?? (state.balanceNewAgents && !gatewayDefault ? undefined : preferred);
   const pacedId = state.pacedNext?.[family];
   const pacedLabel = offered.find((account) => account.id === pacedId)?.label;
   // A one-time pick sends the next agent there, whatever pacing would choose.
@@ -131,7 +135,7 @@ export function agentChoices(state: StateView, agentId: string): AccountChoices 
   // limit. Short, as a list cuts a description to one line. On this account it stands in place of
   // pacing's verdict, which the others keep; without pacing the usage comes after it.
   const options: AccountOption[] = [
-    { value: current.id, label, description: detail(current, next(current), route.selectionReason === "weekly_reset" ? WEEKLY_RESET_NOTE : undefined) },
+    { value: current.id, label, description: detail(current, next(current), selectionNote(route.selectionReason)) },
   ];
   // Codex threads can't change accounts in place and continue in the task's tab for the account;
   // Grok conversations stay on theirs, so the others aren't offered.
@@ -226,9 +230,14 @@ export function contributeComposerItem(client: PluginClientContext, store: ZeroS
     return moveAgent(store, agentId, accountId, to?.label ?? "the default account");
   };
 
-  const AgentControl = ({ state, agentId, provider, choices, host }: { state: StateView; agentId: string; provider: string | null; choices: AccountChoices; host: PluginHostProps }) => {
-    const { ref, inSheet, onLayout } = useControlShown(agentId);
+  const AgentControl = ({ state, agentId, provider, choices, host, composer }: { state: StateView; agentId: string; provider: string | null; choices: AccountChoices; host: PluginHostProps; composer: Composer }) => {
+    const { ref, inSheet, onLayout, gone } = useControlShown(agentId);
     const Menu = useMemo(() => (provider ? agentMenu(client, store, { id: agentId, provider }) : null), [agentId, provider]);
+    // From the composer's sheet, the Accounts screen opens once the sheet has closed: see `openFromSheet`.
+    const choose = (current: AccountChoices, value: string) => {
+      const closing = value === MANAGE && inSheet ? gone() : null;
+      return closing ? openFromSheet(composer, closing, () => client.openSurface("accounts")) : move(state, agentId, current, value);
+    };
     // As the account button shows it. Off a phone, on the web, the button itself: a pill that says
     // the usage and opens the button's own menu above it, which Paseo's lists can't draw (an entry a
     // line); on a phone, where the control is only ever in the composer's sheet, a list that says
@@ -252,7 +261,7 @@ export function contributeComposerItem(client: PluginClientContext, store: ZeroS
             icon={face.icon}
             value={face.value}
             search={async ({ query }) => matching(face.entries, query)}
-            onSelect={({ item }) => move(state, agentId, face.choices, item.id)}
+            onSelect={({ item }) => choose(face.choices, item.id)}
           />
         ) : (
           <Select
@@ -260,7 +269,7 @@ export function contributeComposerItem(client: PluginClientContext, store: ZeroS
             icon={choices.icon}
             value={choices.value}
             options={choices.options}
-            onValueChange={({ value }) => move(state, agentId, choices, value)}
+            onValueChange={({ value }) => choose(choices, value)}
           />
         )}
       </View>
@@ -275,7 +284,7 @@ export function contributeComposerItem(client: PluginClientContext, store: ZeroS
       const agentId = composer.agent.metadata[AGENT_METADATA_KEY];
       const choices = typeof agentId === "string" ? agentChoices(state, agentId) : null;
       if (!choices || typeof agentId !== "string") return null;
-      return <AgentControl state={state} agentId={agentId} provider={composer.agent.provider} choices={choices} host={host} />;
+      return <AgentControl state={state} agentId={agentId} provider={composer.agent.provider} choices={choices} host={host} composer={composer} />;
     }
     const choices = accountChoices(state, composer.agent.provider, composer.agent.metadata[ACCOUNT_METADATA_KEY]);
     if (!choices) return null;
@@ -305,11 +314,11 @@ const VISIBILITY_CHECK_MS = 500;
  * Reports whether this mount of `agentId`'s control is on screen (see control-visibility.ts),
  * for the account button to show only where it isn't: in a composer too narrow for the control,
  * which Paseo then hides in the toolbar and moves to the composer's sheet. And whether this mount
- * is the one in that sheet.
+ * is the one in that sheet, and (`gone`) when this mount goes, as it does with a sheet that closes.
  */
 function useControlShown(agentId: string) {
   const ref = useRef<View>(null);
-  const watch = useRef<{ check(): void } | null>(null);
+  const watch = useRef<ReturnType<typeof watchControl> | null>(null);
   const [inSheet, setInSheet] = useState(false);
   useEffect(() => {
     const watcher = watchControl(agentId, () => ref.current, setInSheet, VISIBILITY_CHECK_MS);
@@ -321,7 +330,34 @@ function useControlShown(agentId: string) {
   }, [agentId]);
   // Laid out again as its tab comes into view or leaves it: checked then, not only on the timer.
   const onLayout = useCallback(() => watch.current?.check(), []);
-  return { ref, inSheet, onLayout };
+  const gone = useCallback(() => watch.current?.gone ?? null, []);
+  return { ref, inSheet, onLayout, gone };
+}
+
+/** How long a screen opened from the composer's sheet waits for the sheet to close: past it, it opens anyway. */
+export const SHEET_CLOSE_MS = 1_000;
+
+/**
+ * Opens a screen (`open`) from a control in the composer's sheet, which Paseo gives a composer item
+ * no way to close. A screen opened over it would leave it open, and on the web above the screen,
+ * past closing: the chat it belongs to is set aside until the user goes back to it. Putting the
+ * cursor in the composer closes what the composer opened over itself, so that comes first, and the
+ * screen opens once the sheet has closed and taken the control with it (`gone`), or after
+ * `SHEET_CLOSE_MS` whatever happens. In an app that can't put the cursor there, at once as before.
+ */
+export function openFromSheet(composer: Pick<Composer, "focus">, gone: Promise<void>, open: () => void): void | Promise<void> {
+  if (typeof composer.focus !== "function") return open();
+  // Only the closing is wanted: whether the cursor gets there doesn't matter.
+  void Promise.resolve()
+    .then(() => composer.focus?.())
+    .catch(() => undefined);
+  return new Promise<void>((resolve) => {
+    const late = setTimeout(resolve, SHEET_CLOSE_MS);
+    void gone.then(() => {
+      clearTimeout(late);
+      resolve();
+    });
+  }).then(open);
 }
 
 /** The entries whose name or usage has `query` in it, all of them for none. */

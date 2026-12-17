@@ -42,7 +42,7 @@ async function exists(path: string): Promise<boolean> {
 /** One sync or edit of a home at a time, so a sync never writes back what an edit just replaced, and a move waits for both. */
 const homeLocks = new Map<string, Mutex>();
 
-function withHome<T>(home: string, section: () => Promise<T>): Promise<T> {
+export function withHome<T>(home: string, section: () => Promise<T>): Promise<T> {
   const key = resolve(home);
   let lock = homeLocks.get(key);
   if (!lock) homeLocks.set(key, (lock = new Mutex()));
@@ -53,7 +53,7 @@ function withHome<T>(home: string, section: () => Promise<T>): Promise<T> {
  * Asked with the home's lock held, before anything is written: an account removed meanwhile gets no
  * home back.
  */
-async function stillWanted(wanted: (() => Promise<boolean>) | undefined): Promise<void> {
+export async function stillWanted(wanted: (() => Promise<boolean>) | undefined): Promise<void> {
   if (wanted && !(await wanted())) throw new Error("That account no longer exists.");
 }
 

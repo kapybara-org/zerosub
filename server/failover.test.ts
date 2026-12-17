@@ -764,7 +764,7 @@ describe("failover", () => {
     it("reads the finished turn from Paseo and still switches on a limit", async () => {
       const recent = inTurn("t1", { type: "user_message", text: "fix the bug" }, { type: "assistant_message", text: notice });
       const { service, store, reopened, notes, refetches, paseo } = await setUp(twoAccounts(), unused, { detectLimit: detectClaudeLimit, recent });
-      await service.onTurnEnded({ agent, turnId: "t1", outcome: { kind: "completed" }, timeline: [] } as never, { paseo } as never);
+      await service.onTurnEnded({ agent, turnId: "t1", outcome: { kind: "completed" } } as never, { paseo } as never);
       expect(refetches).toHaveLength(1);
       expect(refetches[0]).toMatchObject({ direction: "tail" });
       expect(refetches[0]?.limit).toBeGreaterThan(0);
@@ -1100,6 +1100,7 @@ describe("forking to the other provider", () => {
     ],
     codex: [
       { id: "auto", label: "Default Permissions", colorTier: "moderate" },
+      { id: "auto-review", label: "Auto-review", colorTier: "moderate" },
       { id: "full-access", label: "Full Access", colorTier: "dangerous" },
     ],
   };
@@ -1120,6 +1121,8 @@ describe("forking to the other provider", () => {
       catalogError?: string;
       /** OpenCode's modes. */
       opencodeModes?: Array<{ id: string; label: string; colorTier?: string }>;
+      /** Claude's modes, for a host that doesn't offer them all. */
+      claudeModes?: Array<{ id: string; label: string; colorTier?: string }>;
       /** No ChatGPT account is configured at all. */
       noChatGPT?: boolean;
       /** The source agent's status, for refusals the manual path checks before anything else. */
@@ -1200,6 +1203,7 @@ describe("forking to the other provider", () => {
     let sourceEpoch = "epoch-1";
     const modes: Record<string, Array<{ id: string; label: string; colorTier?: string }>> = {
       ...MODES,
+      claude: options.claudeModes ?? MODES.claude!,
       opencode: options.opencodeModes ?? [
         // Paseo's real OpenCode catalog.
         { id: "build", label: "Build", colorTier: "moderate" },
@@ -1378,10 +1382,10 @@ describe("forking to the other provider", () => {
     const KEY = "claude-key";
     /**
      * Every subscription out, paid fallback on: a ChatGPT agent's limit continues it on Claude, on Bedrock
-     * or, given `onto`, on a Claude key on Anthropic's own API.
+     * or, given `onto`, on a Claude key on Anthropic's own API. `modeId` is the ChatGPT agent's mode.
      */
-    async function forkOntoBedrock(by: "auto" | "user", onto: "bedrock" | "key" = "bedrock") {
-      const t = await setUpFork("full-access", [], {}, [], { prefs: { paidApiFallback: true }, sourceProvider: "codex" });
+    async function forkOntoBedrock(by: "auto" | "user", onto: "bedrock" | "key" = "bedrock", modeId = "full-access") {
+      const t = await setUpFork(modeId, [], {}, [], { prefs: { paidApiFallback: true }, sourceProvider: "codex" });
       const limit = { limitedUntil: inFuture(), limitKind: "window" as const, limitedAt: new Date().toISOString() };
       await t.store.update((draft) => {
         for (const entry of draft.accounts) Object.assign(entry, limit);
@@ -1464,6 +1468,76 @@ describe("forking to the other provider", () => {
       expect(summary.reopened).toEqual([]);
       expect((await t.store.read()).sessions[t.forkId]?.accountId).toBe(BEDROCK);
       expect((await t.service.view(t.paseo)).agents.find((route) => route.agentId === t.forkId)?.accountId).toBe(BEDROCK);
+    });
+
+    it("still continues an Auto-review agent there by itself, in Accept File Edits: Bedrock can't run Auto mode", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const t = await forkOntoBedrock("auto", "bedrock", "auto-review");
+      expect(t.created[0]?.config.modeId).toBe("acceptEdits");
+      expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", toFamily: "claude", to: "bedrock", continuedIn: { agentId: t.forkId } });
+    });
+
+    it("continues an Auto-review agent on a Claude key by itself in Auto mode, which Anthropic's API runs", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const t = await forkOntoBedrock("auto", "key", "auto-review");
+      expect(t.created[0]?.config.modeId).toBe("auto");
+    });
+  });
+
+  describe("a ChatGPT chat continued on Claude", () => {
+    /** A ChatGPT agent in `modeId` at its limit with every ChatGPT account out, continued on Claude by itself or by hand. */
+    async function forkFromChatGPT(modeId: string, by: "auto" | "user", options: Parameters<typeof setUpFork>[4] = {}) {
+      const t = await setUpFork(modeId, [], {}, [], { ...options, sourceProvider: "codex" });
+      await t.store.update((draft) => {
+        Object.assign(draft.accounts.find((entry) => entry.id === CODEX_MAIN)!, { limitedUntil: inFuture(), limitKind: "window", limitedAt: new Date().toISOString() });
+        draft.sessions[AGENT] = { accountId: CODEX_MAIN, family: "codex", openedAt: new Date().toISOString() };
+      });
+      if (by === "auto") {
+        await t.service.onTurnEnded(
+          { agent: { id: AGENT, provider: "codex" }, turnId: "t", outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never,
+          { paseo: t.paseo } as never,
+        );
+      } else {
+        await t.service.forkAgent(t.paseo, AGENT);
+      }
+      expect(t.created).toHaveLength(1);
+      expect(t.created[0]?.config.provider).toBe("claude/claude-opus-5-5");
+      expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", toFamily: "claude", to: "marketing", continuedIn: { agentId: t.created[0]?.agentId } });
+      return t.created[0]?.config.modeId;
+    }
+
+    // Paseo ranks Accept File Edits and Auto mode alike and lists Accept File Edits first, which asks
+    // before a command: an agent nobody was approving for would stop at its first one.
+    it("opens an automatic fork of an Auto-review agent in Auto mode, not Accept File Edits", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT("auto-review", "auto")).toBe("auto");
+    });
+
+    it("opens an automatic fork of a Full Access agent in Bypass, the same tier", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT("full-access", "auto")).toBe("bypassPermissions");
+    });
+
+    it("opens an automatic fork of a Full Access agent in Auto mode where Claude offers no Bypass", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const noBypass = MODES.claude!.filter((mode) => mode.id !== "bypassPermissions");
+      expect(await forkFromChatGPT("full-access", "auto", { claudeModes: noBypass })).toBe("auto");
+    });
+
+    it("keeps Accept File Edits for an agent that asked the user to approve (Default Permissions)", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT("auto", "auto")).toBe("acceptEdits");
+    });
+
+    it.each(["auto-review", "auto"])("keeps Accept File Edits for a fork asked for by hand (%s)", async (modeId) => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      expect(await forkFromChatGPT(modeId, "user")).toBe("acceptEdits");
+    });
+
+    it("keeps Accept File Edits where Claude has no Auto mode", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const noAuto = MODES.claude!.filter((mode) => mode.id !== "auto");
+      expect(await forkFromChatGPT("auto-review", "auto", { claudeModes: noAuto })).toBe("acceptEdits");
     });
   });
 
@@ -3704,6 +3778,29 @@ describe("changing the default account", () => {
       const { reopened } = await setUpBusy("fix-build", ago(120), { personal: 75 });
       expect(reopened).toEqual([]);
     });
+
+    describe("with accounts in the user's order", () => {
+      const TEAM1 = "claude-team1";
+      const TEAM2 = "claude-team2";
+
+      // At 50% Team 1 is under the gate, and would pass it with the agent.
+      it.each([
+        [85, TEAM2],
+        [50, TEAM2],
+        [30, TEAM1],
+      ])("moves an agent to the first number that can take it (Team 1 at %i%%)", async (percent, to) => {
+        const { store, reopened } = await setUpBusy("fix-build", ago(120), {
+          accounts: [
+            { ...account(MAIN, "work", "main"), priority: 3 },
+            { ...account(TEAM1, "team1", "managed"), priority: 1 },
+            { ...account(TEAM2, "team2", "managed"), priority: 2 },
+          ] as unknown as StoredAccount[],
+          usedBy: { [TEAM1]: percent, [TEAM2]: 10 },
+        });
+        expect(reopened).toEqual(["fix-build"]);
+        expect((await store.read()).bindings["fix-build"]).toMatchObject({ accountId: to, source: "auto" });
+      });
+    });
   });
 
   it("moves an agent whose last turn failed off an account it can't work on", async () => {
@@ -5337,6 +5434,11 @@ describe("the account button's reason row", () => {
     });
     expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_reset" });
 
+    await store.update((draft) => {
+      draft.bindings[AGENT]!.selectionReason = "weekly_room";
+    });
+    expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_room" });
+
     // Moved off it for now, so the account the menu shows wasn't picked for its reset.
     await store.update((draft) => {
       draft.accounts.find((entry) => entry.id === HELLO)!.limitedUntil = inFuture();
@@ -5422,7 +5524,7 @@ describe("pending placements", () => {
         { paseo } as never,
       );
       expect(logged.mock.calls.map((call) => String(call[0]))).toContainEqual(
-        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h/),
+        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h \S+ week room /),
       );
     } finally {
       logged.mockRestore();
@@ -5473,17 +5575,21 @@ describe("an API account's refused key", () => {
 });
 
 describe("forking to the other provider by hand", () => {
-  /** A ChatGPT agent out of room, and Claude accounts as given; the fork never gets as far as starting an agent. */
-  async function refusal(claude: Array<Record<string, unknown>>) {
+  /**
+   * A ChatGPT agent out of room, and Claude accounts as given (or, `from` Claude, the other way
+   * round); the fork never gets as far as starting an agent.
+   */
+  async function refusal(others: Array<Record<string, unknown>>, from: "codex" | "claude" = "codex") {
     const CODEX_MAIN = MAIN_ACCOUNT_ID.codex;
+    const out = from === "codex" ? { ...account(CODEX_MAIN, "hello", "main"), family: "codex" } : account(MAIN, "hello", "main");
     const store = new StateStore(join(root, "state.json"));
     await store.update((draft) =>
       Object.assign(draft, {
-        accounts: [{ ...account(CODEX_MAIN, "hello", "main"), family: "codex", limitedUntil: inFuture(), limitKind: "window" }, ...claude],
+        accounts: [{ ...out, limitedUntil: inFuture(), limitKind: "window" }, ...others],
         defaults: { claude: MAIN, codex: CODEX_MAIN, pi: null },
       }),
     );
-    const agent = { id: AGENT, provider: "codex", status: "idle", title: "Fix the build", archivedAt: null, labels: {} };
+    const agent = { id: AGENT, provider: from, status: "idle", title: "Fix the build", archivedAt: null, labels: {} };
     const paseo = {
       config: { get: async () => ({ config: { providers: {} } }) },
       providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }, { provider: "codex", available: true }] }) },
@@ -5514,6 +5620,14 @@ describe("forking to the other provider by hand", () => {
     const setting = /turn on "Use paid API accounts when every subscription is out"/;
     await expect(refusal([limited, { ...api, identity: "api|https://gw.example.com|0123456789abcdef" }])).rejects.toThrow(/pick it from the agent's account button\.$/);
     await expect(refusal([limited, { ...api, identity: "api|anthropic|0123456789abcdef" }])).rejects.toThrow(setting);
+  });
+
+  it("counts the ChatGPT CLI login on an OpenAI API key as one, and never forks onto it by itself", async () => {
+    const cli = { ...account(MAIN_ACCOUNT_ID.codex, "cli", "main"), family: "codex", plan: "API key" };
+    // Paid API fallback wouldn't let it take over either, so the setting isn't suggested.
+    await expect(refusal([cli], "claude")).rejects.toThrow(
+      "The only ChatGPT accounts with room use an API key, which ZeroSub doesn't move work onto by itself. To use one, start a ChatGPT agent and pick it from the agent's account button.",
+    );
   });
 });
 

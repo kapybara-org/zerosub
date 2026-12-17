@@ -34,9 +34,11 @@ export const OTHER_FAMILY: Record<Family, Family | null> = { claude: "codex", co
  */
 export const OPTIONAL: Record<Family, boolean> = { claude: false, codex: false, pi: true, grok: true, cursor: true, antigravity: true };
 
-/** The families the Accounts screen shows, given the accounts there are (the CLI logins registered included). */
-export function shownFamilies(accounts: readonly { family: Family }[]): Family[] {
-  return FAMILIES.filter((family) => !OPTIONAL[family] || accounts.some((account) => account.family === family));
+/** The families the Accounts screen shows. Antigravity can be set up without a CLI login. */
+export function shownFamilies(accounts: readonly { family: Family }[], antigravityAvailable = false): Family[] {
+  return FAMILIES.filter((family) =>
+    !OPTIONAL[family] || (family === "antigravity" && antigravityAvailable) || accounts.some((account) => account.family === family),
+  );
 }
 
 /**
@@ -127,7 +129,10 @@ export const AccountKindSchema = z.enum([
 export type AccountKind = z.infer<typeof AccountKindSchema>;
 
 export const AuthKindSchema = z.enum([
-  /** Signed in with a Claude or ChatGPT subscription (or, for Pi's own login, whatever Pi is signed in to). */
+  /**
+   * Signed in with a Claude or ChatGPT subscription (or, for Pi's own login, whatever Pi is signed in
+   * to; Codex's own login may be on an OpenAI API key, see `onCodexApiKey`).
+   */
   "subscription",
   /**
    * An API key or token (a Claude account's, optionally against another base URL; an added Pi
@@ -162,6 +167,19 @@ export function isAzureAccount(account: { family: Family; provider?: ApiProvider
  */
 export function isBedrockAccount(account: { family: Family; provider?: ApiProvider }): boolean {
   return account.family === "claude" && account.provider === "bedrock";
+}
+
+/** The plan a ChatGPT (Codex) login reads as while it's signed in with an OpenAI API key, not a ChatGPT plan. */
+export const CODEX_API_KEY_PLAN = "API key";
+
+/**
+ * A ChatGPT (Codex) login signed in with an OpenAI API key rather than a ChatGPT plan, as Codex's own
+ * CLI login can be. It's billed per use, though nothing marks it as an `api` account, so ZeroSub never
+ * moves work onto it by itself, with paid API fallback or without; it's used only when chosen. An
+ * added OpenAI API-key account reads as the same plan but is an `api` account, so it isn't one of these.
+ */
+export function onCodexApiKey(account: { family: Family; plan: string | null; auth: AuthKind }): boolean {
+  return account.family === "codex" && account.auth !== "api" && account.plan === CODEX_API_KEY_PLAN;
 }
 
 export const ApiKeyKindSchema = z.enum([
@@ -397,6 +415,8 @@ export type PaceView = z.infer<typeof PaceViewSchema>;
 export const AccountViewSchema = z.object({
   ceilingHit: z.boolean().optional(),
   quotaCeilings: z.record(z.string(), z.number().int().min(1).max(99)).optional(),
+  /** The user's order among the family's accounts (see the server's `StoredAccount.priority`). Missing when unset. */
+  priority: z.number().int().min(1).max(9).optional(),
   codexFastUntil: z.iso.date().optional(),
   id: z.string(),
   family: FamilySchema,
@@ -499,8 +519,11 @@ export const AgentRouteSchema = z.object({
    * provider limit there doesn't move it. Absent from servers that don't support the option.
    */
   allowLimited: z.boolean().optional(),
-  /** The agent started on this account because its weekly reset was near, and is still on it. */
-  selectionReason: z.literal("weekly_reset").optional(),
+  /**
+   * Why the agent started on this account, while it's still on it: `weekly_reset`, its weekly reset
+   * was near; `weekly_room`, more of its week would reset unused than any other account's.
+   */
+  selectionReason: z.enum(["weekly_reset", "weekly_room"]).optional(),
   /**
    * Whether the Account control can show in this agent's composer: its metadata holds its ID (see
    * `AGENT_METADATA_KEY`), or is being given it. False for an agent from before the control that
@@ -578,6 +601,8 @@ export const StateViewSchema = z.object({
   logins: z.array(LoginViewSchema),
   /** Paseo provider IDs (including custom profiles) that route through each family. */
   providers: z.record(z.string(), FamilySchema),
+  /** Antigravity is installed and can add accounts, even before a CLI login exists. */
+  antigravityAvailable: z.boolean().optional(),
   /** Live sessions can be reopened on another account without waiting for the next session start. */
   canReopen: z.boolean(),
   /**

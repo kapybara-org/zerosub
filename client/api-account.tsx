@@ -34,14 +34,15 @@ export function ApiAccountForm({
   /** The account being edited; absent when adding one. */
   account?: AccountView;
   /** A ChatGPT account takes an OpenAI API key only: no key type, base URL, proxy or traffic switches. */
-  family?: "claude" | "codex";
+  family?: "claude" | "codex" | "antigravity";
   onDone(accountId: string): void;
   onCancel(): void;
 }) {
   const text = useText(theme);
-  const claude = family === "claude";
   const paidFallback = useStore(store).state?.paidApiFallback ?? false;
   const editing = Boolean(account);
+  const antigravity = (account?.family ?? family) === "antigravity";
+  const claude = family === "claude" && !antigravity;
   const current = account?.api ?? null;
   const [label, setLabel] = useState("");
   const [keyKind, setKeyKind] = useState<ApiKeyKind>(current?.keyKind ?? "api_key");
@@ -58,13 +59,13 @@ export function ApiAccountForm({
   const [error, setError] = useState<string | null>(null);
   const toggle = (field: keyof TrafficSwitches) => (value: boolean) => setSwitches((previous) => ({ ...previous, [field]: value }));
 
-  const ready = editing ? true : Boolean(label.trim() && key.trim());
+  const ready = (!antigravity || Boolean(baseUrl.trim())) && (editing || Boolean(label.trim() && key.trim()));
   const submit = useCallback(async () => {
     if (!ready) return;
     setSaving(true);
     setError(null);
     try {
-      const fields = { keyKind, baseUrl: baseUrl.trim(), ...switches };
+      const fields = antigravity ? { baseUrl: baseUrl.trim() } : { keyKind, baseUrl: baseUrl.trim(), ...switches };
       if (account) {
         await store.rpc(updateApiAccount, { accountId: account.id, ...fields, key: key.trim() || undefined });
         await store.refresh();
@@ -86,7 +87,7 @@ export function ApiAccountForm({
     } finally {
       setSaving(false);
     }
-  }, [ready, family, keyKind, baseUrl, switches, account, store, key, label, proxy, shareSessions, onDone]);
+  }, [ready, antigravity, keyKind, baseUrl, switches, account, store, family, key, label, proxy, shareSessions, onDone]);
 
   const inputStyle = useMemo(
     () => ({
@@ -143,26 +144,28 @@ export function ApiAccountForm({
           value: key,
           onChangeText: setKey,
           placeholder: current
-            ? `Leave empty to keep the current one${current.keyHint ? ` (…${current.keyHint})` : ""}${claude ? "; needed again for a new base URL" : ""}`
-            : claude
-              ? "sk-ant-…"
-              : "sk-…",
+            ? `Leave empty to keep the current one${current.keyHint ? ` (…${current.keyHint})` : ""}${family === "codex" ? "" : "; needed again for a new base URL"}`
+            : antigravity
+              ? "Gateway API key"
+              : claude
+                ? "sk-ant-…"
+                : "sk-…",
           label: keyKind === "api_key" ? "API key" : "Auth token",
           maxLength: 4096,
           secure: true,
         })}
       </Field>
-      {claude ? (
+      {family === "codex" ? null : (
         <>
-          <Field theme={theme} title="Base URL (optional)">
+          <Field theme={theme} title={antigravity ? "Gemini-compatible gateway URL" : "Base URL (optional)"}>
             {input({
               value: baseUrl,
               onChangeText: setBaseUrl,
-              placeholder: "Empty: Anthropic's API · e.g. https://gateway.example.com",
+              placeholder: antigravity ? "https://gateway.example.com" : "Empty: Anthropic's API · e.g. https://gateway.example.com",
               label: "Base URL",
               maxLength: 2048,
             })}
-            {/^http:\/\//i.test(baseUrl.trim()) && !/^http:\/\/(localhost|127\.[\d.]+|\[::1\])(?=[:/]|$)/i.test(baseUrl.trim()) ? (
+            {!antigravity && /^http:\/\//i.test(baseUrl.trim()) && !/^http:\/\/(localhost|127\.[\d.]+|\[::1\])(?=[:/]|$)/i.test(baseUrl.trim()) ? (
               <Text style={text.small}>
                 Over http:// the key travels unencrypted. Use https:// unless the gateway is on a network you trust.
               </Text>
@@ -173,8 +176,8 @@ export function ApiAccountForm({
               {input({ value: proxy, onChangeText: setProxy, placeholder: "http://127.0.0.1:7890", label: "Proxy URL", maxLength: 2048 })}
             </Field>
           )}
-          {editing ? null : <SessionsSwitch value={shareSessions} onValueChange={setShareSessions} />}
-          <View style={{ gap: 6 }}>
+          {editing || antigravity ? null : <SessionsSwitch value={shareSessions} onValueChange={setShareSessions} />}
+          {!antigravity && <View style={{ gap: 6 }}>
             <Text style={text.strong}>Traffic to Anthropic</Text>
             <Text style={text.small}>
               Each is off unless you turn it on. With a base URL, model requests go there either way; these decide what else
@@ -200,19 +203,21 @@ export function ApiAccountForm({
                 onValueChange={toggle("disableNonessentialTraffic")}
               />
             </SettingsCard>
-          </View>
+          </View>}
         </>
-      ) : null}
+      )}
       <Text style={text.small}>
-        {!claude
+        {antigravity
+          ? "The gateway manages usage. Pick this account for a new Antigravity agent, or make it the default."
+          : family === "codex"
           ? paidFallback
             ? "Billed per use. With paid API accounts turned on, ZeroSub moves ChatGPT agents onto it by itself only when every ChatGPT subscription account is out; new agents go back to one once it has room. You can always pick it for an agent, or make it the default."
             : "Billed per use, so ZeroSub never moves agents onto it by itself: it's used only as the default or when you pick it for an agent."
           : paidFallback && onAnthropicApi(baseUrl)
-            ? "Billed per use. With paid API accounts turned on, ZeroSub moves Claude agents onto it by itself only when every Claude subscription account is out, and back once one has room; you can always pick it for an agent, or make it the default."
-            : `Billed per use, so ZeroSub never moves agents onto it by itself${
-                paidFallback ? " (with paid API accounts turned on, only a key on Anthropic's own API stands in)" : ""
-              }: it's used only as the default or when you pick it for an agent.`}{" "}
+          ? "Billed per use. With paid API accounts turned on, ZeroSub moves Claude agents onto it by itself only when every Claude subscription account is out, and back once one has room; you can always pick it for an agent, or make it the default."
+          : `Billed per use, so ZeroSub never moves agents onto it by itself${
+              paidFallback ? " (with paid API accounts turned on, only a key on Anthropic's own API stands in)" : ""
+            }: it's used only as the default or when you pick it for an agent.`}{" "}
         The key stays on this host.
       </Text>
       {error ? <Text style={text.danger}>{error}</Text> : null}
