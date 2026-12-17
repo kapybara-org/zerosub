@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1078,6 +1078,32 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
         expect(refused?.message).toMatch(/^claude-key sends its key over plain http:\/\/, and in .* it would go through .*proxy\.example:3128, which could read it\.$/);
         expect(refused?.message).not.toContain("hunter2");
         expect(await open("agent-3", "claude-a").then((routed) => routed?.env.CLAUDE_CONFIG_DIR)).toBe(claudeMainHome(scope, "claude-a"));
+      } finally {
+        vi.useRealTimers();
+      }
+      await service.stop();
+    });
+
+    it("isn't opened there on its home as last made while its own home is being moved, where its key can't be checked", async () => {
+      const { service, store, claude, open } = await setUp(true);
+      readsKeys(claude);
+      const key = await keyAccount(store, "claude-key", "http://gateway.example:8080");
+      expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-key"));
+      await folderProxy("http://proxy.example:3128");
+      // Past the 30-second gap between full syncs: upkeep makes its home there again, the folder's proxy and all.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+      try {
+        await internals(service).syncClaudeMainHomes();
+        expect((await read(join(claudeMainHome(scope, "claude-key"), "settings.json"))).env.HTTPS_PROXY).toBe("http://proxy.example:3128");
+        // Its own home as `moveAccountHome` leaves it once the folder has moved, before the move is saved.
+        const to = join(root, "kept", "claude-key");
+        internals(service).moving.set("claude-key", { from: key, to, committed: false });
+        await store.update((draft) => {
+          draft.moves["claude-key"] = { from: key, to, at: new Date().toISOString(), family: "claude" };
+        });
+        await mkdir(join(root, "kept"), { recursive: true });
+        await rename(key, to);
+        await expect(open("agent-2", "claude-a")).rejects.toThrow("claude-key's folder is being moved. Try again once that's done (its card says when).");
       } finally {
         vi.useRealTimers();
       }

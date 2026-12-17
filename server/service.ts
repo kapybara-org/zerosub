@@ -1879,7 +1879,8 @@ export class Service {
    * The account's home in `main` for a session opening there (see `prepareClaudeMainHome`). Routing
    * doesn't wait for a move of the account's own home, which that home's settings are made from: while
    * one is under way or on record, the home in `main` is used as it was last made, and one not made
-   * yet has to wait for the move.
+   * yet has to wait for the move. So does an API account's: whether its key would cross a proxy
+   * there as plain http:// is read from its own home (see `folderClearText`), which may be gone meanwhile.
    */
   private async claudeMainHomeFor(main: string, account: StoredAccount, home: string | null): Promise<string> {
     const moving = async () => this.moving.has(account.id) || (await this.store.read()).moves[account.id] !== undefined;
@@ -1891,7 +1892,8 @@ export class Service {
         if (!(await moving())) throw error;
       }
     }
-    if (await hasClaudeMainHome(main, account.id)) return claudeMainHome(main, account.id);
+    const key = account.auth === "api" && !isBedrockAccount(account);
+    if (!key && (await hasClaudeMainHome(main, account.id))) return claudeMainHome(main, account.id);
     throw new Error(`${account.label}'s folder is being moved. Try again once that's done (its card says when).`);
   }
 
