@@ -500,8 +500,11 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     };
   }
 
-  /** `entryEnv`: more of the `claude-a` entry's own `env`, besides its folder. */
-  async function setUp(on: boolean, signsInAs = { identity: "org|claude-a@example.com" }, entryEnv: Record<string, string> = {}) {
+  /**
+   * `entryEnv`: more of the `claude-a` entry's own `env`, besides its folder. `claudeEnv`: the built-in
+   * `claude` entry's `env`, given claude-a's home; it has none without.
+   */
+  async function setUp(on: boolean, signsInAs = { identity: "org|claude-a@example.com" }, entryEnv: Record<string, string> = {}, claudeEnv?: (a: string) => Record<string, string>) {
     await folder(scope, "scope");
     const a = await account("claude-a", "a");
     const b = await account("claude-b", "b");
@@ -511,7 +514,7 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
       draft.defaults.claude = "claude-b";
     });
     const providers = {
-      claude: {},
+      claude: claudeEnv ? { env: claudeEnv(a) } : {},
       "claude-a": { extends: "claude", env: { CLAUDE_CONFIG_DIR: scope, ...entryEnv } },
       "claude-key": { extends: "claude", env: { CLAUDE_CONFIG_DIR: scope, ANTHROPIC_API_KEY: "sk-own" } },
       "claude-pin": { extends: "claude", env: { CLAUDE_CONFIG_DIR: a } },
@@ -1058,6 +1061,21 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
       expect(await hasClaudeMainHome(scope, "claude-key")).toBe(false);
       // The plain entry has no proxy: its agents still run on it.
       expect((await open("agent-2", "claude"))?.env.CLAUDE_CONFIG_DIR).toBe(key);
+      const { host } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
+      await expect(service.setAgentAccount(host, "agent-1", "claude-key")).rejects.toThrow("claude-key sends its key over plain http://");
+      expect((await store.read()).bindings["agent-1"]?.accountId).not.toBe("claude-key");
+      await service.stop();
+    });
+
+    it("never runs there while the built-in entry's env, which its entry starts with, would send the key through a proxy, nor is it taken when picked", async () => {
+      // The built-in entry pins an account's home, so ZeroSub doesn't route it, and its own calls don't take its env (see `providerEnv`).
+      const { service, store, paseo, claude, a, open } = await setUp(true, undefined, {}, (a) => ({ CLAUDE_CONFIG_DIR: a, HTTP_PROXY: "http://proxy.example:3128" }));
+      readsKeys(claude);
+      await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+      await keyAccount(store, "claude-key", "http://gateway.example:8080");
+      // Paseo starts claude-a's sessions with the built-in entry's env under its own, the proxy included: the agent runs on claude-a.
+      expect((await open("agent-1", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(claudeMainHome(scope, "claude-a"));
+      expect(await hasClaudeMainHome(scope, "claude-key")).toBe(false);
       const { host } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
       await expect(service.setAgentAccount(host, "agent-1", "claude-key")).rejects.toThrow("claude-key sends its key over plain http://");
       expect((await store.read()).bindings["agent-1"]?.accountId).not.toBe("claude-key");

@@ -316,7 +316,7 @@ export function claudeMainsFromConfig(providers: Record<string, unknown> | undef
 let claudeMains = false;
 /** What `claudeMainsFromConfig` said at the last `FamilyResolver.resolve` that read the config. */
 let mains: Record<string, string> | null = null;
-/** The string values of each of those entries' `env`, by provider ID, read with them. */
+/** The string values of the `env` Paseo starts each of those entries' sessions with, by provider ID, read with them. */
 let mainEnvs: Record<string, Record<string, string>> = {};
 
 /**
@@ -343,7 +343,9 @@ export function claudeMainDirs(): string[] | null {
 
 /**
  * The `env` of every provider entry that runs Claude in `main` (see `claudeMainOf`), as last resolved:
- * Paseo starts those entries' sessions with it, so a proxy set there carries what they send.
+ * Paseo starts those entries' sessions with it, so a proxy set there carries what they send. A custom
+ * entry's is its own over the built-in `claude` entry's, as Paseo merges them, whether or not ZeroSub
+ * routes that one.
  */
 export function claudeMainEnvs(main: string): Array<Record<string, string>> {
   return Object.entries(mains ?? {}).filter(([, dir]) => dir === main).map(([id]) => mainEnvs[id] ?? {});
@@ -365,7 +367,8 @@ export class FamilyResolver {
       value = familiesFromConfig(providers, { claudeMains });
       rememberProviderEnvs(value, providers);
       mains = claudeMainsFromConfig(providers, value);
-      mainEnvs = Object.fromEntries(Object.keys(mains).map((id) => [id, stringValues(asRecord(asRecord(providers?.[id])?.env))]));
+      const envOf = (id: string) => stringValues(asRecord(asRecord(providers?.[id])?.env));
+      mainEnvs = Object.fromEntries(Object.keys(mains).map((id) => [id, id === "claude" ? envOf(id) : { ...envOf("claude"), ...envOf(id) }]));
     } catch (error) {
       console.warn("[ZeroSub] could not read provider config; using built-in providers only", describe(error));
       value = Object.fromEntries(BUILT_IN.map((family) => [family, family]));
