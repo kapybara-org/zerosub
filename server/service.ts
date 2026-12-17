@@ -60,7 +60,7 @@ import {
   type UsageRead,
 } from "./adapter";
 import { normalizeAntigravityGatewayUrl } from "./antigravity";
-import { FamilyResolver, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
+import { FamilyResolver, claudeCliFolderEnv, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
 import {
@@ -966,6 +966,25 @@ export class Service {
   }
 
   /**
+   * As `folderClearText`, for a session of `provider` opening on `home`, the account's own home, when
+   * the config folder of its own `provider` is routed for is the CLI's (see `claudeCliFolderEnv`):
+   * Paseo starts it with that entry's env, whose proxy would carry the key too. While the home is being
+   * moved its key can't be read, and a session opening on it makes the move give way, folder and key
+   * coming back, so an API account isn't opened there then.
+   */
+  private async cliFolderClearText(provider: string, account: StoredAccount, home: string | null): Promise<string | null> {
+    const adapter = this.adapters.claude;
+    const entryEnv = claudeCliFolderEnv(provider);
+    if (!entryEnv || !home || account.auth !== "api" || isBedrockAccount(account) || !adapter.clearTextProxy) return null;
+    if (this.moving.has(account.id) || (await this.store.read()).moves[account.id] !== undefined) {
+      throw new Error(`${account.label}'s folder is being moved. Try again once that's done (its card says when).`);
+    }
+    const api = await adapter.api?.(home).catch(() => null);
+    if (!api || !plainHttp(api.baseUrl) || (await adapter.proxyState?.(home).catch(() => null))?.own) return null;
+    return adapter.clearTextProxy(home, api.baseUrl, undefined, entryEnv);
+  }
+
+  /**
    * Whether no subscription account is signed in in its home in `main`, a config folder of an entry's
    * own (see `scopeSignedOut`): that entry's agents then run on whatever the folder itself is signed
    * in to, which paid fallback doesn't take them off. A paid account the user chose still takes them.
@@ -1861,6 +1880,9 @@ export class Service {
       if (through) throw new Error(`${account.label} sends its key over plain http://, and in ${shownPath(main)} it would go through ${maskProxy(through)}, which could read it.`);
       patch.CLAUDE_CONFIG_DIR = own;
       patch.CLAUDE_SECURESTORAGE_CONFIG_DIR = own;
+    } else if (family === "claude") {
+      const through = await this.cliFolderClearText(request.provider, account, home);
+      if (through) throw new Error(`${account.label} sends its key over plain http://, and for ${request.provider} it would go through ${maskProxy(through)}, which could read it.`);
     }
     return { ...request, env: applyEnv(patch, request.env) };
   }

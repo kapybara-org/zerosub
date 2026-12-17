@@ -1082,6 +1082,61 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
       await service.stop();
     });
 
+    describe("from an entry whose folder is the CLI's own, routed as plain `claude` is", () => {
+      it("refuses to open on it while that entry's own env would send the key through a proxy", async () => {
+        const { service, store, claude, open } = await setUp(true, undefined, { CLAUDE_CONFIG_DIR: main, HTTPS_PROXY: "http://user:hunter2@proxy.example:3128" });
+        readsKeys(claude);
+        const key = await keyAccount(store, "claude-key", "http://gateway.example:8080");
+        // Its agents run from the account's own home, but Paseo starts them with the entry's env, the proxy included.
+        const refused = await open("agent-1", "claude-a").then(() => null, (error: unknown) => error as Error);
+        expect(refused?.message).toMatch(/^claude-key sends its key over plain http:\/\/, and for claude-a it would go through .*proxy\.example:3128, which could read it\.$/);
+        expect(refused?.message).not.toContain("hunter2");
+        // The plain entry has no proxy: its agents still run on it.
+        expect((await open("agent-2", "claude"))?.env.CLAUDE_CONFIG_DIR).toBe(key);
+        // An https:// base URL, or a proxy of the account's own, still runs there.
+        const tls = await keyAccount(store, "claude-tls", "https://gateway.example");
+        expect((await open("agent-3", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(tls);
+        const own = await keyAccount(store, "claude-own", "http://gateway.example:8080", "http://trusted.example:3128");
+        expect((await open("agent-4", "claude-a"))?.env.CLAUDE_CONFIG_DIR).toBe(own);
+        await service.stop();
+      });
+
+      it("refuses to open on it while the built-in entry's env, with the CLI's own folder in it, would send the key through a proxy", async () => {
+        const { service, store, claude, open } = await setUp(true, undefined, {}, () => ({ CLAUDE_CONFIG_DIR: main, HTTPS_PROXY: "http://proxy.example:3128" }));
+        readsKeys(claude);
+        await keyAccount(store, "claude-key", "http://gateway.example:8080");
+        await expect(open("agent-1", "claude")).rejects.toThrow("claude-key sends its key over plain http://, and for claude it would go through");
+        await service.stop();
+      });
+
+      it("refuses to open on it while the built-in entry's env, which that entry starts with, would send the key through a proxy", async () => {
+        // The built-in entry has a key of its own, so ZeroSub doesn't route it, and its own calls don't take its env (see `providerEnv`).
+        const { service, store, claude, open } = await setUp(true, undefined, { CLAUDE_CONFIG_DIR: main }, () => ({ ANTHROPIC_API_KEY: "sk-own", HTTP_PROXY: "http://proxy.example:3128" }));
+        readsKeys(claude);
+        await keyAccount(store, "claude-key", "http://gateway.example:8080");
+        await expect(open("agent-1", "claude-a")).rejects.toThrow("claude-key sends its key over plain http://, and for claude-a it would go through");
+        expect(await open("agent-2", "claude")).toBeUndefined();
+        await service.stop();
+      });
+
+      it("isn't opened on it while its own home is being moved, where its key can't be checked", async () => {
+        const { service, store, claude, open } = await setUp(true, undefined, { CLAUDE_CONFIG_DIR: main, HTTPS_PROXY: "http://proxy.example:3128" });
+        readsKeys(claude);
+        const key = await keyAccount(store, "claude-key", "http://gateway.example:8080");
+        // Its own home as `moveAccountHome` leaves it once the folder has moved, before the move is saved:
+        // a session opening now makes the move give way, and the folder, key and all, comes back.
+        const to = join(root, "kept", "claude-key");
+        internals(service).moving.set("claude-key", { from: key, to, committed: false });
+        await store.update((draft) => {
+          draft.moves["claude-key"] = { from: key, to, at: new Date().toISOString(), family: "claude" };
+        });
+        await mkdir(join(root, "kept"), { recursive: true });
+        await rename(key, to);
+        await expect(open("agent-1", "claude-a")).rejects.toThrow("claude-key's folder is being moved. Try again once that's done (its card says when).");
+        await service.stop();
+      });
+    });
+
     it("refuses to open there once its folder gains such a proxy, and runs the folder's agents elsewhere from then on", async () => {
       const { service, store, claude, a, open } = await setUp(true);
       readsKeys(claude);

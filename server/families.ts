@@ -316,7 +316,10 @@ export function claudeMainsFromConfig(providers: Record<string, unknown> | undef
 let claudeMains = false;
 /** What `claudeMainsFromConfig` said at the last `FamilyResolver.resolve` that read the config. */
 let mains: Record<string, string> | null = null;
-/** The string values of the `env` Paseo starts each of those entries' sessions with, by provider ID, read with them. */
+/**
+ * The string values of the `env` Paseo starts the sessions of each entry routed for a config folder of
+ * its own with, the CLI's own folder included, by provider ID, read with them.
+ */
 let mainEnvs: Record<string, Record<string, string>> = {};
 
 /**
@@ -351,6 +354,16 @@ export function claudeMainEnvs(main: string): Array<Record<string, string>> {
   return Object.entries(mains ?? {}).filter(([, dir]) => dir === main).map(([id]) => mainEnvs[id] ?? {});
 }
 
+/**
+ * The `env` Paseo starts `provider`'s sessions with, when the config folder of its own it's routed for
+ * is the CLI's (see `claudeMainsFromConfig`), as last resolved; null for any other provider. Those
+ * sessions run from each account's own home, as `claude`'s do, but with that env, so a proxy set there
+ * carries what they send too (see `claudeMainEnvs`).
+ */
+export function claudeCliFolderEnv(provider: string): Record<string, string> | null {
+  return claudeMainOf(provider) ? null : (mainEnvs[provider] ?? null);
+}
+
 const CACHE_MS = 30_000;
 
 /** Reads provider profiles from the daemon config, cached briefly because session opens are hot. */
@@ -368,7 +381,9 @@ export class FamilyResolver {
       rememberProviderEnvs(value, providers);
       mains = claudeMainsFromConfig(providers, value);
       const envOf = (id: string) => stringValues(asRecord(asRecord(providers?.[id])?.env));
-      mainEnvs = Object.fromEntries(Object.keys(mains).map((id) => [id, id === "claude" ? envOf(id) : { ...envOf("claude"), ...envOf(id) }]));
+      // Routed though it brings a config folder of its own (see `leftAlone`), the CLI's included, which `mains` leaves out.
+      const own = Object.keys(value).filter((id) => value[id] === "claude" && bringsOwnAuth("claude", envOf(id)));
+      mainEnvs = Object.fromEntries(own.map((id) => [id, id === "claude" ? envOf(id) : { ...envOf("claude"), ...envOf(id) }]));
     } catch (error) {
       console.warn("[ZeroSub] could not read provider config; using built-in providers only", describe(error));
       value = Object.fromEntries(BUILT_IN.map((family) => [family, family]));
