@@ -860,6 +860,8 @@ async function editOverridesEnv(home: string, edit: (env: Json) => void): Promis
   await readSettings(join(mainClaudeDir(), "settings.json"));
   await writeJsonAtomically(join(home, ACCOUNT_SETTINGS), next);
   await syncClaudeSettings(home);
+  // Its homes in other config folders are made from these overrides (see `prepareClaudeMainHome`): have their next sync remake them.
+  forgetSyncs();
 }
 
 /**

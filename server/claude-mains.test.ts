@@ -16,6 +16,8 @@ import {
   pruneClaudeMainHomes,
   setShareMcpSignIns,
   UNUSED_MAIN_KEEP_MS,
+  writeAccountApi,
+  writeAccountProxy,
 } from "./homes";
 import { writeMainProxy } from "./main-proxy";
 import { providerEnv, rememberProviderEnvs } from "./provider-env";
@@ -344,6 +346,28 @@ describe("an account's home in a config folder of its own", () => {
     // Its new place is an account's home: an entry pointing there pins it, as at the old place.
     setAccountHomes([moved]);
     expect(ownClaudeMain({ env: { CLAUDE_CONFIG_DIR: moved } })).toBeNull();
+  });
+
+  it("takes a change of the account's proxy or key at once, within the 30-second gap between full syncs", async () => {
+    const primary = await account("claude-a");
+    const home = await prepareClaudeMainHome(scope, "claude-a", primary);
+    const proxied = (proxy: string) => ({ ACCOUNT_ONLY: "1", https_proxy: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, HTTP_PROXY: proxy });
+    await writeAccountProxy(primary, "http://proxy-x:3128");
+    await prepareClaudeMainHome(scope, "claude-a", primary);
+    expect((await read(join(home, "settings.json"))).env).toMatchObject(proxied("http://proxy-x:3128"));
+    await writeAccountProxy(primary, null);
+    await prepareClaudeMainHome(scope, "claude-a", primary);
+    expect((await read(join(home, "settings.json"))).env).toEqual({ ACCOUNT_ONLY: "1" });
+
+    const keyed = await account("claude-key");
+    const api = (key: string) => ({ keyKind: "api_key" as const, key, baseUrl: null, disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false });
+    await writeAccountApi(keyed, api("sk-ant-old-00000000000000000000"));
+    const keyHome = await prepareClaudeMainHome(scope, "claude-key", keyed);
+    await writeAccountApi(keyed, api("sk-ant-new-11111111111111111111"));
+    await prepareClaudeMainHome(scope, "claude-key", keyed);
+    expect((await read(join(keyHome, "settings.json"))).env.ANTHROPIC_API_KEY).toBe("sk-ant-new-11111111111111111111");
+    // Approved there too, so a session doesn't stop to ask about it.
+    expect((await read(join(keyHome, ".claude.json"))).customApiKeyResponses.approved).toEqual(["k", "11111111111111111111"]);
   });
 
   it("goes with its account, and with its folder once no entry uses that", async () => {
