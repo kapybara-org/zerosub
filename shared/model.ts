@@ -175,10 +175,11 @@ export const CODEX_API_KEY_PLAN = "API key";
 /**
  * A ChatGPT (Codex) login signed in with an OpenAI API key rather than a ChatGPT plan, as Codex's own
  * CLI login can be. It's billed per use, though nothing marks it as an `api` account, so ZeroSub never
- * moves work onto it by itself, with paid API fallback or without; it's used only when chosen.
+ * moves work onto it by itself, with paid API fallback or without; it's used only when chosen. An
+ * added OpenAI API-key account reads as the same plan but is an `api` account, so it isn't one of these.
  */
-export function onCodexApiKey(account: { family: Family; plan: string | null }): boolean {
-  return account.family === "codex" && account.plan === CODEX_API_KEY_PLAN;
+export function onCodexApiKey(account: { family: Family; plan: string | null; auth: AuthKind }): boolean {
+  return account.family === "codex" && account.auth !== "api" && account.plan === CODEX_API_KEY_PLAN;
 }
 
 export const ApiKeyKindSchema = z.enum([
@@ -202,6 +203,9 @@ export type TrafficSwitches = z.infer<typeof TrafficSwitchesSchema>;
 
 /** Anthropic's own API, where a Claude API key goes when its base URL is left empty. */
 export const ANTHROPIC_API = "https://api.anthropic.com";
+
+/** How a ChatGPT (Codex) API-key account's identity starts: `api|openai|<hash>`. Its key always goes to OpenAI's API. */
+export const OPENAI_API_IDENTITY = "api|openai";
 
 /**
  * Whether a Claude API key with this base URL goes to Anthropic's own API: no base URL, or

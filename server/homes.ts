@@ -1289,7 +1289,7 @@ export function normalizeBaseUrl(input: string): string {
 }
 
 /** Keys shorter than this get no hint: their last four characters would give away too much of them. */
-const KEY_HINT_MIN_LENGTH = 12;
+export const KEY_HINT_MIN_LENGTH = 12;
 
 /**
  * An added Pi account's own settings, kept by ZeroSub in its home (mode 600): the Anthropic API key

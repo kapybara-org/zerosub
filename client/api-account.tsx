@@ -25,7 +25,7 @@ export function ApiAccountForm({
   theme,
   store,
   account,
-  family = "claude",
+  family = account?.family === "codex" ? "codex" : "claude",
   onDone,
   onCancel,
 }: {
@@ -33,7 +33,8 @@ export function ApiAccountForm({
   store: ZeroSubStore;
   /** The account being edited; absent when adding one. */
   account?: AccountView;
-  family?: "claude" | "antigravity";
+  /** A ChatGPT account takes an OpenAI API key only: no key type, base URL, proxy or traffic switches. */
+  family?: "claude" | "codex" | "antigravity";
   onDone(accountId: string): void;
   onCancel(): void;
 }) {
@@ -41,6 +42,7 @@ export function ApiAccountForm({
   const paidFallback = useStore(store).state?.paidApiFallback ?? false;
   const editing = Boolean(account);
   const antigravity = (account?.family ?? family) === "antigravity";
+  const claude = family === "claude" && !antigravity;
   const current = account?.api ?? null;
   const [label, setLabel] = useState("");
   const [keyKind, setKeyKind] = useState<ApiKeyKind>(current?.keyKind ?? "api_key");
@@ -132,71 +134,85 @@ export function ApiAccountForm({
           {input({ value: label, onChangeText: setLabel, placeholder: "e.g. API or Gateway", label: "Account name", maxLength: 40, autoFocus: true })}
         </Field>
       )}
-      {!antigravity && <SettingsCard>
-        <SettingsSelect<ApiKeyKind> label="Key type" value={keyKind} options={KEY_KINDS} onValueChange={(value) => setKeyKind(value)} />
-      </SettingsCard>}
+      {claude ? (
+        <SettingsCard>
+          <SettingsSelect<ApiKeyKind> label="Key type" value={keyKind} options={KEY_KINDS} onValueChange={(value) => setKeyKind(value)} />
+        </SettingsCard>
+      ) : null}
       <Field theme={theme} title={keyKind === "api_key" ? "API key" : "Auth token"}>
         {input({
           value: key,
           onChangeText: setKey,
           placeholder: current
-            ? `Leave empty to keep the current one${current.keyHint ? ` (…${current.keyHint})` : ""}; needed again for a new base URL`
-            : antigravity ? "Gateway API key" : "sk-ant-…",
+            ? `Leave empty to keep the current one${current.keyHint ? ` (…${current.keyHint})` : ""}${family === "codex" ? "" : "; needed again for a new base URL"}`
+            : antigravity
+              ? "Gateway API key"
+              : claude
+                ? "sk-ant-…"
+                : "sk-…",
           label: keyKind === "api_key" ? "API key" : "Auth token",
           maxLength: 4096,
           secure: true,
         })}
       </Field>
-      <Field theme={theme} title={antigravity ? "Gemini-compatible gateway URL" : "Base URL (optional)"}>
-        {input({
-          value: baseUrl,
-          onChangeText: setBaseUrl,
-          placeholder: antigravity ? "https://gateway.example.com" : "Empty: Anthropic's API · e.g. https://gateway.example.com",
-          label: "Base URL",
-          maxLength: 2048,
-        })}
-        {!antigravity && /^http:\/\//i.test(baseUrl.trim()) && !/^http:\/\/(localhost|127\.[\d.]+|\[::1\])(?=[:/]|$)/i.test(baseUrl.trim()) ? (
-          <Text style={text.small}>
-            Over http:// the key travels unencrypted. Use https:// unless the gateway is on a network you trust.
-          </Text>
-        ) : null}
-      </Field>
-      {editing ? null : (
-        <Field theme={theme} title="Proxy (optional)">
-          {input({ value: proxy, onChangeText: setProxy, placeholder: "http://127.0.0.1:7890", label: "Proxy URL", maxLength: 2048 })}
-        </Field>
+      {family === "codex" ? null : (
+        <>
+          <Field theme={theme} title={antigravity ? "Gemini-compatible gateway URL" : "Base URL (optional)"}>
+            {input({
+              value: baseUrl,
+              onChangeText: setBaseUrl,
+              placeholder: antigravity ? "https://gateway.example.com" : "Empty: Anthropic's API · e.g. https://gateway.example.com",
+              label: "Base URL",
+              maxLength: 2048,
+            })}
+            {!antigravity && /^http:\/\//i.test(baseUrl.trim()) && !/^http:\/\/(localhost|127\.[\d.]+|\[::1\])(?=[:/]|$)/i.test(baseUrl.trim()) ? (
+              <Text style={text.small}>
+                Over http:// the key travels unencrypted. Use https:// unless the gateway is on a network you trust.
+              </Text>
+            ) : null}
+          </Field>
+          {editing ? null : (
+            <Field theme={theme} title="Proxy (optional)">
+              {input({ value: proxy, onChangeText: setProxy, placeholder: "http://127.0.0.1:7890", label: "Proxy URL", maxLength: 2048 })}
+            </Field>
+          )}
+          {editing || antigravity ? null : <SessionsSwitch value={shareSessions} onValueChange={setShareSessions} />}
+          {!antigravity && <View style={{ gap: 6 }}>
+            <Text style={text.strong}>Traffic to Anthropic</Text>
+            <Text style={text.small}>
+              Each is off unless you turn it on. With a base URL, model requests go there either way; these decide what else
+              Claude Code sends to Anthropic directly.
+            </Text>
+            <SettingsCard>
+              <SettingsSwitch
+                label="Turn off telemetry"
+                hint="DISABLE_TELEMETRY: no usage analytics or feature-flag fetches."
+                value={switches.disableTelemetry}
+                onValueChange={toggle("disableTelemetry")}
+              />
+              <SettingsSwitch
+                label="Turn off error reporting"
+                hint="DISABLE_ERROR_REPORTING: no crash reports."
+                value={switches.disableErrorReporting}
+                onValueChange={toggle("disableErrorReporting")}
+              />
+              <SettingsSwitch
+                label="Turn off all nonessential traffic"
+                hint="CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: only model requests go out. Also stops telemetry, error reports, auto-updates, plugin downloads and similar extras."
+                value={switches.disableNonessentialTraffic}
+                onValueChange={toggle("disableNonessentialTraffic")}
+              />
+            </SettingsCard>
+          </View>}
+        </>
       )}
-      {editing || antigravity ? null : <SessionsSwitch value={shareSessions} onValueChange={setShareSessions} />}
-      {!antigravity && <View style={{ gap: 6 }}>
-        <Text style={text.strong}>Traffic to Anthropic</Text>
-        <Text style={text.small}>
-          Each is off unless you turn it on. With a base URL, model requests go there either way; these decide what else
-          Claude Code sends to Anthropic directly.
-        </Text>
-        <SettingsCard>
-          <SettingsSwitch
-            label="Turn off telemetry"
-            hint="DISABLE_TELEMETRY: no usage analytics or feature-flag fetches."
-            value={switches.disableTelemetry}
-            onValueChange={toggle("disableTelemetry")}
-          />
-          <SettingsSwitch
-            label="Turn off error reporting"
-            hint="DISABLE_ERROR_REPORTING: no crash reports."
-            value={switches.disableErrorReporting}
-            onValueChange={toggle("disableErrorReporting")}
-          />
-          <SettingsSwitch
-            label="Turn off all nonessential traffic"
-            hint="CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: only model requests go out. Also stops telemetry, error reports, auto-updates, plugin downloads and similar extras."
-            value={switches.disableNonessentialTraffic}
-            onValueChange={toggle("disableNonessentialTraffic")}
-          />
-        </SettingsCard>
-      </View>}
       <Text style={text.small}>
         {antigravity
           ? "The gateway manages usage. Pick this account for a new Antigravity agent, or make it the default."
+          : family === "codex"
+          ? paidFallback
+            ? "Billed per use. With paid API accounts turned on, ZeroSub moves ChatGPT agents onto it by itself only when every ChatGPT subscription account is out; new agents go back to one once it has room. You can always pick it for an agent, or make it the default."
+            : "Billed per use, so ZeroSub never moves agents onto it by itself: it's used only as the default or when you pick it for an agent."
           : paidFallback && onAnthropicApi(baseUrl)
           ? "Billed per use. With paid API accounts turned on, ZeroSub moves Claude agents onto it by itself only when every Claude subscription account is out, and back once one has room; you can always pick it for an agent, or make it the default."
           : `Billed per use, so ZeroSub never moves agents onto it by itself${

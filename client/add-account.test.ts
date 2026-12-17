@@ -237,13 +237,21 @@ describe("adding a ChatGPT account", () => {
     return { store, draw, step };
   }
 
-  it("asks first whether it's a subscription or an Azure OpenAI key", () => {
+  it("asks first whether it's a subscription, an OpenAI API key or an Azure OpenAI key", () => {
     const { store, step } = setUp();
     const modes = step("ModeStep");
     const choices = [...elements(mount(modes.type as (props: unknown) => ReactNode, modes.props)())].flatMap((element) =>
       typeof element.props.title === "string" ? [element.props.title] : [],
     );
-    expect(choices).toEqual(["ChatGPT subscription", "Azure OpenAI (API key)"]);
+    expect(choices).toEqual(["ChatGPT subscription", "OpenAI API key", "Azure OpenAI (API key)"]);
+    expect(store.rpc).not.toHaveBeenCalled();
+  });
+
+  it("takes an OpenAI API key in the API key form, as a ChatGPT account", () => {
+    const { store, draw, step } = setUp();
+    (step("ModeStep").props.onOpenAi as () => void)();
+    const form = find(draw(), (element) => element.type === "ApiAccountForm");
+    expect(form.props.family).toBe("codex");
     expect(store.rpc).not.toHaveBeenCalled();
   });
 

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +12,12 @@ import type { Reopener } from "./reopen";
 import { Service } from "./service";
 import { MAIN_ACCOUNT_ID, StateStore } from "./state";
 
-const responses = vi.hoisted(() => ({ email: "first@example.com", workspace: "team-workspace", plan: "team", limitsFail: false }));
+const responses = vi.hoisted(() => ({ email: "first@example.com", workspace: "team-workspace", plan: "team", limitsFail: false, requests: [] as { method: string; params: unknown }[] }));
 
 vi.mock("./binaries", () => ({ providerCommand: async () => ({ command: "codex", prefix: [] }) }));
 // Replace only the external CLI transport; exercise the adapter's real snapshot/identity code.
 vi.mock("node:child_process", () => ({
-  spawn: () => {
+  spawn: (_command: string, _args: string[], options: { env: Record<string, string | undefined> }) => {
     const child = new EventEmitter();
     const stdout = new PassThrough();
     return Object.assign(child, {
@@ -25,6 +26,11 @@ vi.mock("node:child_process", () => ({
       stdin: new Writable({
         write(chunk, _encoding, callback) {
           const request = JSON.parse(chunk.toString());
+          responses.requests.push({ method: request.method, params: request.params });
+          // What Codex 0.175 writes for an API-key login.
+          if (request.method === "account/login/start" && request.params?.type === "apiKey") {
+            writeFileSync(join(options.env.CODEX_HOME!, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: request.params.apiKey }));
+          }
           if (request.id !== undefined && request.method === "account/rateLimits/read" && responses.limitsFail) {
             queueMicrotask(() => stdout.write(JSON.stringify({ id: request.id, error: { message: "rate limits unavailable" } }) + "\n"));
           } else if (request.id !== undefined) {
@@ -43,7 +49,7 @@ vi.mock("node:child_process", () => ({
   },
 }));
 
-beforeEach(() => Object.assign(responses, { email: "first@example.com", workspace: "team-workspace", plan: "team", limitsFail: false }));
+beforeEach(() => Object.assign(responses, { email: "first@example.com", workspace: "team-workspace", plan: "team", limitsFail: false, requests: [] }));
 
 describe("Codex account identity", () => {
   it("distinguishes different members of the same workspace", async () => {
@@ -64,6 +70,43 @@ describe("Codex account identity", () => {
     const team = await new CodexAdapter().identity(null);
     responses.workspace = "personal-workspace";
     expect((await new CodexAdapter().identity(null)).identity).not.toBe(team.identity);
+  });
+});
+
+describe("an OpenAI API-key account", () => {
+  const KEY = "sk-proj-cccccccccccccccccccc-3333";
+  const config = { keyKind: "api_key" as const, key: KEY, baseUrl: null, disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false };
+
+  it("signs its home in through Codex's own API-key login, and shows only the key's hint", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-codex-key-"));
+    try {
+      const adapter = new CodexAdapter();
+      expect(await adapter.api(home)).toBeNull();
+      await adapter.setApi(home, config);
+      expect(responses.requests).toContainEqual({ method: "account/login/start", params: { type: "apiKey", apiKey: KEY } });
+      expect(await adapter.api(home)).toEqual({ keyHint: "3333", baseUrl: null });
+      // Kept as it is when no new key is typed.
+      responses.requests = [];
+      await adapter.setApi(home, { ...config, key: null });
+      expect(responses.requests).toEqual([]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a base URL, an auth token, the CLI login, or an account removed meanwhile, without asking Codex", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-codex-key-"));
+    try {
+      const adapter = new CodexAdapter();
+      await expect(adapter.setApi(home, { ...config, baseUrl: "https://gw.example.com" })).rejects.toThrow(/OpenAI's API/);
+      await expect(adapter.setApi(home, { ...config, keyKind: "auth_token" })).rejects.toThrow(/not an auth token/);
+      await expect(adapter.setApi(null, config)).rejects.toThrow(/CLI login/);
+      await expect(adapter.setApi(home, config, async () => false)).rejects.toThrow(/no longer exists/);
+      expect(responses.requests).toEqual([]);
+      expect(await adapter.api(null)).toBeNull();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });
 
