@@ -246,18 +246,18 @@ export function paceScore(usage: Usage | null | undefined, pending: number, now:
  * agents just placed) per hour until its weekly reset. Higher means more of its week is at risk of
  * resetting unused. Only the account-wide weekly window counts, never one model's. The hours are
  * floored at one 5-hour window, since no account can use its week faster than that window lets it,
- * so a reset minutes away doesn't make the score explode. An account with less than
- * `WEEKLY_ROOM_MIN_LEFT_PERCENT` left scores 0. Any reading whose weekly reset is still ahead
+ * so a reset minutes away doesn't make the score explode. An account with less than `minLeft` left
+ * (`WEEKLY_ROOM_MIN_LEFT_PERCENT` unless given) scores 0. Any reading whose weekly reset is still ahead
  * counts, Claude Code's cached copy too, which is often all an idle account has; `null` when there
  * is none, or its reset has passed.
  */
-export function weeklyRoomScore(usage: Usage | null | undefined, pending: number, now: number): number | null {
+export function weeklyRoomScore(usage: Usage | null | undefined, pending: number, now: number, minLeft = WEEKLY_ROOM_MIN_LEFT_PERCENT): number | null {
   const week = usage ? weeklyWindow(usage) : undefined;
   if (!week || !Number.isFinite(week.usedPercent) || !week.resetsAt) return null;
   const reset = Date.parse(week.resetsAt);
   if (!Number.isFinite(reset) || reset <= now) return null;
   const left = 100 - week.usedPercent - PENDING_WEEKLY_PERCENT * pending;
-  if (left < WEEKLY_ROOM_MIN_LEFT_PERCENT) return 0;
+  if (left < minLeft) return 0;
   return left / (Math.max(FIVE_HOUR_MS, reset - now) / 3_600_000);
 }
 
@@ -553,11 +553,15 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // The order comes first: a reset coming up only chooses between accounts with the same number.
     const nearReset = near && (near.priority ?? UNRANKED) <= (ranked?.priority ?? UNRANKED) ? near : undefined;
     // A new Claude agent goes where the most of a week would otherwise reset unused (see
-    // `weeklyRoomScore`). It says so only when that changed the pick.
+    // `weeklyRoomScore`), if that's more than the usual pick's own, counted without the 20% it needs:
+    // under that, an account can't win on its week, but isn't passed over for one with less at risk.
+    // It says so only when that changed the pick.
     const weeklyRoom = input.family === "claude" && !nearReset
       ? mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.paidFallback, pacing, input.model, true)
       : undefined;
-    account = nearReset ?? weeklyRoom ?? ranked;
+    const rate = (candidate: StoredAccount) => weeklyRoomScore(input.usageOf(candidate.id), input.pendingOf?.(candidate.id) ?? 0, input.now, 0) ?? 0;
+    const byWeek = weeklyRoom && ranked && rate(weeklyRoom) > rate(ranked) ? weeklyRoom : undefined;
+    account = nearReset ?? byWeek ?? ranked;
     // A banked reset is free, so it goes before a paid stand-in, as it does when a turn hits a limit.
     if (account && standIn(account) && input.autoRedeem) {
       account = withBankedReset(state, input.family, input.usageOf, input.now) ?? account;
@@ -565,7 +569,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // An agent that can move isn't bound to a paid stand-in (Bedrock): it's only there until a
     // subscription account has room. A thread that can't move (Azure's) is, as it lives there.
     if (account && !(input.portable && standIn(account))) {
-      const selectionReason = nearReset ? "weekly_reset" : account.id === weeklyRoom?.id && weeklyRoom.id !== ranked?.id ? "weekly_room" : "headroom";
+      const selectionReason = nearReset ? "weekly_reset" : account.id === byWeek?.id ? "weekly_room" : "headroom";
       bind = { accountId: account.id, source: "balance", at, selectionReason };
     }
   }

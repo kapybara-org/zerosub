@@ -411,6 +411,16 @@ describe("weekly room (new Claude agents while spreading)", () => {
     expect(decision?.bind?.selectionReason).toBe("headroom");
   });
 
+  it("doesn't pass over the usual pick under 20% for an account with less of its week at risk", () => {
+    // By pace north wins. Its 19% left over 6 hours (3.2% an hour) can't win on its week, but south's
+    // and east's 40% over 150 hours (0.27% an hour) is less at risk, so north keeps the agent.
+    const kept = spread({ north: claude(10, 81, 6), south: claude(10, 60, 150), east: claude(10, 60, 150) });
+    expect(kept?.bind).toMatchObject({ accountId: "north", selectionReason: "headroom" });
+    // Resetting in 84 hours, north's 19% is 0.23% an hour, under south's 40% over 118 hours (0.34%).
+    const passed = spread({ north: claude(10, 81, 84), south: claude(10, 60, 118), east: claude(10, 60, 150) });
+    expect(passed?.bind).toMatchObject({ accountId: "south", selectionReason: "weekly_room" });
+  });
+
   it("counts agents just placed against the week left", () => {
     const readings = { north: claude(10, 20, 60), south: claude(10, 78, 10), east: claude(30, 20, 100) };
     expect(spread(readings)?.account.id).toBe("south");
