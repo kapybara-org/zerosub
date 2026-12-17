@@ -12,6 +12,7 @@ import {
   removeAccount,
   renameAccount,
   setQuotaCeiling,
+  setAccountPriority,
   setAccountEnabled,
   setAccountSessionsShared,
   setDefaultAccount,
@@ -29,7 +30,7 @@ import { PaceSection } from "./pace";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
 import { Badge, Button, Card, IconButton, UsageBar, useText, type TooltipAlign } from "./ui";
-import { cardActions, splitCardActions, claudeCardDetails, offersSignOut, removeText, type CardActionKey } from "./card-actions";
+import { cardActions, inOrder, splitCardActions, claudeCardDetails, offersSignOut, removeText, type CardActionKey } from "./card-actions";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -37,7 +38,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   const { theme, layout, host, store } = props;
   const { state, error, updatedAt } = useStore(store);
   const text = useText(theme);
-  const [adding, setAdding] = useState<{ family: Family; accountId?: string } | null>(null);
+  const [adding, setAdding] = useState<{ family: Family; accountId?: string; scope?: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const refreshUsage = useCallback(async () => {
     setRefreshing(true);
@@ -55,9 +56,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   // Keep usage moving while the screen is open.
   useEffect(() => store.watch(VISIBLE_POLL_MS), [store]);
 
-  // An optional provider (Pi, Grok, Cursor) shows once its CLI login is registered (its CLI is there,
-  // and for Grok and Cursor a Paseo provider runs it) or an account of it was added.
-  const families = shownFamilies(state?.accounts ?? []);
+  const families = shownFamilies(state?.accounts ?? [], state?.antigravityAvailable);
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <ScrollView
@@ -137,18 +136,18 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
               <FamilySection
                 key={family}
                 family={family}
-                accounts={state.accounts.filter((account) => account.family === family)}
+                accounts={inOrder(state.accounts.filter((account) => account.family === family))}
                 state={state}
                 theme={theme}
                 compact={layout.compact}
                 store={store}
                 onAdd={() => setAdding({ family })}
-                onSignIn={(account) => setAdding({ family, accountId: account.id })}
+                onSignIn={(account, scope) => setAdding({ family, accountId: account.id, scope })}
               />
             ))
           : null}
 
-        <AutomationSettings theme={theme} compact={layout.compact} />
+        <AutomationSettings theme={theme} compact={layout.compact} claudeConfigDirs={state?.claudeConfigDirs === true} />
       </ScrollView>
 
       {adding?.family === "pi" ? (
@@ -162,6 +161,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
           store={store}
           family={adding.family}
           accountId={adding.accountId}
+          scope={adding.scope}
           onClose={() => setAdding(null)}
         />
       ) : null}
@@ -252,7 +252,7 @@ function FamilySection({
   compact: boolean;
   store: ZeroSubStore;
   onAdd(): void;
-  onSignIn(account: AccountView): void;
+  onSignIn(account: AccountView, scope?: string): void;
 }) {
   const text = useText(theme);
   return (
@@ -273,7 +273,9 @@ function FamilySection({
                 ? "Sign in another ChatGPT account, or add an Azure OpenAI key"
                 : family === "claude"
                   ? "Sign in another Claude account, or add an API key or AWS Bedrock"
-                  : `Sign in another ${FAMILY_LABEL[family]} account`
+                  : family === "antigravity"
+                    ? "Sign in with Google, or add a gateway API key"
+                    : `Sign in another ${FAMILY_LABEL[family]} account`
           }
           tooltipAlign="end"
           onPress={onAdd}
@@ -308,8 +310,9 @@ function FamilySection({
               theme={theme}
               store={store}
               paidFallback={state.paidApiFallback ?? false}
+              ranks={accounts.filter((other) => other.family !== "pi" && other.auth !== "api").length}
               compact={compact}
-              onSignIn={() => onSignIn(account)}
+              onSignIn={(scope) => onSignIn(account, scope)}
             />
           ))}
           {!compact && row.length === 1 ? <View style={{ flex: 1 }} /> : null}
@@ -335,6 +338,7 @@ function AccountCard({
   theme,
   store,
   paidFallback,
+  ranks,
   compact,
   onSignIn,
 }: {
@@ -343,13 +347,16 @@ function AccountCard({
   store: ZeroSubStore;
   /** Paid API accounts (Azure, Bedrock) may take work over by themselves once every subscription is out. */
   paidFallback: boolean;
+  /** How many places the family's order has: its accounts that routing picks by itself. */
+  ranks: number;
   /** A phone-sized screen: the header's buttons get a row of their own, so the name keeps its room. */
   compact: boolean;
-  onSignIn(): void;
+  /** With `scope`, signs the account in in its home in that provider's own config folder. */
+  onSignIn(scope?: string): void;
 }) {
   const text = useText(theme);
   const toast = useToast();
-  const [busy, setBusy] = useState<"default" | "remove" | "clear" | "toggle" | "usage" | "next" | "sessions" | null>(null);
+  const [busy, setBusy] = useState<"default" | "remove" | "clear" | "toggle" | "usage" | "next" | "sessions" | "priority" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [editingApi, setEditingApi] = useState(false);
   const [editingProxy, setEditingProxy] = useState(false);
@@ -366,6 +373,8 @@ function AccountCard({
     ? [bedrockCardDetails(account), claudeCardDetails(account)].filter(Boolean).join(" · ")
     : (piCardDetails(account) ?? claudeCardDetails(account) ?? azureCardDetails(account));
   const [confirmRemove, setConfirmRemove] = useState(false);
+  // Why the server refused to remove it, shown in the Remove dialog; cleared each time it opens.
+  const [removeError, setRemoveError] = useState<string | null>(null);
   // A wide card's buttons past the first few, shown under the name (see `splitCardActions`).
   const [moreActions, setMoreActions] = useState(false);
   // Moving the sessions folder copies and renames files, so the card's button asks first.
@@ -421,6 +430,20 @@ function AccountCard({
       setBusy(null);
     }
   }, [account, store, toast]);
+
+  const nextPriority = account.priority ? (account.priority < Math.min(ranks, 9) ? account.priority + 1 : null) : 1;
+  const changePriority = useCallback(async () => {
+    setBusy("priority");
+    try {
+      await store.rpc(setAccountPriority, { accountId: account.id, priority: nextPriority });
+      toast.show(nextPriority ? `${account.label} is now number ${nextPriority} in the order` : `${account.label} has no place in the order`, { variant: "success" });
+      await store.refresh();
+    } catch (error) {
+      toast.error(describe(error));
+    } finally {
+      setBusy(null);
+    }
+  }, [account, nextPriority, store, toast]);
 
   const nextAgent = useCallback(async () => {
     setBusy("next");
@@ -478,6 +501,8 @@ function AccountCard({
 
   const remove = useCallback(async () => {
     setBusy("remove");
+    setRemoveError(null);
+    let refusal: string | null = null;
     try {
       const signingOut = signOut && offersSignOut(account);
       const result = await store.rpc(removeAccount, { accountId: account.id, ...(signingOut ? { signOut: true } : {}) });
@@ -502,11 +527,13 @@ function AccountCard({
         });
         void store.refresh();
       } else {
-        toast.error(describe(error));
+        refusal = describe(error);
       }
     } finally {
       setBusy(null);
-      setConfirmRemove(false);
+      // A refusal stays in the dialog, where it can be read: which conversations still hold the account, say.
+      if (refusal === null) setConfirmRemove(false);
+      else setRemoveError(refusal);
     }
   }, [account, signOut, store, toast]);
 
@@ -537,6 +564,16 @@ function AccountCard({
       busy: busy === "default",
       onPress: () => void makeDefault(),
     },
+    priority: {
+      key: "priority",
+      icon: "ListOrdered",
+      label: account.priority ? `Order: number ${account.priority}` : "Set its place in the order",
+      tooltip: `Order: when ZeroSub picks an account by itself, one with room and a lower number goes first. ${
+        nextPriority ? `Click to make it number ${nextPriority}` : "Click to take it out of the order"
+      }`,
+      busy: busy === "priority",
+      onPress: () => void changePriority(),
+    },
     toggle: {
       key: "toggle",
       icon: disabled ? "CirclePlay" : "CirclePause",
@@ -566,7 +603,7 @@ function AccountCard({
       key: "api",
       icon: "KeyRound",
       label: "API settings",
-      tooltip: account.family === "pi" ? "API settings: key and base URL" : "API settings: key, base URL and traffic switches",
+      tooltip: account.family === "claude" ? "API settings: key, base URL and traffic switches" : "API settings: key and base URL",
       onPress: () => setEditingApi(true),
     },
     azure: {
@@ -606,6 +643,7 @@ function AccountCard({
       busy: busy === "remove",
       onPress: () => {
         setSignOut(false);
+        setRemoveError(null);
         setConfirmRemove(true);
       },
     },
@@ -686,6 +724,7 @@ function AccountCard({
 
       <View style={[{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }, faded]}>
         {account.isDefault ? <Badge theme={theme} label="Default" tone="accent" /> : null}
+        {account.priority ? <Badge theme={theme} label={`Order ${account.priority}`} /> : null}
         {disabled ? <Badge theme={theme} label="Disabled" /> : null}
         {plan ? <Badge theme={theme} label={plan} /> : null}
         {azure ? (
@@ -781,6 +820,27 @@ function AccountCard({
           <Text style={text.small}>Check for banked Fable resets in Claude under Settings → Usage.</Text>
         ) : null}
         {!signedOut && resets?.blockedReason ? <Text style={text.small}>{resets.blockedReason}</Text> : null}
+        {!signedOut && account.scopeHomes?.length ? (
+          <View style={{ gap: 6, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10 }}>
+            {account.scopeHomes.map((scope) => (
+              <View key={scope.folder} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text selectable style={[text.small, { flexShrink: 1 }]} numberOfLines={2}>
+                  {scope.folder} · {scope.signedIn ? "signed in" : "not signed in: its provider's agents don't use this account"}
+                </Text>
+                {scope.signedIn ? null : (
+                  <Button
+                    theme={theme}
+                    size="small"
+                    label="Sign in for this folder"
+                    accessibilityLabel={`Sign in for ${scope.folder}`}
+                    tooltip={`Sign ${account.label} in for agents of the provider whose config folder is ${scope.folder}, as the same account.`}
+                    onPress={() => onSignIn(scope.folder)}
+                  />
+                )}
+              </View>
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {/* Pinned to the bottom, so cards side by side line up however much each one shows. */}
@@ -824,7 +884,7 @@ function AccountCard({
               label={bedrock ? "Fix settings" : api ? "Fix key" : "Sign in"}
               tooltip={bedrock ? "Fix this account's AWS credentials, region or models" : api ? "Enter a working key for this account" : "Sign this account in again"}
               tooltipAlign="end"
-              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : onSignIn}
+              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : () => onSignIn()}
             />
           </View>
         ) : disabled ? (
@@ -875,7 +935,7 @@ function AccountCard({
         <RenameModal theme={theme} account={account} store={store} onClose={() => setRenaming(false)} />
       ) : null}
       {editingApi ? (
-        account.family === "claude" ? (
+        account.family === "claude" || account.family === "antigravity" ? (
           <ApiAccountModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
         ) : (
           <ApiKeyModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
@@ -930,6 +990,11 @@ function AccountCard({
                 onValueChange={setSignOut}
               />
             </SettingsCard>
+          ) : null}
+          {removeError ? (
+            <Text selectable style={text.danger}>
+              {removeError}
+            </Text>
           ) : null}
           <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
             <Button theme={theme} label="Cancel" tooltip="Keep this account" tooltipAlign="end" onPress={() => setConfirmRemove(false)} />
@@ -1045,7 +1110,7 @@ function Avatar({ theme, label }: { theme: Theme; label: string }) {
   );
 }
 
-function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean }) {
+function AutomationSettings({ theme, compact, claudeConfigDirs }: { theme: Theme; compact: boolean; claudeConfigDirs: boolean }) {
   const settings = useSettings(preferences);
   const text = useText(theme);
   if (settings.status === "loading") return null;
@@ -1097,6 +1162,15 @@ function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean
             disabled={settings.saving}
             onValueChange={(shareMcpSignIns) => save({ shareMcpSignIns })}
           />
+          {claudeConfigDirs ? (
+            <SettingsSwitch
+              label="Route Claude providers with their own config folder"
+              hint="Off unless you turn it on. A Claude provider whose only own setting is a CLAUDE_CONFIG_DIR (a folder with other MCP servers, say) uses your Claude accounts too: each account gets a home in that folder, with that folder's MCP servers, settings and history, and is signed in there once from its card. Off, such a provider runs on whatever its folder is signed in to."
+              value={settings.values.routeClaudeConfigDirs}
+              disabled={settings.saving}
+              onValueChange={(routeClaudeConfigDirs) => save({ routeClaudeConfigDirs })}
+            />
+          ) : null}
           <SettingsSwitch
             label="Use banked resets when every account is out"
             hint="Spends one of the account's banked resets instead of stopping. Resets are scarce, so this is off unless you turn it on."

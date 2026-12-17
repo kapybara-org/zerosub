@@ -3,11 +3,13 @@ import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY, type AccountView, type AgentRoute, type PaceView, type StateView } from "../shared/model";
 import { setAgentAccount } from "../shared/rpc";
-import { FOLLOW, MANAGE, accountChoices, agentChoices, agentFace, contributeComposerItem, matching } from "./composer-item";
+import { FOLLOW, MANAGE, SHEET_CLOSE_MS, accountChoices, agentChoices, agentFace, contributeComposerItem, matching, openFromSheet } from "./composer-item";
+import { watchControl } from "./control-visibility";
 import type { ZeroSubStore } from "./store";
 
 // What the app hands a plugin: Paseo 0.16 has `useComposer` and `Select`, an older app has neither.
-const app = vi.hoisted(() => ({ useComposer: undefined as unknown, Select: undefined as unknown, Combobox: undefined as unknown, compact: true, platform: "web" }));
+// `sheet`: a running agent's control mounted in the composer's sheet, as its watcher found it.
+const app = vi.hoisted(() => ({ useComposer: undefined as unknown, Select: undefined as unknown, Combobox: undefined as unknown, compact: true, platform: "web", sheet: null as unknown }));
 vi.mock("@getpaseo/plugin/client", () => ({
   get useComposer() {
     return app.useComposer;
@@ -24,13 +26,14 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 // Drawn with React Native's own views; here it's the element the control comes down to.
 vi.mock("./account-pill-button", () => ({ AccountPillButton: "AccountPillButton" }));
 // A running agent's control sits in a view that checks whether it's on screen; called here as a plain
-// function, its hooks do nothing, and `render` below unwraps it to the Select.
+// function, its hooks do nothing, and `render` below unwraps it to the Select. In the composer's
+// sheet (`app.sheet`), its one state says so, and its refs hold the watcher (the view's is unread here).
 vi.mock("react-native", () => ({ View: "View" }));
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
-  useRef: () => ({ current: null }),
+  useRef: () => ({ current: app.sheet }),
   useEffect: () => undefined,
-  useState: <T,>(initial: T) => [initial, () => undefined],
+  useState: <T,>(initial: T) => [(app.sheet ? true : initial) as T, () => undefined],
   useMemo: <T,>(make: () => T) => make(),
   useCallback: <T,>(callback: T) => callback,
 }));
@@ -127,6 +130,15 @@ const work = account("work", { usage: used(7) });
 const home = account("home");
 
 describe("the accounts a composer without an agent offers", () => {
+  it("shows an Antigravity gateway default ahead of account balancing", () => {
+    const gateway = account("gateway", { family: "antigravity", auth: "api", isDefault: true });
+    const google = account("google", { family: "antigravity" });
+    const state = view([google, gateway], { balanceNewAgents: true, providers: { antigravity: "antigravity" } });
+    expect(accountChoices(state, "antigravity", undefined)?.options[0]).toMatchObject({
+      value: FOLLOW, label: "gateway", description: "Default",
+    });
+  });
+
   it("lists the default first, as the choice that names no account, then the others", () => {
     expect(accountChoices(view([work, main, home]), "claude", undefined)).toEqual({
       icon: "CircleUserRound",
@@ -252,7 +264,8 @@ function setUp(state: StateView | null, composer: { context: string; provider?: 
   const moved = { reopened: ["agent-1"], deferred: [], failed: [], pending: [], continuedIn: null };
   const rpc = vi.fn(async (_contract: unknown, _input: unknown): Promise<unknown> => moved);
   const openSurface = vi.fn();
-  app.useComposer = () => ({ context: composer.context, agent: { provider: composer.provider ?? "claude", metadata: composer.metadata ?? {} }, setMetadata });
+  const focus = vi.fn(async () => undefined);
+  app.useComposer = () => ({ context: composer.context, agent: { provider: composer.provider ?? "claude", metadata: composer.metadata ?? {} }, setMetadata, focus });
   app.Select = "Select";
   const client = {
     openSurface,
@@ -262,7 +275,7 @@ function setUp(state: StateView | null, composer: { context: string; provider?: 
     },
   } as unknown as PluginClientContext;
   const control = contributeComposerItem(client, { state, rpc } as unknown as ZeroSubStore);
-  return { items, removed, setMetadata, rpc, openSurface, control, render: () => unwrap(items[0]!.Component(host())) };
+  return { items, removed, setMetadata, rpc, openSurface, focus, control, render: () => unwrap(items[0]!.Component(host())) };
 }
 
 /** What Paseo hands a composer item: a phone's composer is compact. */
@@ -399,6 +412,12 @@ describe("the accounts a running agent's composer offers", () => {
     expect(agentChoices(running([main, work]), "agent-1")!.options[0]!.description).toBe("42% used");
   });
 
+  it("says by the agent's account when the agent started there because its week would reset unused", () => {
+    const room = agentChoices(running([main, work], { selectionReason: "weekly_room" }), "agent-1")!;
+    expect(room.options[0]).toEqual({ value: "main", label: "main", description: "Week would reset unused · 42% used" });
+    expect(room.options[1]!.description).toBe("7% used");
+  });
+
   it("says the weekly-reset note on the agent's own account while spreading, and pacing's verdict on the others", () => {
     const pacedMain = account("main", { isDefault: true, usage: used(72), pace: paced({ fiveHourUsed: 72, fiveHourProjected: 91, gated: true }) });
     const pacedWork = account("work", { usage: used(7), pace: paced({ fiveHourUsed: 7, fiveHourProjected: 12, weeklyUsed: 20 }) });
@@ -490,11 +509,13 @@ describe("the account control of a running agent", () => {
     expect(setMetadata).not.toHaveBeenCalled();
   });
 
-  it("opens the Accounts screen from its last choice", async () => {
-    const { render, rpc, openSurface } = setUp(running([main, work]), { context: "agent", metadata: named });
-    await (render()!.props.onValueChange as (event: { value: string }) => Promise<void> | void)({ value: MANAGE });
+  it("opens the Accounts screen from its last choice", () => {
+    const { render, rpc, openSurface, focus } = setUp(running([main, work]), { context: "agent", metadata: named });
+    // At once outside the composer's sheet, where there's nothing to close first and the cursor stays put.
+    expect((render()!.props.onValueChange as (event: { value: string }) => Promise<void> | void)({ value: MANAGE })).toBeUndefined();
     expect(openSurface).toHaveBeenCalledWith("accounts");
     expect(rpc).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
   });
 
   it("hands Paseo a move that didn't work, to show", async () => {
@@ -625,5 +646,104 @@ describe("a running agent's control, as the account button shows it", () => {
     expect(matching(entries, "  ")).toEqual(entries);
     expect(matching(entries, "HOME").map((entry) => entry.id)).toEqual(["b"]);
     expect(matching(entries, "7%").map((entry) => entry.id)).toEqual(["a"]);
+  });
+});
+
+// In a composer too narrow for it, the control is in the composer's sheet (Paseo's Features dialog),
+// which Paseo gives a composer item no way to close. The Accounts screen opened over it left it open:
+// above the screen, and on the web past closing, the chat it belongs to set aside.
+describe("the Accounts screen opened from the composer's sheet", () => {
+  const named = { [AGENT_METADATA_KEY]: "agent-1" };
+  beforeEach(() => {
+    app.useComposer = undefined;
+    app.Select = undefined;
+    app.Combobox = "Combobox";
+    // The desktop app, where the control in the sheet is Paseo's list all the same.
+    app.compact = false;
+    app.platform = "web";
+  });
+
+  /** The control's mount in the sheet, as its watcher sees it: a view in one of Paseo's dialogs. */
+  function inSheet() {
+    const watcher = watchControl("agent-1", () => ({ checkVisibility: () => true, closest: () => ({}) }), () => undefined, 60_000);
+    app.sheet = watcher;
+    return watcher;
+  }
+
+  it("closes the sheet first, by putting the cursor in the composer, and opens once the sheet is gone", async () => {
+    // Paseo's searchable list, and its Select with the account button's look turned off.
+    for (const keepComposerPill of [true, false]) {
+      const sheet = inSheet();
+      try {
+        const { render, rpc, openSurface, focus } = setUp(running([main, work], {}, { keepComposerPill }), { context: "agent", metadata: named });
+        const element = render()!;
+        expect(element.type, String(keepComposerPill)).toBe(keepComposerPill ? "Combobox" : "Select");
+        const opening = keepComposerPill
+          ? (element.props.onSelect as (input: { item: { id: string } }) => Promise<void> | void)({ item: { id: MANAGE } })
+          : (element.props.onValueChange as (event: { value: string }) => Promise<void> | void)({ value: MANAGE });
+        await Promise.resolve();
+        expect(focus).toHaveBeenCalledOnce();
+        expect(openSurface).not.toHaveBeenCalled();
+        // Paseo closes the sheet, and the control in it goes too.
+        sheet.stop();
+        await opening;
+        expect(openSurface).toHaveBeenCalledOnce();
+        expect(openSurface).toHaveBeenCalledWith("accounts");
+        expect(rpc).not.toHaveBeenCalled();
+      } finally {
+        sheet.stop();
+        app.sheet = null;
+      }
+    }
+  });
+
+  it("moves the agent from the sheet at once, leaving the sheet open", async () => {
+    const sheet = inSheet();
+    try {
+      const { render, rpc, openSurface, focus } = setUp(running([main, work]), { context: "agent", metadata: named });
+      await (render()!.props.onSelect as (input: { item: { id: string } }) => Promise<void> | void)({ item: { id: "work" } });
+      expect(rpc).toHaveBeenLastCalledWith(setAgentAccount, { agentId: "agent-1", accountId: "work" });
+      expect(focus).not.toHaveBeenCalled();
+      expect(openSurface).not.toHaveBeenCalled();
+    } finally {
+      sheet.stop();
+      app.sheet = null;
+    }
+  });
+
+  it("opens the screen anyway, once, when the sheet hasn't gone in time or the cursor couldn't get there", async () => {
+    vi.useFakeTimers();
+    try {
+      const open = vi.fn();
+      const focus = vi.fn(() => Promise.reject(new Error("The composer input could not take focus.")));
+      const opening = openFromSheet({ focus }, new Promise<void>(() => undefined), open);
+      await vi.advanceTimersByTimeAsync(SHEET_CLOSE_MS - 1);
+      expect(focus).toHaveBeenCalledOnce();
+      expect(open).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await opening;
+      expect(open).toHaveBeenCalledOnce();
+      // Gone before the wait is up: opened then, and not again when it would have been up.
+      const early = vi.fn();
+      await openFromSheet({ focus: async () => undefined }, Promise.resolve(), early);
+      expect(early).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(SHEET_CLOSE_MS);
+      expect(early).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens the screen at once in an app whose composer can't take the cursor, as before", () => {
+    const open = vi.fn();
+    expect(openFromSheet({}, new Promise<void>(() => undefined), open)).toBeUndefined();
+    expect(open).toHaveBeenCalledOnce();
+  });
+
+  it("hands Paseo a screen that didn't open, to show", async () => {
+    const opening = openFromSheet({ focus: async () => undefined }, Promise.resolve(), () => {
+      throw new Error("No such screen");
+    });
+    await expect(opening).rejects.toThrow("No such screen");
   });
 });
