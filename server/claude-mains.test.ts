@@ -471,8 +471,37 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     finishScopeLogin(session: unknown, account: StoredAccount, identity: Identity): Promise<void>;
     agentMains: Map<string, string>;
     activeAt: Map<string, number>;
+    moving: Map<string, { from: string; to: string; committed: boolean }>;
   };
   const internals = (service: Service) => service as unknown as Internals;
+  /**
+   * `paseo` with these agents open and idle, whose reload opens the session again through the
+   * session-open hook, as Paseo 0.16's does. Each reload's environment and each timeline note is kept.
+   */
+  const withAgents = (service: Service, paseo: object, agents: Array<{ id: string; provider: string }>) => {
+    const notes: Array<Record<string, unknown>> = [];
+    const opened: Array<Record<string, unknown> | undefined> = [];
+    const snapshot = (agent: { id: string; provider: string }) => ({ ...agent, status: "idle", archivedAt: null, lastUserMessageAt: new Date(Date.now() - 10 * 60_000).toISOString(), labels: {} });
+    const host = {
+      ...paseo,
+      agents: {
+        list: async () => ({ entries: agents.map((agent) => ({ agent: snapshot(agent) })), pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: (id: string) => {
+          const agent = agents.find((entry) => entry.id === id);
+          return {
+            refresh: async () => ({ agent: agent && snapshot(agent) }),
+            reload: async () => {
+              const result = await service.onSessionOpen({ agentId: id, provider: agent!.provider, reason: "refresh", purpose: "interactive", env: {} } as never, { paseo: host } as never);
+              opened.push(result?.env as Record<string, unknown> | undefined);
+            },
+            send: async () => undefined,
+            timeline: { append: async (item: { data: Record<string, unknown> }) => void notes.push(item.data), refetch: async () => ({ entries: [] }) },
+          };
+        },
+      },
+    };
+    return { host: host as never, notes, opened };
+  };
   /** A turn of the agent ending on a limit, as Paseo reports it. */
   const hitLimit = (service: Service, paseo: unknown, agentId: string, provider: string) =>
     service.onTurnEnded({ agent: { id: agentId, provider }, turnId: null, outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never, { paseo } as never);
@@ -608,6 +637,71 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
       vi.useRealTimers();
     }
     expect(await claudeMainSignedIn(scope, "claude-a")).toBe(true);
+    await service.stop();
+  });
+
+  it("moves off its folder's own login onto the CLI login once that's signed in there, never taking it to run there already", async () => {
+    const { service, store, paseo, open } = await setUp(true, { identity: "org|claude-main@example.com" });
+    await store.update((draft) => {
+      draft.defaults.claude = "claude-main";
+    });
+    expect(await open("agent-1", "claude-a")).toBeUndefined();
+    const { host, notes, opened } = withAgents(service, paseo, [{ id: "agent-1", provider: "claude-a" }]);
+    expect((await service.alignSessions(host)).reopened).toEqual([]);
+
+    const login = await service.startLogin("claude", "browser", "claude-main", undefined, undefined, scope);
+    await vi.waitFor(async () => expect((await service.view(host)).logins.find((entry) => entry.id === login.id)?.step).toBe("done"));
+    expect((await service.view(host)).agents.find((entry) => entry.agentId === "agent-1")).toMatchObject({ accountId: "claude-main", pendingAccountId: null });
+    expect((await service.alignSessions(host)).reopened).toEqual(["agent-1"]);
+    expect(opened.map((env) => env?.CLAUDE_CONFIG_DIR)).toEqual([claudeMainHome(scope, "claude-main")]);
+    expect((await store.read()).sessions["agent-1"]?.accountId).toBe("claude-main");
+    // It ran on no account before: the note names none.
+    expect(notes).toMatchObject([{ from: null, to: "claude-main", outcome: "switched" }]);
+    await service.stop();
+  });
+
+  it("judges an agent opened before the preference was on by its folder's sign-ins, and moves it onto one signed in there", async () => {
+    const { service, store, paseo, a } = await setUp(true);
+    await signIn(await prepareClaudeMainHome(scope, "claude-a", a), "grant-a");
+    // Never routed, as the preference was off when it opened: it runs on its folder's own login. Its
+    // default, claude-b, isn't signed in there, and neither is the CLI login.
+    const { host, opened } = withAgents(service, paseo, [{ id: "agent-0", provider: "claude-a" }]);
+    expect((await service.view(host)).agents.find((entry) => entry.agentId === "agent-0")).toMatchObject({ accountId: "claude-a", pendingAccountId: null });
+    expect((await service.alignSessions(host)).reopened).toEqual(["agent-0"]);
+    expect(opened.map((env) => env?.CLAUDE_CONFIG_DIR)).toEqual([claudeMainHome(scope, "claude-a")]);
+    expect((await store.read()).sessions["agent-0"]?.accountId).toBe("claude-a");
+    await service.stop();
+  });
+
+  it("opens on its home in the folder as last made while the account's own home is being moved, which routing doesn't wait for", async () => {
+    const { service, store, a, b, open } = await setUp(true);
+    const own = await prepareClaudeMainHome(scope, "claude-a", a);
+    await signIn(own, "grant-a");
+    /** A move of the account's own home under way, as `moveAccountHome` records it before the folder moves. */
+    const moving = async (id: string, from: string) => {
+      const to = join(root, "kept", id);
+      internals(service).moving.set(id, { from, to, committed: false });
+      await store.update((draft) => {
+        draft.moves[id] = { from, to, at: new Date().toISOString(), family: "claude" };
+      });
+    };
+    await moving("claude-a", a);
+    await write(join(a, "settings.account.json"), { env: { CHANGED: "1" } });
+    // Past the 30-second gap between full syncs: the home isn't made again from the folder that's moving.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+    try {
+      expect((await open("agent-1", "claude-a"))?.env).toMatchObject({ CLAUDE_CONFIG_DIR: own, CLAUDE_SECURESTORAGE_CONFIG_DIR: own });
+      expect((await read(join(own, "settings.json"))).env).toEqual({ ACCOUNT_ONLY: "1" });
+
+      // An account with no home there yet (a key needs no sign-in) gets none while its own home moves.
+      await store.update((draft) => {
+        draft.accounts.find((entry) => entry.id === "claude-b")!.auth = "api";
+      });
+      await moving("claude-b", b);
+      await expect(open("agent-2", "claude-a")).rejects.toThrow("claude-b's folder is being moved. Try again once that's done (its card says when).");
+    } finally {
+      vi.useRealTimers();
+    }
     await service.stop();
   });
 });

@@ -579,6 +579,25 @@ describe("the accounts screen", () => {
     });
   });
 
+  it("signs a signed-out account in again from its card, for no config folder of a provider's own", () => {
+    const { surface, card } = setUp({ accounts: [account("work", { isDefault: true }), account("home", { status: "signed_out" })] });
+    const signIn = find(card("home")(), (element) => element.type === "Button" && element.props.label === "Sign in");
+    // React Native hands `onPress` the press event.
+    (signIn.props.onPress as (event: unknown) => void)({ nativeEvent: { pageX: 0, pageY: 0 } });
+    const modal = find(surface(), named("AddAccountModal"));
+    expect(modal.props).toMatchObject({ family: "claude", accountId: "home" });
+    expect(modal.props.scope).toBeUndefined();
+  });
+
+  it("signs an account in for a provider's config folder from its card", () => {
+    const { surface, card } = setUp({
+      accounts: [account("work", { isDefault: true, scopeHomes: [{ folder: "/srv/claude-a", signedIn: false }] }), account("home")],
+    });
+    const signIn = find(card("work")(), (element) => element.type === "Button" && element.props.label === "Sign in for this folder");
+    (signIn.props.onPress as (event: unknown) => void)({ nativeEvent: { pageX: 0, pageY: 0 } });
+    expect(find(surface(), named("AddAccountModal")).props).toMatchObject({ family: "claude", accountId: "work", scope: "/srv/claude-a" });
+  });
+
   it("refreshes one Claude subscription account's usage from its card", () => {
     const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("home"), account("metered", { auth: "api" })] });
     const button = (render: () => Element) =>

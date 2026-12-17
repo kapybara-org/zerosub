@@ -884,7 +884,7 @@ function AccountCard({
               label={bedrock ? "Fix settings" : api ? "Fix key" : "Sign in"}
               tooltip={bedrock ? "Fix this account's AWS credentials, region or models" : api ? "Enter a working key for this account" : "Sign this account in again"}
               tooltipAlign="end"
-              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : onSignIn}
+              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : () => onSignIn()}
             />
           </View>
         ) : disabled ? (

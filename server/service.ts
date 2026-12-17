@@ -95,7 +95,7 @@ import { CodexContinuations, MESSAGE_PREFIX, UnresolvableEpochError, fitInstruct
 import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY, canUseCodexFast, codexFastChoice, standardSpeed, syncCodexSpeed, type CodexSpeedCatalog, type CodexSpeedHandle, type CodexSpeedState } from "./codex-fast";
 import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
-import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainSignedIn, claudeMainsOnDisk, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
+import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainHome, claudeMainSignedIn, claudeMainsOnDisk, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
 import { Mutex } from "./json-file";
 import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
@@ -956,6 +956,27 @@ export class Service {
     return this.scopedState(state, this.agentMains.get(agentId));
   }
 
+  /**
+   * Notes the config folder of its own an agent's entry runs Claude in (see `agentMains`) for one
+   * whose session hasn't opened since the entry was routed (it opened before the preference was on),
+   * so it's judged by the sign-ins there too.
+   */
+  private async noteAgentMain(agent: { id: string; provider: string }, family: Family, state: StoredState): Promise<void> {
+    const main = family === "claude" && !this.agentMains.has(agent.id) ? claudeMainOf(agent.provider) : null;
+    if (!main) return;
+    this.agentMains.set(agent.id, main);
+    if (!this.scopeSignedOut.has(main)) await this.checkScopeSignIns(main, state);
+  }
+
+  /**
+   * Whether an agent runs on its config folder's own sign-in, which no account stands for: one of an
+   * entry with a config folder of its own (see `agentMains`) with no session on record, as it opened
+   * while no account was signed in there, or before the preference was on (see `unrecordedOn`).
+   */
+  private onFolderLogin(state: StoredState, agentId: string): boolean {
+    return this.agentMains.has(agentId) && !state.sessions[agentId];
+  }
+
   private async refreshIdentity(accountId: string, livePlan = false): Promise<void> {
     this.identityCheckedAt.set(accountId, Date.now());
     const account = findAccount(await this.store.read(), accountId);
@@ -1799,11 +1820,31 @@ export class Service {
     // One that can't be made throws, as a missing Bedrock setting does: the session isn't opened on
     // whatever that folder itself is signed in to.
     if (main) {
-      const own = await prepareClaudeMainHome(main, account.id, home, this.stillHas(account));
+      const own = await this.claudeMainHomeFor(main, account, home);
       patch.CLAUDE_CONFIG_DIR = own;
       patch.CLAUDE_SECURESTORAGE_CONFIG_DIR = own;
     }
     return { ...request, env: applyEnv(patch, request.env) };
+  }
+
+  /**
+   * The account's home in `main` for a session opening there (see `prepareClaudeMainHome`). Routing
+   * doesn't wait for a move of the account's own home, which that home's settings are made from: while
+   * one is under way or on record, the home in `main` is used as it was last made, and one not made
+   * yet has to wait for the move.
+   */
+  private async claudeMainHomeFor(main: string, account: StoredAccount, home: string | null): Promise<string> {
+    const moving = async () => this.moving.has(account.id) || (await this.store.read()).moves[account.id] !== undefined;
+    if (!(await moving())) {
+      try {
+        return await prepareClaudeMainHome(main, account.id, home, this.stillHas(account));
+      } catch (error) {
+        // A move that started meanwhile is why, not the account being gone.
+        if (!(await moving())) throw error;
+      }
+    }
+    if (await hasClaudeMainHome(main, account.id)) return claudeMainHome(main, account.id);
+    throw new Error(`${account.label}'s folder is being moved. Try again once that's done (its card says when).`);
   }
 
   /**
@@ -2100,7 +2141,8 @@ export class Service {
       const state = await this.store.read();
       const current = this.runningOn(state, agentId, family);
       const target = this.targetFor(state, agentId, family, current);
-      if (!current || !target || target === current) return; // Switched back meanwhile.
+      // Switched back meanwhile. One on its config folder's own sign-in runs on no account (see `alignSessions`).
+      if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) return;
       if (entry.unattended) {
         // Left by alignment for a turn, during which the account may have come back (a limit lifted):
         // nobody asked for this move, so it only goes ahead off an account the agent can't work on.
@@ -2726,9 +2768,11 @@ export class Service {
   /**
    * The account an agent's live session really runs on. ZeroSub records every session it routes; one
    * it never routed (opened before ZeroSub was installed, or while it was stopped) has no account
-   * override, so it runs on the CLI login.
+   * override, so it runs on the CLI login. One on its config folder's own sign-in runs on none (see
+   * `onFolderLogin`).
    */
   private runningOn(state: StoredState, agentId: string, family: Family): string | undefined {
+    if (this.onFolderLogin(state, agentId)) return undefined;
     return state.sessions[agentId]?.accountId ?? mainAccount(state, family)?.id;
   }
 
@@ -4249,9 +4293,10 @@ export class Service {
     for (const agent of await this.liveAgents(paseo, agentIds)) {
       const family = families[agent.provider];
       if (!family) continue;
+      await this.noteAgentMain(agent, family, initial);
       const current = this.runningOn(initial, agent.id, family);
       const target = this.targetFor(initial, agent.id, family, current);
-      if (current && target && target !== current) due.push({ agentId: agent.id, family });
+      if (target && target !== current && (current || this.onFolderLogin(initial, agent.id))) due.push({ agentId: agent.id, family });
     }
     summary.pending.push(...due.map(({ agentId }) => agentId));
     for (const { agentId, family } of due) {
@@ -4261,12 +4306,13 @@ export class Service {
         const state = await this.store.read();
         const current = this.runningOn(state, agentId, family);
         const target = this.targetFor(state, agentId, family, current);
-        if (!current || !target || target === current) continue; // Moved, or no longer wanted, meanwhile.
+        // Moved, or no longer wanted, meanwhile.
+        if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) continue;
         if (options.expected && options.expected.get(agentId) !== target) continue;
         const why = reason ?? this.driftReason(state, agentId, current, target, Date.now());
         const row: SwitchRow = {
           family,
-          from: findAccount(state, current)?.label ?? fromLabels.get(current) ?? null,
+          from: findAccount(state, current)?.label ?? (current ? fromLabels.get(current) : undefined) ?? null,
           to: findAccount(state, target)?.label ?? target,
           reason: why,
           resetsAt: why === "limit" ? limitEnd(findAccount(state, current), this.agentModels.get(agentId), Date.now()) : null,
@@ -4344,6 +4390,7 @@ export class Service {
         // A reload can't move an agent of a family that isn't available here: its session opens on
         // the CLI login again (see `route`).
         if (!family || this.availability.get(family)?.ok === false || routing.has(agentId) || this.switching.has(agentId)) continue;
+        await this.noteAgentMain(agent, family, state);
         const active = this.recentlyActive(agent, now);
         if (this.deferred.has(agentId)) {
           // Its switch waited for a turn that never came (it was only starting), or ended without it.
@@ -4353,7 +4400,8 @@ export class Service {
         const current = this.runningOn(state, agentId, family);
         if (active && !this.atQuotaCeiling(state, current, now, this.agentModels.get(agentId) ?? null)) continue;
         const target = this.targetFor(state, agentId, family, current);
-        if (!current || !target || target === current) continue;
+        // One on its config folder's own sign-in runs on no account: any it's routed to is a move.
+        if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) continue;
         // A reload cancels what the agent is doing, so nobody having asked, it only leaves an account
         // it can't work on. One whose account still works moves when its session next opens. A
         // ChatGPT thread with history can't work anywhere but the account holding it (see `reopenAgent`).
@@ -4404,7 +4452,7 @@ export class Service {
    * Whether alignment's next passes try to move the agent from `current` to `target`: a move it makes
    * (see `movesUnattended`), not tried just now without landing, and not held back by the switch guard.
    */
-  private alignmentTries(state: StoredState, agent: AgentInfo, family: Family, current: string, target: string, now: number): boolean {
+  private alignmentTries(state: StoredState, agent: AgentInfo, family: Family, current: string | undefined, target: string, now: number): boolean {
     if (!this.movesUnattended(state, agent, family, current, target, now)) return false;
     const tried = this.alignedAt.get(agent.id);
     if (tried?.accountId === target && now - tried.at < ALIGN_RETRY_MS) return false;
@@ -4413,9 +4461,11 @@ export class Service {
 
   /**
    * Whether alignment moves the agent by itself: only off an account it can't work on, or a ChatGPT
-   * thread with history away from the account holding it.
+   * thread with history away from the account holding it. One on its config folder's own sign-in
+   * (`current` none, see `onFolderLogin`) runs on no account, so it moves onto one as soon as it can.
    */
-  private movesUnattended(state: StoredState, agent: AgentInfo, family: Family, current: string, target: string, now: number): boolean {
+  private movesUnattended(state: StoredState, agent: AgentInfo, family: Family, current: string | undefined, target: string, now: number): boolean {
+    if (current === undefined) return true;
     state = this.agentState(state, agent.id);
     const reason = this.driftReason(state, agent.id, current, target, now);
     const stranded = !this.adapters[family].portable && agent.hasHistory;
@@ -4428,8 +4478,10 @@ export class Service {
   }
 
   /** Why an agent's session no longer runs on the account it's routed to, for its timeline note. */
-  private driftReason(state: StoredState, agentId: string, current: string, target: string, now: number): SwitchRow["reason"] {
+  private driftReason(state: StoredState, agentId: string, current: string | undefined, target: string, now: number): SwitchRow["reason"] {
     state = this.agentState(state, agentId);
+    // On its config folder's own sign-in (none), which still works: it goes where it's routed.
+    if (current === undefined) return state.bindings[agentId]?.accountId === target ? "manual" : "default";
     const from = findAccount(state, current);
     if (!from) return "removed";
     if (!from.signedIn) return "signed_out";
@@ -4667,6 +4719,7 @@ export class Service {
     for (const agent of agents) {
       const family = families[agent.provider];
       if (!family || agent.archived) continue;
+      await this.noteAgentMain(agent, family, state);
       const live = isLive(agent.status);
       const accountId = this.targetFor(state, agent.id, family, this.standingIn(state, agent.id, family, live));
       if (!accountId) continue;
