@@ -46,6 +46,12 @@ export const setQuotaCeiling = defineRpc({
   output: z.object({ ok: z.literal(true) }),
 });
 
+export const setAccountPriority = defineRpc({
+  name: "zerosub.accounts.priority",
+  input: z.object({ accountId: z.string(), priority: z.number().int().min(1).max(9).nullable() }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
 export const setCodexFastUntil = defineRpc({
   name: "zerosub.accounts.codex-fast-until",
   input: z.object({ accountId: z.string(), until: CodexFastUntilSchema }),
@@ -68,14 +74,14 @@ const ApiFieldsSchema = TrafficSwitchesSchema.extend({
 });
 
 /**
- * Adds an account that uses an API key or token instead of a subscription: a Claude one, or a Pi one
- * (an Anthropic API key Pi agents on it use), with an optional base URL and proxy.
+ * Adds a Claude, Pi, or Antigravity account using an API credential and an optional proxy.
+ * Antigravity requires a Gemini-compatible gateway base URL.
  */
 export const addApiAccount = defineRpc({
   name: "zerosub.accounts.api.add",
   input: ApiFieldsSchema.extend({
     /** Left out, it's a Claude one when `keyKind` is given and a Pi one otherwise. */
-    family: z.enum(["claude", "pi"]).optional(),
+    family: z.enum(["claude", "pi", "antigravity"]).optional(),
     label: z.string().trim().min(1).max(40),
     key: z.string().trim().min(1).max(4096),
     proxy: z.string().trim().max(2048).optional(),

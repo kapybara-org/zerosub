@@ -36,17 +36,22 @@ export function subscribeControlShown(listener: () => void): () => void {
  * whether it's in one of Paseo's dialogs (`inSheet`), now, every `everyMs` (Paseo moves it without
  * telling), and whenever `check` is called. Its view calls that from `onLayout`, so a tab that comes
  * into view or goes out of it is seen at once, not up to `everyMs` later with both the account
- * button and the control showing. `stop` reports it gone.
+ * button and the control showing. `stop` reports it gone, and settles `gone`: for a mount in one of
+ * Paseo's dialogs, that's once the dialog has closed and taken the control with it.
  */
 export function watchControl(
   agentId: string,
   node: () => unknown,
   inSheet: (inside: boolean) => void,
   everyMs: number,
-): { check(): void; stop(): void } {
+): { check(): void; stop(): void; gone: Promise<void> } {
   const mount = {};
   let last: boolean | null = null;
   let stopped = false;
+  let settle = () => {};
+  const gone = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
   const check = () => {
     if (stopped) return;
     inSheet(inDialog(node()));
@@ -59,10 +64,12 @@ export function watchControl(
   const timer = setInterval(check, everyMs);
   return {
     check,
+    gone,
     stop() {
       stopped = true;
       clearInterval(timer);
       setControlShown(agentId, mount, false);
+      settle();
     },
   };
 }
