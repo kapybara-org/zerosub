@@ -44,12 +44,13 @@ const paseo = vi.hoisted(() => ({
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useState: hooks.useState,
+  useRef: () => ({ current: null }),
   useCallback: (callback: unknown) => callback,
   useMemo: (make: () => unknown) => make(),
   useEffect: () => undefined,
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
 }));
-vi.mock("react-native", () => ({ ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator" }));
+vi.mock("react-native", () => ({ Modal: "Overlay", Platform: { OS: "ios" }, useWindowDimensions: () => ({ width: 375, height: 800 }), ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [{ serverId: "host", status: "online" }], useSettings: () => paseo.settings }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: "SettingsAction",
@@ -100,15 +101,13 @@ function find(tree: ReactNode, match: (element: Element) => boolean): Element {
   return found;
 }
 
-/** A card's button; one a wide card keeps under "…" is found once "…" is opened. */
 function cardButton(render: () => ReactNode, label: string): Element | undefined {
-  const look = () => [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === label);
-  const shown = look();
-  if (shown) return shown;
-  const more = [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === "More actions");
-  if (!more) return undefined;
-  (more.props.onPress as () => void)();
-  return look();
+  const tree = [...elements(render())];
+  if (!tree.some((element) => element.type === "ModalContent" && element.props.contentContainerStyle)) {
+    const trigger = tree.find((element) => element.type === "IconButton" && element.props.icon === "Ellipsis");
+    (trigger!.props.onPress as () => void)();
+  }
+  return [...elements(render())].find((element) => element.type === "Pressable" && element.props.accessibilityLabel === label);
 }
 
 function textOf(node: ReactNode): string {
@@ -363,7 +362,7 @@ describe("the accounts screen", () => {
     function open(proxy: string | null, overrides: Partial<AccountView> = {}) {
       const { card } = setUp({ accounts: [account("work", { isDefault: true }), account("home", { proxy, proxyEditable: true, ...overrides })] });
       const render = card("home");
-      (cardButton(render, "Proxy")!.props.onPress as () => void)();
+      (cardButton(render, "Proxy settings")!.props.onPress as () => void)();
       const modal = find(render(), (element) => typeof element.type === "function" && element.type.name === "ProxyModal");
       const draw = mount(modal.type as (props: unknown) => ReactNode, modal.props);
       const input = (tree: Element) => find(tree, named("TextInput"));
@@ -600,30 +599,42 @@ describe("the accounts screen", () => {
 
   it("refreshes one Claude subscription account's usage from its card", () => {
     const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("home"), account("metered", { auth: "api" })] });
-    const button = (render: () => Element) =>
-      [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === "Refresh usage");
+    const button = (render: () => Element) => cardButton(render, "Refresh usage");
     (button(card("home"))!.props.onPress as () => void)();
     expect(store.refresh).toHaveBeenCalledWith({ refreshUsage: true, accountId: "home" });
     // An API account has no usage to read.
     expect(button(card("metered"))).toBeUndefined();
   });
 
-  it("keeps a few of a wide card's buttons beside the name, and opens the rest from \"…\" under it", () => {
-    const { card } = setUp({
-      accounts: [account("work", { isDefault: true }), account("home", { status: "limited", proxyEditable: true })],
-    });
+  it("opens one labeled menu with leading icons and closes it before showing a dialog", () => {
+    const { card } = setUp({ accounts: [account("home", { proxyEditable: true })] });
     const render = card("home");
-    const labels = (tree: Element) => [...elements(tree)].filter((element) => element.type === "IconButton").map((element) => element.props.label);
-    const closed = labels(render());
-    expect(closed).toContain("More actions");
-    expect(closed).not.toContain("Remove");
-    expect(closed).toHaveLength(4);
-    (find(render(), named("IconButton", "More actions")).props.onPress as () => void)();
-    const opened = labels(render());
-    expect(opened).toContain("Fewer actions");
-    expect(opened).toEqual(expect.arrayContaining(["Proxy", "Rename", "Remove"]));
-    (find(render(), named("IconButton", "Fewer actions")).props.onPress as () => void)();
-    expect(labels(render())).toEqual(closed);
+    const triggers = [...elements(render())].filter((element) => element.type === "IconButton");
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]?.props).toMatchObject({ icon: "Ellipsis", label: "Account actions for home" });
+    expect(textOf(render())).not.toContain("Proxy settings");
+    const proxy = cardButton(render, "Proxy settings")!;
+    expect(textOf(proxy)).toBe("Proxy settings");
+    expect([...elements(proxy.props.children)][0]?.props.name).toBe("Globe");
+    (proxy.props.onPress as () => void)();
+    expect(textOf(render())).not.toContain("Rename account");
+  });
+
+  it("shows the current order, goes back without a write, and sets or clears a number directly", async () => {
+    const { card, store } = setUp({ accounts: [account("home", { priority: 2 }), account("work"), account("team")] });
+    const render = card("home");
+    const press = (label: string) => (cardButton(render, label)!.props.onPress as () => void)();
+    press("Set order");
+    expect(cardButton(render, "Order 2")!.props.accessibilityState).toEqual({ checked: true });
+    press("Account actions");
+    expect(store.rpc).not.toHaveBeenCalled();
+    press("Set order");
+    press("Order 1");
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "home", priority: 1 });
+    await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
+    press("Set order");
+    press("No priority");
+    expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", priority: null });
   });
 
   it("shares an added Claude account's sessions from its card, or gives it its own again, once confirmed", async () => {
@@ -635,7 +646,7 @@ describe("the accounts screen", () => {
     const confirm = (render: () => Element, label: string) => find(render(), (element) => element.type === "Button" && element.props.label === label);
     const home = card("home");
     // The card's button only asks.
-    (button(home, "Use the default sessions folder")!.props.onPress as () => void)();
+    (button(home, "Share sessions with CLI")!.props.onPress as () => void)();
     expect(store.rpc).not.toHaveBeenCalled();
     await (confirm(home, "Use the default folder").props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", shared: true });
@@ -644,7 +655,7 @@ describe("the accounts screen", () => {
     await (confirm(shared, "Use its own folder").props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "shared", shared: false });
     // Where the server doesn't offer it (the CLI login, another provider, an older server), there's none.
-    expect(button(card("work"), "Use the default sessions folder")).toBeUndefined();
+    expect(button(card("work"), "Share sessions with CLI")).toBeUndefined();
   });
 
   it("asks whether to sign out an account whose folder stays, off each time the dialog opens", async () => {
@@ -653,14 +664,14 @@ describe("the accounts screen", () => {
     const signOutSwitch = (render: () => Element) => [...elements(render())].find((element) => element.type === "SettingsSwitch" && element.props.label === "Also sign it out");
     const removeButton = (render: () => Element) => find(render(), (element) => element.type === "Button" && element.props.label === "Remove");
     const render = card("home");
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(signOutSwitch(render)!.props.value).toBe(false);
     (signOutSwitch(render)!.props.onValueChange as (value: boolean) => void)(true);
     expect(removeButton(render).props.tooltip).toContain("sign it out");
     await (removeButton(render).props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", signOut: true });
     // Opened again, it starts off.
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(signOutSwitch(render)!.props.value).toBe(false);
     // A folder ZeroSub deletes is always signed out: nothing to ask.
     const own = card("own");
@@ -682,7 +693,7 @@ describe("the accounts screen", () => {
     const dialog = () => find(render(), (element) => element.props.title === "Remove chatgpt?");
     // Selectable, so an agent's ID can be copied.
     const said = () => [...elements(dialog())].find((element) => element.type === "Text" && element.props.selectable === true);
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(said()).toBeUndefined();
     (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
     expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "chatgpt" });
@@ -693,7 +704,7 @@ describe("the accounts screen", () => {
     // Closed and opened again, it starts without it.
     (find(dialog(), named("Button", "Cancel")).props.onPress as () => void)();
     expect(dialog().props.open).toBe(false);
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(dialog().props.open).toBe(true);
     expect(said()).toBeUndefined();
     // Once nothing holds the account, removing it closes the dialog as before.
