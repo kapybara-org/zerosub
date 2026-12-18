@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,7 +7,7 @@ import type { FamilyAdapter } from "./adapter";
 import { absentPi } from "./fakes.test-support";
 import { familiesFromConfig, grokCommand, type FamilyResolver } from "./families";
 import { GrokAdapter, GrokLogin, grokUsageProblem, parseGrokAuth, readGrokLogin } from "./grok";
-import { grokPrivate, prepareGrokHome } from "./homes";
+import { grokPrivate, prepareGrokHome, removeHome } from "./homes";
 import { isOwnHome } from "./paths";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
@@ -151,6 +151,43 @@ describe("prepareGrokHome", () => {
     expect(await lstat(join(home, "hooks")).catch(() => null)).toBeNull();
     expect(await lstat(join(home, "sandbox.toml")).catch(() => null)).toBeNull();
     expect(await readFile(join(home, "trusted_folders.toml"), "utf8")).toBe("account-specific trust");
+  });
+
+  it.skipIf(process.platform !== "linux")("refreshes, drops and deletes copies of a read-only policy folder", async () => {
+    const main = join(root, "grok");
+    const home = join(root, "paseo", "zerosub", "homes", "grok-a");
+    process.env.GROK_HOME = main;
+    // Read-only as a Nix store folder is: `cp` keeps that mode on the copy.
+    const folders = [join(main, "hooks"), join(main, "hooks", "guard")];
+    const lock = async (mode: number) => {
+      for (const folder of folders) await chmod(folder, mode);
+    };
+    const addHooks = async () => {
+      await mkdir(folders[1]!, { recursive: true });
+      await writeFile(join(folders[1]!, "run"), "hook");
+      await lock(0o555);
+    };
+    await addHooks();
+    try {
+      await prepareGrokHome(home, true);
+      expect((await lstat(join(home, "hooks", "guard"))).mode & 0o777).toBe(0o555);
+      await writeFile(join(folders[1]!, "run"), "changed hook");
+      await prepareGrokHome(home, true);
+      expect(await readFile(join(home, "hooks", "guard", "run"), "utf8")).toBe("changed hook");
+      expect((await readdir(home)).filter((name) => name.includes(".tmp"))).toEqual([]);
+
+      await lock(0o755);
+      await rm(folders[0]!, { recursive: true });
+      await prepareGrokHome(home, true);
+      expect(await lstat(join(home, "hooks")).catch(() => null)).toBeNull();
+
+      await addHooks();
+      await prepareGrokHome(home, true);
+      await removeHome(home);
+      expect(await lstat(home).catch(() => null)).toBeNull();
+    } finally {
+      await lock(0o755).catch(() => undefined);
+    }
   });
 
   it("keeps anything that looks like a login private, whatever Grok calls it later", () => {

@@ -1,4 +1,4 @@
-import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -188,7 +188,23 @@ async function removeTree(folder: string): Promise<void> {
     const path = join(folder, name);
     if ((await lstat(path).catch(() => null))?.isSymbolicLink()) await unlink(path).catch(() => undefined);
   }
-  await rm(folder, { recursive: true, force: true });
+  await removeWritable(folder);
+}
+
+/**
+ * `rm -rf`, after giving the owner write access to every folder in it, never through a link: a copy
+ * keeps a read-only folder's mode (one from the Nix store, say), and nothing in it could go otherwise.
+ * Only `rm` decides: what can't be opened up is left for it to report.
+ */
+async function removeWritable(path: string): Promise<void> {
+  const open = async (folder: string): Promise<void> => {
+    const entry = await lstat(folder).catch(() => null);
+    if (!entry?.isDirectory()) return;
+    if ((entry.mode & 0o700) !== 0o700) await chmod(folder, (entry.mode & 0o7777) | 0o700).catch(() => undefined);
+    for (const name of await readdir(folder).catch(() => [] as string[])) await open(join(folder, name));
+  };
+  await open(path);
+  await rm(path, { recursive: true, force: true });
 }
 
 
@@ -1477,7 +1493,7 @@ export async function prepareGrokHome(home: string, force = false): Promise<void
           // Gone from the CLI home: the copy goes too while it's still the one made here.
           const previous = copies[name];
           if (typeof previous !== "string") continue;
-          if (entry && !entry.isSymbolicLink() && (await grokPolicyFingerprint(target)) === previous) await rm(target, { recursive: true, force: true });
+          if (entry && !entry.isSymbolicLink() && (await grokPolicyFingerprint(target)) === previous) await removeWritable(target);
           delete copies[name];
           await writeJsonAtomically(manifest, copies);
           continue;
@@ -1504,14 +1520,14 @@ export async function prepareGrokHome(home: string, force = false): Promise<void
               await rename(backup, target);
               throw error;
             }
-            await rm(backup, { force: true, recursive: true });
+            await removeWritable(backup);
           } else {
             await rename(temporary, target);
           }
           copies[name] = fingerprint;
           await writeJsonAtomically(manifest, copies);
         } finally {
-          await rm(temporary, { recursive: true, force: true });
+          await removeWritable(temporary);
         }
       }
     }
