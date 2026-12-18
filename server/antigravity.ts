@@ -34,6 +34,15 @@ function tokenFile(env: NodeJS.ProcessEnv): string {
   return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
 }
 
+/** The folder agy keeps an added account's sign-in and conversations in. */
+function geminiDir(home: string): string {
+  return join(home, ".gemini");
+}
+
+async function holdsSignIn(home: string): Promise<boolean> {
+  return lstat(join(geminiDir(home), "antigravity-cli", "antigravity-oauth-token")).then(() => true, () => false);
+}
+
 /** A failed lookup leaves the presence of a sign-in unknown. */
 async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
   try {
@@ -250,6 +259,10 @@ export class AntigravityAdapter implements FamilyAdapter {
   async usage(home: string | null): Promise<UsageRead> {
     if (home && (await readGateway(home))?.key) {
       return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "The Antigravity gateway manages usage." };
+    }
+    // Without a sign-in, `/usage` starts Google's (opening a browser on a desktop) and waits for it.
+    if (home && !(await holdsSignIn(home))) {
+      return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "Sign in to this Antigravity account to read its usage." };
     }
     const command = await antigravityBinary();
     const result = await run(command, ["-p", "/usage", "--output-format", "json"], {

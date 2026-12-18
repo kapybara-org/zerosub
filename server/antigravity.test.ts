@@ -360,6 +360,24 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it.skipIf(process.platform !== "linux")("reads an added account's usage only once it's signed in, so agy never starts a Google sign-in for it", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-usage-"));
+    const adapter = new AntigravityAdapter();
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    const report = JSON.stringify({ response: "Gemini Models\tWeekly Limit Remaining\t25%\t2026-11-30T19:58:00Z" });
+    vi.mocked(run).mockClear().mockResolvedValue({ code: 0, stdout: report, stderr: "", timedOut: false });
+    try {
+      await expect(adapter.usage(home)).resolves.toMatchObject({ windows: [], error: "Sign in to this Antigravity account to read its usage." });
+      expect(run).not.toHaveBeenCalled();
+      const directory = join(home, ".gemini", "antigravity-cli");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
+      await expect(adapter.usage(home)).resolves.toMatchObject({ error: null, windows: [expect.objectContaining({ usedPercent: 75 })] });
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("passes the pasted code to the official login process", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-login-"));
     const command = join(home, "agy");
