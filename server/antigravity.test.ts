@@ -1,7 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
@@ -145,6 +146,73 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       vi.mocked(openTunnel).mockRejectedValue(new Error("Proxy connection failed"));
       await expect(adapter.identity(home)).rejects.toThrow("could not check the sign-in");
     } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("Antigravity on Windows", () => {
+  it("starts an added account's agy through a cmd.exe launcher that passes its folder first", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-cmd-"));
+    vi.stubEnv("PASEO_HOME", root);
+    try {
+      const agy = join(root, "agy.cmd");
+      await writeFile(agy, "@echo %*\r\n@exit /b 3\r\n");
+      const account = join(root, "my account");
+      const wrap = await new AntigravityAdapter().launchWrap(account);
+      expect(wrap).toEqual([expect.stringMatching(/agy-gemini-dir-[0-9a-f]{12}\.cmd$/), join(account, ".gemini")]);
+      expect(dirname(wrap[0])).toBe(join(root, "zerosub"));
+      // As Paseo starts a `.cmd` executable: cmd.exe runs one quoted line.
+      const start = (...args: string[]) => {
+        const line = [...wrap, ...args].map((arg) => (/[\s&]/.test(arg) ? `"${arg}"` : arg)).join(" ");
+        return spawnSync("cmd.exe", ["/d", "/s", "/c", `"${line}"`], { windowsVerbatimArguments: true, encoding: "utf8" });
+      };
+      const echoed = start(agy, "acp", "--agent", "two words");
+      expect(echoed.stdout.trim()).toBe(`--gemini_dir="${join(account, ".gemini")}" acp --agent "two words"`);
+      expect(echoed.status).toBe(3);
+      // A program's exit code comes through too: Node refuses the unknown option with 9.
+      expect(start(process.execPath, "acp").status).toBe(9);
+      // A launcher damaged on disk is written again.
+      await writeFile(wrap[0], "@echo old\r\n");
+      await new AntigravityAdapter().launchWrap(account);
+      expect(await readFile(wrap[0], "utf8")).toContain("--gemini_dir=");
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes the launcher once for sessions opening together", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-cmd-"));
+    vi.stubEnv("PASEO_HOME", root);
+    try {
+      const adapter = new AntigravityAdapter();
+      const wraps = await Promise.all(Array.from({ length: 8 }, (_, index) => adapter.launchWrap(join(root, `account-${index}`))));
+      expect(new Set(wraps.map((wrap) => wrap[0])).size).toBe(1);
+      expect(await readdir(join(root, "zerosub"))).toEqual([basename(wraps[0]![0])]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the CLI login's email from its token file and never takes a missing file as signed out", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-win-cli-"));
+    vi.stubEnv("USERPROFILE", home);
+    const adapter = new AntigravityAdapter();
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockResolvedValue({ code: 1, stdout: "", stderr: "Error: Please sign in to view available models.", timedOut: false });
+    googleAnswers(false);
+    try {
+      // The Credential Manager may hold the sign-in, so offline this can't be told.
+      await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      expect(run).toHaveBeenCalledTimes(1);
+      const gemini = join(home, ".gemini");
+      await mkdir(join(gemini, "antigravity-cli"), { recursive: true });
+      await writeFile(join(gemini, "antigravity-cli", "antigravity-oauth-token"), '{"auth_method":"consumer","id_token_email":"file@example.test"}');
+      await expect(signedInAntigravityEmail({}, gemini)).resolves.toBe("file@example.test");
+    } finally {
+      vi.unstubAllEnvs();
       await rm(home, { recursive: true });
     }
   });
@@ -327,7 +395,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("routes the next Paseo agent through the account picked in ZeroSub", async () => {
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("routes the next Paseo agent through the account picked in ZeroSub", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-route-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -383,7 +451,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("leaves a session to the CLI login when Paseo can't start it in an added account's folder", async () => {
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("leaves a session to the CLI login when Paseo can't start it in an added account's folder", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-nowrap-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -428,7 +496,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("reads an added account's usage only once it's signed in, so agy never starts a Google sign-in for it", async () => {
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("reads an added account's usage only once it's signed in, so agy never starts a Google sign-in for it", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-usage-"));
     const adapter = new AntigravityAdapter();
     vi.mocked(antigravityBinary).mockResolvedValue("agy");

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -10,11 +11,13 @@ import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Iden
 import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
-import { readJson, writeJsonAtomic } from "./json-file";
+import { readJson, readText, writeJsonAtomic } from "./json-file";
+import { dataDir } from "./paths";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
-const unsupported = "Isolated Antigravity accounts are supported on Linux.";
+const unsupported = "Isolated Antigravity accounts are supported on Linux and Windows.";
+const isolates = () => process.platform === "linux" || process.platform === "win32";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
 /** Where agy renews a sign-in. */
@@ -25,9 +28,15 @@ function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
   return flag === "1" || flag === "true";
 }
 
-/** agy uses its file when told to, in SSH sessions, and on Linux hosts without a D-Bus session bus. */
-function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
-  return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) || !env.DBUS_SESSION_BUS_ADDRESS;
+/**
+ * Where agy keeps a sign-in. On Linux: its file when told to, in SSH sessions, and without a D-Bus
+ * session bus; else the desktop keyring. On Windows, unless told to use the file, it reads the file
+ * and falls back to one Credential Manager entry shared by every folder without one.
+ */
+function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "file-then-keyring" {
+  if (forcesTokenFile(env)) return "file";
+  if (process.platform === "win32") return "file-then-keyring";
+  return env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || !env.DBUS_SESSION_BUS_ADDRESS ? "file" : "keyring";
 }
 
 /** The folder agy keeps a sign-in and conversations in (its `--gemini_dir`); `home === null` is the CLI login's. */
@@ -55,7 +64,10 @@ async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, dir: string, isolated:
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
   }
-  if (isolated || usesTokenFile(env)) return true;
+  const store = tokenStore(env);
+  if (isolated || store === "file") return true;
+  // ZeroSub doesn't read Windows' Credential Manager.
+  if (store === "file-then-keyring") return false;
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
   const result = await run("gdbus", [
@@ -131,12 +143,55 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: stri
   const settings = await readJson(join(dir, "antigravity-cli", "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // With a desktop keyring, a token file may belong to a different Google account.
-  if (usesTokenFile(env)) {
+  if (tokenStore(env) !== "keyring") {
     const token = await readFile(tokenFile(dir), "utf8").catch(() => null);
     return token ? antigravityEmail(token) : null;
   }
   const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
   return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
+}
+
+/**
+ * `[launcher, dir, cli, ...args]` runs `cli --gemini_dir=dir ...args` and exits with its code. Paseo
+ * starts a `.cmd` through cmd.exe, so arguments arrive quoted for it.
+ */
+const WINDOWS_LAUNCHER = [
+  "@echo off",
+  'set "ZEROSUB_AGY_DIR=%~1"',
+  'set "ZEROSUB_AGY_CLI=%~2"',
+  "set ZEROSUB_AGY_ARGS=",
+  "shift",
+  "shift",
+  ":collect",
+  'if "%~1"=="" goto launch',
+  "set ZEROSUB_AGY_ARGS=%ZEROSUB_AGY_ARGS% %1",
+  "shift",
+  "goto collect",
+  ":launch",
+  '"%ZEROSUB_AGY_CLI%" --gemini_dir="%ZEROSUB_AGY_DIR%"%ZEROSUB_AGY_ARGS%',
+  "",
+].join("\r\n");
+
+/**
+ * The launcher's path. Each version has a file of its own, never rewritten: cmd.exe reads a running
+ * script again after each command, from where it left off.
+ */
+async function windowsLauncher(): Promise<string> {
+  const version = createHash("sha256").update(WINDOWS_LAUNCHER).digest("hex").slice(0, 12);
+  const path = join(dataDir(), `agy-gemini-dir-${version}.cmd`);
+  if ((await readText(path).catch(() => undefined)) === WINDOWS_LAUNCHER) return path;
+  await mkdir(dataDir(), { recursive: true });
+  const temporary = join(dataDir(), `.agy-gemini-dir-${version}.${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    await writeFile(temporary, WINDOWS_LAUNCHER);
+    // Sessions opening together each write one, and Windows won't replace a launcher cmd.exe has open.
+    await rename(temporary, path).catch(async (error: unknown) => {
+      if ((await readText(path).catch(() => undefined)) !== WINDOWS_LAUNCHER) throw error;
+    });
+  } finally {
+    await rm(temporary, { force: true });
+  }
+  return path;
 }
 
 export function parseAntigravityUsage(output: string): UsageWindow[] {
@@ -170,7 +225,7 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return {};
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!isolates()) throw new Error(unsupported);
     // The sign-in stays in a file in the account's folder (see `launchWrap`), never in the desktop
     // keyring the CLI login may share with it.
     const env: Record<string, string> = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
@@ -196,7 +251,8 @@ export class AntigravityAdapter implements FamilyAdapter {
    * passes (`agy acp`). Its sessions' `HOME` stays the user's, for the tools they run.
    */
   async launchWrap(home: string): Promise<LaunchWrap> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (process.platform === "win32") return [await windowsLauncher(), geminiDir(home)];
+    if (!isolates()) throw new Error(unsupported);
     return ["/bin/sh", "-c", 'dir=$1; shift; cli=$1; shift; exec "$cli" --gemini_dir="$dir" "$@"', "zerosub-agy", geminiDir(home)];
   }
 
@@ -207,7 +263,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!isolates()) throw new Error(unsupported);
     if (!home) throw new Error("Add a separate Antigravity account to use a gateway.");
     if (config.keyKind !== "api_key") throw new Error("Enter a gateway API key.");
     const baseUrl = normalizeAntigravityGatewayUrl(config.baseUrl);
@@ -230,7 +286,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setProxy(home: string | null, proxy: string | null, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!isolates()) throw new Error(unsupported);
     if (!home) throw new Error("Set a proxy on an Antigravity gateway account.");
     await withHome(home, async () => {
       await stillWanted(wanted);
@@ -241,7 +297,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async available(): Promise<{ ok: boolean; detail: string | null }> {
-    if (process.platform !== "linux") return { ok: false, detail: unsupported };
+    if (!isolates()) return { ok: false, detail: unsupported };
     const command = await antigravityBinary();
     const result = await run(command, ["acp", "--help"], { timeoutMs: 10_000 }).catch(() => null);
     const ok = result?.code === 0 && /--login\b/.test(`${result.stdout}\n${result.stderr}`);
@@ -249,7 +305,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async prepareHome(home: string): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!isolates()) throw new Error(unsupported);
     await mkdir(home, { recursive: true, mode: 0o700 });
   }
 
