@@ -36,21 +36,6 @@ export function cardActions(
   return keys;
 }
 
-type OrderCard = Pick<AccountView, "priority" | "label" | "disabled" | "status">;
-
-function setAside(account: OrderCard): boolean {
-  return isDisabled(account) || account.status === "signed_out";
-}
-
-/** Keep limited accounts in place as their usage refreshes. Only disabled and signed-out cards move to the end. */
-export function inOrder<T extends OrderCard>(accounts: readonly T[]): T[] {
-  return [...accounts].sort((a, b) =>
-    Number(setAside(a)) - Number(setAside(b)) ||
-    (a.priority ?? 10) - (b.priority ?? 10) ||
-    a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }),
-  );
-}
-
 /** Whether removing an account moves its agents' conversations to the default account (see the server's `remove`). */
 function conversationsMove(family: AccountView["family"]): boolean {
   return family === "claude" || family === "pi";

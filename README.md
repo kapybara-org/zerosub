@@ -71,9 +71,9 @@ With **Automatic switching** on too, ZeroSub also moves Claude agents that have 
 
 ### Put accounts in an order
 
-When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. To set a fixed order, open **… → Set order** on an account card and choose a number. A checkmark shows the current choice. Choose **No priority** to clear it. You can give two accounts the same number.
+When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. To set a fixed order, open **… → Set order** on an account card and choose a number. A checkmark shows the current choice. Choose **No priority** to clear it. Choosing an occupied position moves the other cards to make room. Clearing a position closes the gap.
 
-Within each provider, Accounts shows disabled and signed-out cards at the bottom. In both groups, numbered cards come first. Cards with the same number and cards without a number sort by name (Team 2 before Team 10). Hitting a usage limit leaves the card in place. These display rules don't change which account gets the next agent.
+Within each provider, numbered cards stay in order even when disabled, signed out or at a limit. Unnumbered cards follow in name order (Team 2 before Team 10). Choosing a position also numbers any unnumbered subscription cards ahead of it. The next edit resolves older ties in name order. Up to nine accounts can have a position.
 
 - Of the accounts that can take the agent, the lowest number wins, whatever the others have left. Say Team is 1, Work is 2 and Personal is 3: Personal is only used once Team and Work are both at their limit.
 - Accounts without a number come after the numbered ones and are ranked by room as before. With no numbers at all nothing changes.
@@ -81,7 +81,7 @@ Within each provider, Accounts shows disabled and signed-out cards at the bottom
 - The default still comes first for new agents, and an account you pick for an agent, or for the next new agent, still wins.
 - The order also decides which account spends a banked reset when every account is out.
 - Agents already on an account stay there. Moving a conversation to another account makes its next turn cost more, since that account has none of it cached.
-- With **Spread new agents across accounts** on, the order wins too: spreading only chooses between accounts with the same number.
+- With **Spread new agents across accounts** on, the order wins too: spreading breaks ties between unnumbered accounts.
 
 ### The Account control in the message box
 

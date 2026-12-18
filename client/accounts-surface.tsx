@@ -3,6 +3,7 @@ import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-
 import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal as Overlay, Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { inOrder } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
 import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, staleNotice, usageSummary } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, shownFamilies, type AccountView, type Family, type StateView } from "../shared/model";
@@ -30,7 +31,7 @@ import { PaceSection } from "./pace";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
 import { Badge, Button, Card, IconButton, UsageBar, useText } from "./ui";
-import { cardActions, inOrder, claudeCardDetails, offersSignOut, removeText, type CardActionKey } from "./card-actions";
+import { cardActions, claudeCardDetails, offersSignOut, removeText, type CardActionKey } from "./card-actions";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -434,7 +435,6 @@ function AccountCard({
   }, [account, store, toast]);
 
   const changePriority = useCallback(async (nextPriority: number | null) => {
-    if (nextPriority === (account.priority ?? null)) return;
     setBusy("priority");
     try {
       await store.rpc(setAccountPriority, { accountId: account.id, priority: nextPriority });
@@ -653,8 +653,7 @@ function AccountCard({
   const entries: CardAction[] = [];
   if (menu === "order") {
     entries.push({ key: "back", icon: "ChevronLeft", label: "Account actions", onPress: () => setMenu("actions") });
-    // Keep an existing high number visible after another account is removed.
-    const count = Math.min(9, Math.max(ranks, account.priority ?? 0));
+    const count = Math.min(9, ranks);
     entries.push(...Array.from({ length: count }, (_, index) => {
       const rank = index + 1;
       return {

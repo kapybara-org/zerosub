@@ -3155,6 +3155,41 @@ describe("forking to the other provider", () => {
   });
 });
 
+describe("moving accounts to a position", () => {
+  it("repairs duplicate numbers, shifts occupied positions and closes gaps within one provider", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account(MAIN, "Personal", "main"), disabled: true, priority: 3 },
+        { ...account("one", "Team 1", "managed"), priority: 1 },
+        { ...account("two", "Team 2", "managed"), priority: 4 },
+        { ...account("three", "Team 3", "managed"), priority: 4 },
+        { ...account("other", "Other", "managed"), family: "codex", priority: 1 },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    await service.setPriority(MAIN, 4);
+    expect(await ranks()).toEqual([4, 1, 2, 3, 1]);
+    await service.setPriority("three", 1);
+    expect(await ranks()).toEqual([4, 2, 3, 1, 1]);
+    await service.setPriority("one", null);
+    expect(await ranks()).toEqual([3, undefined, 2, 1, 1]);
+    await expect(service.setPriority("two", 5)).rejects.toThrow("position");
+    expect(await ranks()).toEqual([3, undefined, 2, 1, 1]);
+  });
+
+  it("fills only the requested prefix and serializes simultaneous moves", async () => {
+    const { service, store } = await setUp(
+      { accounts: [account(MAIN, "A", "main"), account("b", "B", "managed"), account("c", "C", "managed")] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    await service.setPriority("c", 2);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([1, undefined, 2]);
+    await Promise.all([service.setPriority("b", 1), service.setPriority("c", 1)]);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([3, 2, 1]);
+  });
+});
+
 describe("disabling an account", () => {
   it("moves its agents off and back, and won't disable the last usable account", async () => {
     const { service, store, reopened } = await setUp(

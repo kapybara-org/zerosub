@@ -8,6 +8,7 @@ import type {
   PluginLifecycleEvents,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
+import { inOrder } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
 import {
   ACCOUNT_METADATA_KEY,
@@ -5463,8 +5464,12 @@ export class Service {
     await this.store.update((draft) => {
       const account = findAccount(draft, accountId);
       if (!account) throw new Error("That account no longer exists.");
-      if (priority === null) delete account.priority;
-      else account.priority = priority;
+      if (account.family === "pi" || account.auth === "api") {
+        if (priority !== null) throw new Error("This account cannot be ordered.");
+        delete account.priority;
+        return;
+      }
+      moveAccount(accountsOf(draft, account.family), account, priority);
     });
   }
 
@@ -5724,6 +5729,7 @@ export class Service {
         peer.disabled = false;
         preferSubscriptionLogin(draft, peer, removed, this.adapters[peer.family].portable);
       }
+      if (removed?.priority) moveAccount(accountsOf(draft, removed.family), removed, null);
       draft.accounts = draft.accounts.filter((entry) => entry.id !== accountId);
       for (const entry of draft.accounts) {
         if (entry.pausedFor === accountId) delete entry.pausedFor;
@@ -7494,4 +7500,23 @@ function log(message: string, error: unknown): void {
 
 export function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Insert in the same order the cards show. Only the numbered prefix participates in routing. */
+function moveAccount(family: StoredAccount[], account: StoredAccount, position: number | null): void {
+  const others = inOrder(family.filter((entry) => entry !== account && entry.auth !== "api"));
+  const numbered = others.filter((entry) => entry.priority !== undefined).length;
+  if (position !== null) {
+    if (position > others.length + 1) throw new Error("That position no longer exists. Refresh Accounts and try again.");
+    if (numbered >= 9 && account.priority === undefined) throw new Error("Clear a position before adding another account to the order.");
+    others.splice(position - 1, 0, account);
+  } else {
+    delete account.priority;
+  }
+  // Fill gaps before the chosen position and repair old ties, without numbering the rest.
+  const count = position === null ? numbered : Math.max(numbered + 1, position);
+  others.forEach((entry, index) => {
+    if (index < Math.min(count, 9)) entry.priority = index + 1;
+    else delete entry.priority;
+  });
 }
