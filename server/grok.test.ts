@@ -135,6 +135,24 @@ describe("prepareGrokHome", () => {
     expect((await lstat(join(home, "hooks", "run"))).mode & 0o100).toBe(0o100);
   });
 
+  it.skipIf(process.platform !== "linux")("drops a policy copy once its source is gone, unless the account changed it", async () => {
+    const main = join(root, "grok");
+    const home = join(root, "paseo", "zerosub", "homes", "grok-a");
+    process.env.GROK_HOME = main;
+    await mkdir(join(main, "hooks"), { recursive: true });
+    await writeFile(join(main, "hooks", "run"), "hook", { mode: 0o700 });
+    await writeFile(join(main, "sandbox.toml"), "sandbox");
+    await writeFile(join(main, "trusted_folders.toml"), "trust");
+    await prepareGrokHome(home, true);
+    await writeFile(join(home, "trusted_folders.toml"), "account-specific trust");
+
+    for (const name of ["hooks", "sandbox.toml", "trusted_folders.toml"]) await rm(join(main, name), { recursive: true });
+    await prepareGrokHome(home, true);
+    expect(await lstat(join(home, "hooks")).catch(() => null)).toBeNull();
+    expect(await lstat(join(home, "sandbox.toml")).catch(() => null)).toBeNull();
+    expect(await readFile(join(home, "trusted_folders.toml"), "utf8")).toBe("account-specific trust");
+  });
+
   it("keeps anything that looks like a login private, whatever Grok calls it later", () => {
     for (const name of ["auth-v2.json", "oauth_tokens.json", "client_secret", "leader.log", "x.pid", "a.tmp"]) expect(grokPrivate(name), name).toBe(true);
     for (const name of ["sessions", "memory-v2", "skills", "plugins", "bin"]) expect(grokPrivate(name), name).toBe(false);

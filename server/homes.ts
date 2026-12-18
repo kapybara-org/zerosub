@@ -1468,12 +1468,20 @@ export async function prepareGrokHome(home: string, force = false): Promise<void
           if (error.code === "ENOENT") return null;
           throw error;
         });
-        if (!source) continue;
         const target = join(home, name);
         const entry = await lstat(target).catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return null;
           throw error;
         });
+        if (!source) {
+          // Gone from the CLI home: the copy goes too while it's still the one made here.
+          const previous = copies[name];
+          if (typeof previous !== "string") continue;
+          if (entry && !entry.isSymbolicLink() && (await grokPolicyFingerprint(target)) === previous) await rm(target, { recursive: true, force: true });
+          delete copies[name];
+          await writeJsonAtomically(manifest, copies);
+          continue;
+        }
         if (entry?.isSymbolicLink()) {
           // Keep account-specific links; only convert the link made by the old overlay.
           if (resolve(home, await readlink(target)) !== source) continue;
