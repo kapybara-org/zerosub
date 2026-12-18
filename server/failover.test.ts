@@ -3156,6 +3156,45 @@ describe("forking to the other provider", () => {
 });
 
 describe("moving accounts to a position", () => {
+  it("accepts a drag when the signed-out Antigravity CLI login is hidden", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account("cli", "CLI", "main"), family: "antigravity", signedIn: false },
+        { ...account("a", "A", "managed"), family: "antigravity" },
+        { ...account("b", "B", "managed"), family: "antigravity" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    await service.reorderAccounts("antigravity", [{ id: "a", priority: null }, { id: "b", priority: null }], ["b", "a"]);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([undefined, 2, 1]);
+  });
+
+  it("writes a drag atomically and rejects a stale undo or foreign account", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account(MAIN, "A", "main"), priority: 1 },
+        { ...account("b", "B", "managed"), disabled: true },
+        account("c", "C", "managed"),
+        { ...account("other", "Other", "managed"), family: "codex", priority: 1 },
+        { ...account("api", "API", "managed"), auth: "api" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const before = [{ id: MAIN, priority: 1 }, { id: "b", priority: null }, { id: "c", priority: null }];
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    for (const ids of [["other"], ["api"], ["b", "b"]]) {
+      await expect(service.reorderAccounts("claude", before, ids)).rejects.toThrow("Invalid account order");
+    }
+    await service.reorderAccounts("claude", before, ["c", MAIN, "b"]);
+    expect(await ranks()).toEqual([2, 3, 1, 1, undefined]);
+    const after = [{ id: "c", priority: 1 }, { id: MAIN, priority: 2 }, { id: "b", priority: 3 }];
+    await service.reorderAccounts("claude", after, [MAIN]);
+    expect(await ranks()).toEqual([1, undefined, undefined, 1, undefined]);
+    await service.setPriority("b", 1);
+    await expect(service.reorderAccounts("claude", before, ["c", MAIN, "b"])).rejects.toThrow("accounts changed");
+    expect(await ranks()).toEqual([2, 1, undefined, 1, undefined]);
+  });
+
   it("repairs duplicate numbers, shifts occupied positions and closes gaps within one provider", async () => {
     const { service, store } = await setUp(
       { accounts: [

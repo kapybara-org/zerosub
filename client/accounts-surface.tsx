@@ -2,7 +2,8 @@ import { useHosts, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Modal as Overlay, Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { type ViewProps, type ViewStyle, Modal as Overlay, Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { useCardDrag, type CardScroll } from "./card-drag";
 import { inOrder } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
 import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, staleNotice, usageSummary } from "../shared/format";
@@ -40,6 +41,10 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   const { state, error, updatedAt } = useStore(store);
   const text = useText(theme);
   const [adding, setAdding] = useState<{ family: Family; accountId?: string; scope?: string } | null>(null);
+  const viewport = useRef<View>(null);
+  const scrollView = useRef<ScrollView>(null);
+  const scrollOffset = useRef(0);
+  const [dragging, setDragging] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const refreshUsage = useCallback(async () => {
     setRefreshing(true);
@@ -59,8 +64,12 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
 
   const families = shownFamilies(state?.accounts ?? [], state?.antigravityAvailable);
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <View ref={viewport} collapsable={false} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <ScrollView
+        ref={scrollView}
+        scrollEnabled={!dragging}
+        scrollEventThrottle={16}
+        onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y; }}
         contentContainerStyle={{
           padding: layout.compact ? 16 : 28,
           gap: layout.compact ? 20 : 28,
@@ -137,6 +146,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
               <FamilySection
                 key={family}
                 family={family}
+                scroll={{ viewport, view: scrollView, offset: scrollOffset, setDragging }}
                 accounts={inOrder(state.accounts.filter((account) => account.family === family))}
                 state={state}
                 theme={theme}
@@ -237,6 +247,7 @@ function HostScope({ theme, label }: { theme: Theme; label: string }) {
 const SECTION_TITLE: Record<Family, string> = { claude: "Claude", codex: "ChatGPT (Codex)", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity" };
 
 function FamilySection({
+  scroll,
   family,
   accounts,
   state,
@@ -246,6 +257,7 @@ function FamilySection({
   onAdd,
   onSignIn,
 }: {
+  scroll: CardScroll;
   family: Family;
   accounts: AccountView[];
   state: StateView;
@@ -255,6 +267,7 @@ function FamilySection({
   onAdd(): void;
   onSignIn(account: AccountView, scope?: string): void;
 }) {
+  const { cells, ranks } = useCardDrag(accounts, family, store, scroll, compact);
   const text = useText(theme);
   return (
     <View style={{ gap: 10 }}>
@@ -302,23 +315,40 @@ function FamilySection({
           one you pick for them.
         </Text>
       ) : null}
-      {chunk(accounts, compact ? 1 : 2).map((row) => (
-        <View key={row.map((account) => account.id).join()} style={{ flexDirection: "row", gap: 10 }}>
-          {row.map((account) => (
-            <AccountCard
-              key={account.id}
-              account={account}
-              theme={theme}
-              store={store}
-              paidFallback={state.paidApiFallback ?? false}
-              ranks={accounts.filter((other) => other.family !== "pi" && other.auth !== "api").length}
-              compact={compact}
-              onSignIn={(scope) => onSignIn(account, scope)}
-            />
-          ))}
-          {!compact && row.length === 1 ? <View style={{ flex: 1 }} /> : null}
-        </View>
-      ))}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", margin: -5 }}>
+        {cells.map(({ account, offset, target, dragged, priority, handle, layout, undo }) => (
+          <View
+            key={account.id}
+            onLayout={(event) => layout(event.nativeEvent.layout)}
+            style={{ width: compact ? "100%" : "50%", padding: 5, zIndex: dragged ? 2 : offset ? 1 : 0 }}
+          >
+            {target ? (
+              <View pointerEvents="none" style={{
+                position: "absolute", top: 5, bottom: 5, left: 5, right: 5, borderWidth: 2,
+                borderStyle: "dashed", borderColor: theme.colors.accent, borderRadius: 12, backgroundColor: theme.colors.surface2,
+              }} />
+            ) : null}
+            <View style={{
+              flexGrow: 1,
+              transform: offset ? [{ translateX: offset.x }, { translateY: offset.y }] : undefined,
+              shadowOpacity: dragged ? 0.24 : 0, shadowRadius: 12, shadowColor: "#000", shadowOffset: { width: 0, height: 6 },
+            }}>
+              <AccountCard
+                account={account}
+                theme={theme}
+                store={store}
+                paidFallback={state.paidApiFallback ?? false}
+                ranks={ranks}
+                dragHandle={handle}
+                displayPriority={priority}
+                undo={undo}
+                compact={compact}
+                onSignIn={(scope) => onSignIn(account, scope)}
+              />
+            </View>
+          </View>
+        ))}
+      </View>
     </View>
   );
 }
@@ -335,6 +365,9 @@ interface CardAction {
 }
 
 function AccountCard({
+  dragHandle,
+  displayPriority,
+  undo,
   account,
   theme,
   store,
@@ -350,7 +383,9 @@ function AccountCard({
   paidFallback: boolean;
   /** How many places the family's order has: its accounts that routing picks by itself. */
   ranks: number;
-  /** A phone-sized screen: the header's buttons get a row of their own, so the name keeps its room. */
+  dragHandle?: ViewProps;
+  displayPriority: number | null | undefined;
+  undo?: () => void;
   compact: boolean;
   /** With `scope`, signs the account in in its home in that provider's own config folder. */
   onSignIn(scope?: string): void;
@@ -378,7 +413,7 @@ function AccountCard({
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [menu, setMenu] = useState<"actions" | "order" | null>(null);
   const trigger = useRef<View>(null);
-  const [anchor, setAnchor] = useState<{ right: number; top: number; bottom: number } | null>(null);
+  const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(null);
   const screen = useWindowDimensions();
   // Moving the sessions folder copies and renames files, so the card's button asks first.
   const [confirmSessions, setConfirmSessions] = useState(false);
@@ -643,7 +678,14 @@ function AccountCard({
   const openMenu = () => {
     if (Platform.OS === "web" && trigger.current) {
       trigger.current.measureInWindow((x, y, width, height) => {
-        setAnchor({ right: x + width, top: y, bottom: y + height });
+        // Fix the top edge once so switching pages never jumps across the trigger.
+        const below = y + height + 6;
+        const actions = cardActions(account);
+        const pickerRows = actions.includes("priority") ? Math.min(9, ranks) + 2 : 0;
+        const menuHeight = Math.max(actions.length, pickerRows) * (compact ? 46 : 40) + 32;
+        const top = screen.height - below < menuHeight + 8 && y > screen.height - below
+          ? Math.max(8, y - menuHeight - 6) : below;
+        setAnchor({ right: x + width, top });
         setMenu("actions");
       });
     } else setMenu("actions");
@@ -713,9 +755,8 @@ function AccountCard({
   let popup = null;
   if (menu && anchor) {
     const width = Math.min(compact ? screen.width - 32 : 270, screen.width - 16);
-    const below = screen.height - anchor.bottom;
-    const above = below < entries.length * (compact ? 46 : 40) + 48 && anchor.top > below;
-    const maxHeight = Math.max(80, (above ? anchor.top : below) - 16);
+    const top = Math.max(8, Math.min(anchor.top, screen.height - 96));
+    const maxHeight = screen.height - top - 8;
     popup = (
       <Overlay transparent visible onRequestClose={closeMenu}>
         <Pressable accessibilityRole="button" accessibilityLabel="Close menu" onPress={closeMenu}
@@ -723,7 +764,7 @@ function AccountCard({
         <View style={{
           position: "absolute", zIndex: 1000, width, maxHeight,
           left: compact ? 16 : Math.max(8, Math.min(anchor.right - width, screen.width - width - 8)),
-          ...(above ? { bottom: screen.height - anchor.top + 6 } : { top: anchor.bottom + 6 }),
+          top,
           borderRadius: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1,
           shadowColor: "#000", shadowOpacity: 0.15, shadowRadius: 12, shadowOffset: { width: 0, height: 6 },
         }}>
@@ -742,11 +783,18 @@ function AccountCard({
   return (
     <Card theme={theme} fill>
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
-        <View style={faded}>
-          <Avatar theme={theme} label={account.label} />
-        </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
-          <View style={[{ gap: 3 }, faded]}>
+        <View
+          {...dragHandle}
+          style={{
+            flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8,
+            ...(dragHandle && Platform.OS === "web" ? { cursor: "grab", touchAction: "none", userSelect: "none" } as unknown as ViewStyle : {}),
+          }}
+        >
+          {dragHandle ? <Icon name="GripVertical" size={17} color={theme.colors.foregroundMuted} /> : null}
+          <View style={faded}>
+            <Avatar theme={theme} label={account.label} />
+          </View>
+          <View style={[{ flex: 1, minWidth: 0, gap: 3 }, faded]}>
             <Text style={text.strong} numberOfLines={1}>
               {account.label}
             </Text>
@@ -766,7 +814,12 @@ function AccountCard({
 
       <View style={[{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }, faded]}>
         {account.isDefault ? <Badge theme={theme} label="Default" tone="accent" /> : null}
-        {account.priority ? <Badge theme={theme} label={`Order ${account.priority}`} /> : null}
+        {displayPriority ? <Badge theme={theme} label={`Order ${displayPriority}`} /> : null}
+        {undo ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Undo reorder" hitSlop={6} onPress={undo}>
+            <Text style={{ color: theme.colors.accent, fontWeight: "600", fontSize: 13 }}>Undo</Text>
+          </Pressable>
+        ) : null}
         {disabled ? <Badge theme={theme} label="Disabled" /> : null}
         {plan ? <Badge theme={theme} label={plan} /> : null}
         {azure ? (
@@ -1276,10 +1329,3 @@ function AutomationSettings({ theme, compact, claudeConfigDirs }: { theme: Theme
 function stillMoving(label: string): string {
   return `Still moving agents for ${label}. Their timelines say when each has switched.`;
 }
-
-function chunk<T>(items: T[], size: number): T[][] {
-  const rows: T[][] = [];
-  for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
-  return rows;
-}
-

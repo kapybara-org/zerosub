@@ -8,7 +8,7 @@ import type {
   PluginLifecycleEvents,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
-import { inOrder } from "../shared/account-order";
+import { inOrder, orderSnapshot, type OrderEntry } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
 import {
   ACCOUNT_METADATA_KEY,
@@ -4896,7 +4896,7 @@ export class Service {
       FAMILIES.filter((family) => state.accounts.filter((other) => other.family === family && canStandIn(other, now, null, this.usage.get(other.id))).length > 1),
     );
     const visibleAccounts = state.accounts.filter((account) =>
-      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || (counts.get(account.id) ?? 0) > 0,
+      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || account.priority !== undefined || (counts.get(account.id) ?? 0) > 0,
     );
     const accounts: AccountView[] = visibleAccounts.map((account) => {
       const ceiling = quotaCeilingHit(account, this.usage.get(account.id), now, null);
@@ -5458,6 +5458,32 @@ export class Service {
       account.quotaCeilings = ceilings;
     });
     if (this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
+  }
+
+  /** Compare and write under the store lock so a stale drag or Undo cannot erase a newer edit. */
+  async reorderAccounts(family: Family, expected: OrderEntry[], orderedIds: string[]): Promise<void> {
+    await this.store.update((draft) => {
+      // The view can omit an unused, signed-out CLI login. Never omit a numbered account.
+      const accounts = inOrder(accountsOf(draft, family).filter((entry) => {
+        if (entry.auth === "api") return false;
+        if (entry.family === "antigravity" && entry.kind === "main" && !entry.signedIn && !entry.priority) {
+          return expected.some((item) => item.id === entry.id);
+        }
+        return true;
+      }));
+      if (!isDeepStrictEqual(orderSnapshot(accounts), expected)) {
+        throw new Error("The accounts changed. Check their order and try again.");
+      }
+      if (family === "pi" || orderedIds.length > 9 || new Set(orderedIds).size !== orderedIds.length ||
+          orderedIds.some((id) => !accounts.some((entry) => entry.id === id))) {
+        throw new Error("Invalid account order.");
+      }
+      for (const account of accounts) {
+        const index = orderedIds.indexOf(account.id);
+        if (index < 0) delete account.priority;
+        else account.priority = index + 1;
+      }
+    });
   }
 
   async setPriority(accountId: string, priority: number | null): Promise<void> {

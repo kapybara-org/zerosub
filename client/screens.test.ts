@@ -44,7 +44,7 @@ const paseo = vi.hoisted(() => ({
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useState: hooks.useState,
-  useRef: () => ({ current: null }),
+  useRef: (initial: unknown) => hooks.useState({ current: initial })[0],
   useCallback: (callback: unknown) => callback,
   useMemo: (make: () => unknown) => make(),
   useEffect: () => undefined,
@@ -604,6 +604,32 @@ describe("the accounts screen", () => {
     expect(store.refresh).toHaveBeenCalledWith({ refreshUsage: true, accountId: "home" });
     // An API account has no usage to read.
     expect(button(card("metered"))).toBeUndefined();
+  });
+
+  it("previews a cross-row drag, cancels cleanly and saves only on release", async () => {
+    const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c"), account("api", { auth: "api" })] });
+    const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
+    const render = mount(section.type as (props: unknown) => ReactNode, section.props);
+    const cards = () => [...elements(render())].filter((entry) => entry.props.account);
+    const layout = [...elements(render())].filter((entry) => entry.props.onLayout);
+    layout.forEach((entry, i) => (entry.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { x: (i % 2) * 200, y: Math.floor(i / 2) * 150, width: 200, height: 150 } },
+    }));
+    expect(cards()[3]?.props.dragHandle).toBeUndefined();
+    const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => void>;
+    const drag = () => {
+      handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 165 } });
+      handle.onResponderMove!({ nativeEvent: { pageX: 220, pageY: 15 } });
+    };
+    drag();
+    expect(cards().map((entry) => entry.props.displayPriority)).toEqual([1, 3, 2, undefined]);
+    handle.onResponderTerminate!();
+    expect(store.rpc).not.toHaveBeenCalled();
+    drag();
+    handle.onResponderRelease!();
+    expect(store.rpc).toHaveBeenCalledTimes(1);
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ orderedIds: ["a", "c", "b"] }));
+    await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
   });
 
   it("opens one labeled menu with leading icons and closes it before showing a dialog", () => {

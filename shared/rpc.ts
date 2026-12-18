@@ -51,6 +51,14 @@ export const setQuotaCeiling = defineRpc({
   output: z.object({ ok: z.literal(true) }),
 });
 
+const orderEntry = z.object({ id: z.string(), priority: z.number().int().min(1).max(9).nullable() });
+
+export const reorderAccounts = defineRpc({
+  name: "zerosub.accounts.reorder",
+  input: z.object({ family: FamilySchema, expected: z.array(orderEntry), orderedIds: z.array(z.string()).max(9) }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
 export const setAccountPriority = defineRpc({
   name: "zerosub.accounts.priority",
   input: z.object({ accountId: z.string(), priority: z.number().int().min(1).max(9).nullable() }),

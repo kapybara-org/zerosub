@@ -71,7 +71,7 @@ With **Automatic switching** on too, ZeroSub also moves Claude agents that have 
 
 ### Put accounts in an order
 
-When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. To set a fixed order, open **… → Set order** on an account card and choose a number. A checkmark shows the current choice. Choose **No priority** to clear it. Choosing an occupied position moves the other cards to make room. Clearing a position closes the gap.
+When ZeroSub picks an account by itself (an agent hits a limit, or a new agent can't start on the default), it normally takes the one with the most room. Drag an account by its header or the six dots to move it within its provider. The cards show their new positions as you drag. Drop to save, or choose **Undo** on the moved card to restore the previous order. You can also focus the handle and use the arrow keys, or open **… → Set order** and choose a number. A checkmark shows the current choice. Choose **No priority** to clear it. Choosing an occupied position moves the other cards to make room. Clearing a position closes the gap.
 
 Within each provider, numbered cards stay in order even when disabled, signed out or at a limit. Unnumbered cards follow in name order (Team 2 before Team 10). Choosing a position also numbers any unnumbered subscription cards ahead of it. The next edit resolves older ties in name order. Up to nine accounts can have a position.
 
