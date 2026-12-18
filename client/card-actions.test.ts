@@ -191,8 +191,27 @@ describe("a wide card's buttons beside the name", () => {
 });
 
 describe("inOrder", () => {
-  it("puts numbered accounts first by number and keeps the rest as they were", () => {
-    const accounts = [{ id: "personal", priority: 3 }, { id: "a" }, { id: "team1", priority: 1 }, { id: "b" }, { id: "team2", priority: 2 }];
-    expect(inOrder(accounts).map((account) => account.id)).toEqual(["team1", "team2", "personal", "a", "b"]);
+  it("keeps limited cards in order and puts disabled and signed-out cards after even unnumbered accounts", () => {
+    const accounts = [
+      { ...claude, label: "Disabled", disabled: true, priority: 3 },
+      { ...claude, label: "Personal", priority: 4 },
+      { ...claude, label: "Signed out", status: "signed_out", priority: 1 },
+      { ...claude, label: "Team", priority: 3 },
+      { ...claude, label: "Backup" },
+      { ...claude, label: "Limited", status: "limited", priority: 1 },
+    ] as const;
+    expect(inOrder(accounts).map((a) => a.label)).toEqual(["Limited", "Team", "Personal", "Backup", "Signed out", "Disabled"]);
+    expect(accounts[0].label).toBe("Disabled");
+  });
+
+  it("sorts ties and unnumbered cards by name, keeping identical names stable", () => {
+    const accounts = [
+      { ...claude, label: "Z" },
+      { ...claude, label: "Team 10", priority: 2 },
+      { ...claude, label: "A" },
+      { ...claude, label: "team 2", priority: 2 },
+      { ...claude, label: "A" },
+    ] as const;
+    expect(inOrder(accounts).map((a) => accounts.indexOf(a))).toEqual([3, 1, 2, 4, 0]);
   });
 });

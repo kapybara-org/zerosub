@@ -36,9 +36,19 @@ export function cardActions(
   return keys;
 }
 
-/** A family's cards as the user ordered them: numbered accounts by number, then the rest as they were. */
-export function inOrder<T extends Pick<AccountView, "priority">>(accounts: readonly T[]): T[] {
-  return [...accounts].sort((a, b) => (a.priority ?? 10) - (b.priority ?? 10));
+type OrderCard = Pick<AccountView, "priority" | "label" | "disabled" | "status">;
+
+function setAside(account: OrderCard): boolean {
+  return isDisabled(account) || account.status === "signed_out";
+}
+
+/** Keep limited accounts in place as their usage refreshes. Only disabled and signed-out cards move to the end. */
+export function inOrder<T extends OrderCard>(accounts: readonly T[]): T[] {
+  return [...accounts].sort((a, b) =>
+    Number(setAside(a)) - Number(setAside(b)) ||
+    (a.priority ?? 10) - (b.priority ?? 10) ||
+    a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }),
+  );
 }
 
 /** How many buttons a wide card keeps beside the account's name; the rest open from "…" under it. */
