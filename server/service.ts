@@ -28,15 +28,18 @@ import {
   type BedrockSource,
   type BedrockSummary,
   ANTHROPIC_API,
+  FamilySchema,
   isAzureAccount,
   isBedrockAccount,
   onCodexApiKey,
+  type AccountRules,
   type AgentRoute,
   type ApiKeyKind,
   type Egress,
   type Family,
   type LoginMethod,
   type LoginView,
+  type RuleScope,
   type StateView,
   type TrafficSwitches,
   type Usage,
@@ -44,6 +47,7 @@ import {
 } from "../shared/model";
 import { capsAccount, limitedModelPick, limitedPick, windowScope } from "../shared/format";
 import { DEFAULT_CONTINUE_PROMPT, type Preferences } from "../shared/preferences";
+import { RULE_LIST, dropAccountFromRules, placeOf, ruledAccounts, rulesFor, type KnownWorkspace, type RuleMatch } from "../shared/rules";
 import type { BackgroundJob, MoveBeforeLimitReason, MoveBeforeLimitResult, RedeemResult, ReopenSummary } from "../shared/rpc";
 import { SWITCH_ROW_KIND, SWITCH_ROW_VERSION, type SwitchRow } from "../shared/timeline";
 import {
@@ -105,6 +109,7 @@ import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./pa
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
+import { listWorkspaces, ruleFolder } from "./rules";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
 import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
@@ -181,6 +186,10 @@ const AGENT_LIST_MS = 3_000;
 const OPENCODE_AVAILABLE_MS = 60_000;
 /** How long a default change waits for sessions already being routed to record their account. */
 const ROUTING_WAIT_MS = 5_000;
+/** How long routing waits for Paseo to say which project a new agent's workspace is in, for its rules. */
+const PLACE_LOOKUP_MS = 3_000;
+/** How many workspaces Paseo said it created are remembered for that (see `onWorkspaceCreated`). */
+const CREATED_WORKSPACES_KEPT = 200;
 /** How long the end of a turn waits for Paseo to page the agent's timeline. The SDK itself waits 60 s. */
 const TURN_READ_MS = 10_000;
 /** How long routing waits for Paseo to say an agent's mode before taking it for Auto (see `paidFor`). */
@@ -580,6 +589,18 @@ function requestedAccount(request: PluginSessionOpenRequest | AgentCreateRequest
   return typeof value === "string" && value ? value : undefined;
 }
 
+/** The rules as the app shows them: a folder is labelled with its path as shown, under `~`. */
+function viewRules(rules: AccountRules): AccountRules {
+  const folders: AccountRules["folders"] = {};
+  for (const [folder, rule] of Object.entries(rules.folders)) folders[folder] = { ...rule, label: shownPath(folder) };
+  return { projects: rules.projects, workspaces: rules.workspaces, folders };
+}
+
+/** Where a rule is set, for the log: `project <id>`, `workspace <id>` or `folder ~/work`. */
+function ruleName(rule: Pick<RuleMatch, "scope" | "key">): string {
+  return `${rule.scope} ${rule.scope === "folder" ? shownPath(rule.key) : rule.key}`;
+}
+
 export class Service {
   private readonly continuations: CodexContinuations;
   private paseo: PaseoApi | null = null;
@@ -673,6 +694,8 @@ export class Service {
   private readonly openCodeForkInFlight = new Map<string, Promise<ForkOutcome>>();
   /** Interactive sessions being routed right now, and their agents. Where each opens isn't recorded yet. */
   private readonly routing = new Map<Promise<unknown>, string>();
+  /** Workspaces Paseo said it created, oldest first, with their project and folder (see `onWorkspaceCreated`). */
+  private readonly createdWorkspaces = new Map<string, { projectId: string; directory: string }>();
   /** One failover at a time per exhausted account. */
   private readonly failoverLocks = new Map<string, Mutex>();
   private readonly switchGuard = new SwitchGuard();
@@ -742,6 +765,8 @@ export class Service {
   signOutRecheckMs = SIGN_OUT_RECHECK_MS;
   /** Tests shorten it; see `FAILOVER_RELOAD_WAIT_MS`. */
   failoverReloadWaitMs = FAILOVER_RELOAD_WAIT_MS;
+  /** Tests shorten it; see `PLACE_LOOKUP_MS`. */
+  placeLookupMs = PLACE_LOOKUP_MS;
 
   setPreferences(prefs: Preferences): void {
     const routingChanged = prefs.autoSwitch !== this.prefs.autoSwitch || prefs.paidApiFallback !== this.prefs.paidApiFallback;
@@ -1421,6 +1446,14 @@ export class Service {
         (account) => account.signedIn && !account.disabled && !canUse(account),
       )) return undefined;
       accounts = [route?.account, chooseAccount(state, { ...input, allowNextPick: true })?.account];
+      // The create doesn't say which workspace the agent opens in, so an account pinned to any
+      // place may be the one; one that can't take the agent is passed over, as routing does.
+      if (!route?.bind || route.bind.source !== "user") {
+        for (const id of ruledAccounts(state.rules, "codex")) {
+          const ruled = chooseAccount(state, { ...input, ruled: [id] });
+          if (ruled?.ruled) accounts.push(ruled.account);
+        }
+      }
     }
     // The session can fall back to the CLI login if routing fails.
     const main = mainAccount(state, "codex");
@@ -1724,6 +1757,55 @@ export class Service {
     });
   }
 
+  /**
+   * The rules pinning an account of `family` to where `request` opens, most specific first (see
+   * `rulesFor`); none when no rule names one. Without a project's or folder's to find, a session in a
+   * workspace needs no lookup. Otherwise Paseo's workspaces are read for the workspace's project and
+   * root, or, for a session that opens in none (Paseo's helpers), the workspace or project whose
+   * folder it opens in. One Paseo said it created (see `onWorkspaceCreated`) and doesn't list counts
+   * all the same. A read that fails or takes longer than `PLACE_LOOKUP_MS` leaves folder rules to go
+   * by the session's own folder.
+   */
+  private async rulesAt(paseo: PaseoApi, request: PluginSessionOpenRequest, family: Family, state: StoredState): Promise<RuleMatch[]> {
+    const { rules } = state;
+    if (ruledAccounts(rules, family).size === 0) return [];
+    const workspaceId = request.workspaceId ?? null;
+    const pinned = (list: Record<string, { accounts: Record<string, string> }>) => Object.values(list).some((rule) => rule.accounts[family]);
+    // Unless the session is in no workspace (the one whose folder it opens in may have its own), only
+    // a project's or a folder's is left to find.
+    if (workspaceId && !pinned(rules.projects) && !pinned(rules.folders)) return rulesFor(rules, family, { workspaceId });
+    const cwd = typeof request.cwd === "string" && request.cwd ? request.cwd : null;
+    const listed = await deadline(listWorkspaces(paseo, workspaceId), this.placeLookupMs, "Paseo didn't list its workspaces in time").catch(
+      (error: unknown) => {
+        log(`could not look up the project ${request.agentId} opens in, for the accounts pinned to it`, error);
+        return [];
+      },
+    );
+    // One Paseo said it created and doesn't list (yet) goes by its project, whose root another of the
+    // project's workspaces gives.
+    const created = workspaceId && !listed.some((workspace) => workspace.id === workspaceId) ? this.createdWorkspaces.get(workspaceId) : undefined;
+    const workspaces: KnownWorkspace[] = [...listed];
+    if (workspaceId && created) {
+      const root = listed.find((workspace) => workspace.projectId === created.projectId)?.root ?? "";
+      workspaces.push({ id: workspaceId, projectId: created.projectId, root, directory: created.directory });
+    }
+    return rulesFor(rules, family, placeOf(workspaces, workspaceId, cwd));
+  }
+
+  /**
+   * Notes a workspace Paseo just created, with its project, for a new agent in it that Paseo's list
+   * of workspaces doesn't have yet, or can't be read for (see `rulesAt`). Only the latest few are kept.
+   */
+  onWorkspaceCreated(workspace: { id: string; projectId: string; cwd: string }): void {
+    if (typeof workspace?.id !== "string" || typeof workspace.projectId !== "string") return;
+    this.createdWorkspaces.delete(workspace.id);
+    this.createdWorkspaces.set(workspace.id, { projectId: workspace.projectId, directory: typeof workspace.cwd === "string" ? workspace.cwd : "" });
+    for (const id of this.createdWorkspaces.keys()) {
+      if (this.createdWorkspaces.size <= CREATED_WORKSPACES_KEPT) break;
+      this.createdWorkspaces.delete(id);
+    }
+  }
+
   private async route(
     request: PluginSessionOpenRequest,
     context: PluginHookContext,
@@ -1762,7 +1844,12 @@ export class Service {
     }
     const state = this.scopedState(await this.store.read(), main);
     // Paseo's session_open says nothing of the model, so ask once; `routeFor` reads the same value.
-    await withTimeout(this.modelOf(context.paseo, request.agentId), 3_000);
+    // Meanwhile, a new agent without an account of its own looks up the rules for where it opens.
+    const own = findAccount(state, state.bindings[request.agentId]?.accountId)?.family === family;
+    const [, rules] = await Promise.all([
+      withTimeout(this.modelOf(context.paseo, request.agentId), 3_000),
+      request.reason === "create" && !own ? this.rulesAt(context.paseo, request, family, state).catch((): RuleMatch[] => []) : [],
+    ]);
     const input: RouteInput = {
       agentId: request.agentId,
       family,
@@ -1779,6 +1866,7 @@ export class Service {
       current: request.reason === "create" ? undefined : this.standingIn(state, request.agentId, family, request.reason === "refresh"),
       requested: request.reason === "create" ? requestedAccount(request) : undefined,
       allowNextPick: takesNextPick(request),
+      ruled: rules.map((rule) => rule.accountId),
       pendingOf: (id) => this.pendingOn(id, now),
       model: this.agentModels.get(request.agentId) ?? null,
     };
@@ -1862,9 +1950,16 @@ export class Service {
     if (input.requested && seenBinding === undefined && !(decision.bind?.source === "user" && account.id === input.requested)) {
       console.log(`[ZeroSub] the account chosen for ${request.agentId} before it started can't take it now, so it starts as any new agent would`);
     }
+    // The pin it started by: the first whose account it opened on, the broader ones having been tried after any passed over.
+    const pin = decision.ruled ? rules.find((rule) => rule.accountId === account.id) : undefined;
+    if (rules.length > 0 && !decision.ruled && decision.bind?.source !== "user") {
+      console.log(`[ZeroSub] no account pinned to where ${request.agentId} opens (${rules.map(ruleName).join(", ")}) can take it now, so it starts as any new agent would`);
+    } else if (pin && rules[0] !== pin) {
+      console.log(`[ZeroSub] the account pinned to ${ruleName(rules[0]!)} can't take ${request.agentId} now, so it starts on the one pinned to ${ruleName(pin)}`);
+    }
     this.activeAt.set(account.id, now);
     console.log(
-      `[ZeroSub] ${request.provider} agent ${request.agentId} → ${account.label} (${request.reason}${
+      `[ZeroSub] ${request.provider} agent ${request.agentId} → ${account.label} (${request.reason}${pin ? `; pinned to ${ruleName(pin)}` : ""}${
         decision.skipped ? `; skipped ${decision.skipped.account.label}: ${decision.skipped.why}` : ""
       })`,
     );
@@ -4965,6 +5060,7 @@ export class Service {
       agentMetadata: takesAgentMetadata(paseo),
       paidApiFallback: this.prefs.paidApiFallback,
       autoContinue: this.prefs.autoContinue,
+      rules: viewRules(state.rules),
       warnings: await this.warnings(),
       launchers: claudeScripts.length > 0 ? launcherDir() : null,
       piLaunchers: piScripts.length > 0 ? piLauncherDir() : null,
@@ -5117,6 +5213,58 @@ export class Service {
     });
     console.log(`[ZeroSub] next new ${account.family} agent: ${enabled ? account.label : "back to the default"}`);
     return { until };
+  }
+
+  /**
+   * Pins accounts to a Paseo project, one workspace, or the projects under a folder, for the new
+   * agents that open there (see `setAccountRules`): each family in `accounts` gets that account, or
+   * loses its rule there with `null`. A rule left naming none goes. Agents already running stay
+   * where they are. Refused, changing nothing, for a provider ZeroSub doesn't know, an account that's
+   * gone or another provider's, or a folder that isn't a full path. Any account of the provider can
+   * be pinned, one that can't take agents just now too: until it can, new agents pass it over.
+   */
+  async setRules(input: {
+    scope: RuleScope;
+    key: string;
+    accounts: Record<string, string | null>;
+    label?: string;
+    projectId?: string;
+  }): Promise<{ key: string }> {
+    const key = input.scope === "folder" ? ruleFolder(input.key) : input.key.trim();
+    if (!key) throw new Error(`Say which ${input.scope} to pin accounts to.`);
+    const changes: Array<[Family, string | null]> = [];
+    for (const [name, accountId] of Object.entries(input.accounts)) {
+      const family = FamilySchema.safeParse(name);
+      if (!family.success) throw new Error(`ZeroSub has no ${name} accounts to pin.`);
+      changes.push([family.data, accountId]);
+    }
+    const check = (state: StoredState) => {
+      for (const [family, accountId] of changes) {
+        if (accountId === null) continue;
+        const account = findAccount(state, accountId);
+        if (!account) throw new Error("That account no longer exists.");
+        if (account.family !== family) throw new Error(`${account.label} isn't a ${FAMILY_LABEL[family]} account.`);
+      }
+    };
+    check(await this.store.read());
+    await this.store.update((draft) => {
+      // Again as it's saved: an account removed meanwhile refuses the whole change.
+      check(draft);
+      const list = draft.rules[RULE_LIST[input.scope]];
+      const rule = list[key] ?? { accounts: {} };
+      for (const [family, accountId] of changes) {
+        if (accountId === null) delete rule.accounts[family];
+        else rule.accounts[family] = accountId;
+      }
+      const label = input.label?.trim();
+      if (label && input.scope !== "folder") rule.label = label;
+      if (input.projectId && input.scope === "workspace") rule.projectId = input.projectId;
+      if (Object.keys(rule.accounts).length === 0) delete list[key];
+      else list[key] = rule;
+    });
+    const what = changes.map(([family, accountId]) => `${family} ${accountId ?? "cleared"}`).join(", ");
+    console.log(`[ZeroSub] accounts pinned to ${ruleName({ scope: input.scope, key })}: ${what || "unchanged"}`);
+    return { key };
   }
 
   /** Makes an account the default. Moving agents can outlast the RPC: see `answerBy`. */
@@ -5736,6 +5884,8 @@ export class Service {
       }
       if (draft.defaults[account.family] === accountId) draft.defaults[account.family] = null;
       dropNextPick(draft, account);
+      // New agents where it was pinned start as they would without a rule.
+      dropAccountFromRules(draft.rules, accountId);
     });
     // A sign-in into it that's still going would otherwise add it back when it finishes.
     for (const login of this.logins.values()) {

@@ -207,6 +207,43 @@ describe("the accounts a composer without an agent offers", () => {
       ]);
     }
   });
+
+  describe("with an account pinned to a project", () => {
+    // The composer isn't told which project it's in, so the first choice can't name the account.
+    const pinned = (fields: Partial<StateView> = {}) =>
+      view([main, work, home], { rules: { projects: { p1: { accounts: { claude: "work" } } }, workspaces: {}, folders: {} }, ...fields });
+
+    it("says Automatic, saying the pinned account comes before the default, and lists the default with the rest", () => {
+      expect(accountChoices(pinned(), "claude", undefined)?.options).toEqual([
+        { value: FOLLOW, label: "Automatic", description: "The account pinned here, else main" },
+        { value: "main", label: "main", description: "42% used" },
+        { value: "work", label: "work", description: "7% used" },
+        { value: "home", label: "home", description: undefined },
+      ]);
+      expect(accountChoices(pinned({ balanceNewAgents: true }), "claude", undefined)?.options[0]?.description).toBe(
+        "The account pinned here, else the account with the most room",
+      );
+    });
+
+    it("reads as before while no pinned account can take a new agent, as routing then passes them over", () => {
+      const out = account("work", { status: "signed_out" });
+      expect(accountChoices(view([main, out, home], { rules: pinned().rules }), "claude", undefined)?.options[0]).toEqual({
+        value: FOLLOW, label: "main", description: "Default · 42% used",
+      });
+    });
+
+    it("keeps the next-new-agent pick first, which comes before any pin", () => {
+      const picked = account("home", { nextAgentUntil: "2026-11-09T12:10:00Z" });
+      expect(accountChoices(view([main, work, picked], { rules: pinned().rules }), "claude", undefined)?.options[0]).toEqual({
+        value: FOLLOW, label: "home", description: "Picked for the next new agent",
+      });
+    });
+
+    it("reads as before for a provider with no account pinned", () => {
+      const chatgpt = [account("gpt-main", { family: "codex", isDefault: true }), account("gpt-work", { family: "codex" })];
+      expect(accountChoices(view(chatgpt, { rules: pinned().rules }), "codex", undefined)?.options[0]).toMatchObject({ value: FOLLOW, label: "gpt-main" });
+    });
+  });
 });
 
 describe("pacing in the menu", () => {

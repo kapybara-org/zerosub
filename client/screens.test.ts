@@ -314,6 +314,16 @@ describe("the accounts screen", () => {
     return { surface, card, store: store as typeof store & ZeroSubStore };
   }
 
+  it("lists the accounts pinned to projects after the accounts, with a server that keeps them", () => {
+    const sections = (tree: Element) =>
+      [...elements(tree)].flatMap((element) => (typeof element.type === "function" ? [(element.type as { name: string }).name] : []));
+    const rules = { projects: {}, workspaces: {}, folders: {} };
+    const shown = sections(setUp({ rules }).surface());
+    expect(shown.indexOf("ProjectRules")).toBeGreaterThan(shown.lastIndexOf("FamilySection"));
+    expect(shown.indexOf("ProjectRules")).toBeLessThan(shown.indexOf("AutomationSettings"));
+    expect(sections(setUp().surface())).not.toContain("ProjectRules");
+  });
+
   it("says agents wait at a switch when they don't keep going by themselves", () => {
     const intro = (tree: Element) => textOf(find(tree, (element) => element.type === "Text" && textOf(element).startsWith("Keep several")));
     expect(intro(setUp().surface())).toContain("agents move to another and keep going.");

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType }
 import { View } from "react-native";
 import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, paceVerdict, pillText, selectionNote } from "../shared/format";
 import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY, HAND_OFF, type AccountView, type StateView } from "../shared/model";
+import { ruledAccounts } from "../shared/rules";
 import { AccountPillButton } from "./account-pill-button";
 import { watchControl } from "./control-visibility";
 import { accountName, agentMenu, pillLabel, pillTitle, usageLine } from "./pills";
@@ -98,13 +99,22 @@ export function accountChoices(state: StateView, provider: string | null, chosen
   const pacedLabel = offered.find((account) => account.id === pacedId)?.label;
   // A one-time pick sends the next agent there, whatever pacing would choose.
   const picks = (account: AccountView) => !picked && pacedId === account.id;
+  // An account pinned to a project, workspace or folder goes before the default and pacing, and a
+  // composer isn't told where it is: with one pinned that can take the agent, the first option names
+  // no account, and the usual one is listed with the rest. The one-time pick still comes first.
+  const ruled = ruledAccounts(state.rules, family);
+  const pinned = !picked && offered.some((account) => ruled.has(account.id));
+  const first = pinned ? undefined : usual;
+  const otherwise = usual ? usual.label : pacedLabel ? `pacing picks ${pacedLabel}` : "the account with the most room";
   const options: AccountOption[] = [
-    usual
-      ? { value: FOLLOW, label: usual.label, description: detail(usual, picks(usual), picked ? "Picked for the next new agent" : "Default") }
-      : { value: FOLLOW, label: "Automatic", description: pacedLabel ? `Pacing picks ${pacedLabel}` : "The account with the most room" },
+    pinned
+      ? { value: FOLLOW, label: "Automatic", description: `The account pinned here, else ${otherwise}` }
+      : usual
+        ? { value: FOLLOW, label: usual.label, description: detail(usual, picks(usual), picked ? "Picked for the next new agent" : "Default") }
+        : { value: FOLLOW, label: "Automatic", description: pacedLabel ? `Pacing picks ${pacedLabel}` : "The account with the most room" },
   ];
   for (const account of offered) {
-    if (account !== usual) options.push({ value: account.id, label: account.label, description: detail(account, picks(account)) });
+    if (account !== first) options.push({ value: account.id, label: account.label, description: detail(account, picks(account)) });
   }
   // A choice that's no longer offered (the provider changed, or its account can't take agents now) reads as none.
   const value = options.some((option) => option.value === chosen) ? (chosen as string) : FOLLOW;

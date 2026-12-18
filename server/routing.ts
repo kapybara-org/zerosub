@@ -461,6 +461,13 @@ export interface RouteInput {
    * open, not Paseo's helpers (see `takesNextPick` in service.ts). Only a new agent takes it.
    */
   allowNextPick?: boolean;
+  /**
+   * The accounts rules pin to where the agent opens, most specific first: its workspace's, its
+   * project's, then each folder's holding it (see `rulesFor` in shared/rules.ts). Only a new agent
+   * without an account of its own takes one, the first that can take it, after the account named for
+   * it and the one-time pick, and before spreading.
+   */
+  ruled?: readonly string[];
   /** Agents recently placed on an account; only read while `balanceNewAgents` is on. */
   pendingOf?(accountId: string): number;
   /**
@@ -481,12 +488,14 @@ export interface RouteDecision {
    * on its account or that account couldn't take it.
    */
   nextPick?: NextAgentPick;
+  /** The agent starts on an account `RouteInput.ruled` names. */
+  ruled?: true;
 }
 
 /**
  * Which account a session opens on: the agent's own binding, else (for a new agent) the account
- * named for it or the one-time pick, else (for balanced new agents) the
- * roomiest account, else the default (the CLI login for an existing Codex thread ZeroSub never
+ * named for it, the one-time pick, or the account a rule pins to where it opens, else (for balanced
+ * new agents) the roomiest account, else the default (the CLI login for an existing Codex thread ZeroSub never
  * routed). An exhausted or signed-out choice is swapped for the roomiest usable account when
  * automatic switching is on — for new agents always, and for existing ones only when their
  * conversation can move between accounts. A disabled choice is always swapped,
@@ -542,6 +551,17 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       account = picked;
       bind = { accountId: picked.id, source: "user", at };
     }
+  }
+
+  // An account pinned to where the agent opens (its workspace, project or folder) is the user's
+  // choice for every new agent there: it outranks spreading and the default, and holds the agent as
+  // a pick would. One that can't take the agent is passed over for the next broader pin's (the
+  // project's after the workspace's, say), and with none left the agent routes as usual.
+  const ruled = !account && fresh ? (input.ruled ?? []).map((id) => findAccount(state, id)).find(takes) : undefined;
+  const fromRule = ruled !== undefined;
+  if (ruled) {
+    account = ruled;
+    bind = { accountId: ruled.id, source: "user", at };
   }
   const preferred = defaultAccount(state, input.family);
   // A gateway-only model may be absent on Google's login. Respect an explicitly chosen
@@ -631,7 +651,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
             : { accountId: alternative.id, source: "auto", at };
     }
   }
-  return { account, bind, skipped, nextPick };
+  return { account, bind, skipped, nextPick, ...(fromRule ? { ruled: true as const } : {}) };
 }
 
 /** The account an agent is routed to right now, without side effects (for display). */

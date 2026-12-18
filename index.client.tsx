@@ -6,6 +6,7 @@ import { contributePills } from "./client/pills";
 import { PreferencesScreen } from "./client/settings-screen";
 import { createZeroSubStore } from "./client/store";
 import { SwitchRowView } from "./client/switch-row";
+import { contributeWorkspaceButtons } from "./client/workspace-buttons";
 import { SWITCH_ROW_KIND, SWITCH_ROW_VERSION, SwitchRowSchema } from "./shared/timeline";
 
 export default function contribute(client: PluginClientContext) {
@@ -32,8 +33,10 @@ export default function contribute(client: PluginClientContext) {
   const stopCommands = contributeCommands(client, store);
   const control = contributeComposerItem(client, store);
   const stopPills = contributePills(client, store, control.added);
+  const stopWorkspaceButtons = contributeWorkspaceButtons(client, store);
 
   return () => {
+    stopWorkspaceButtons();
     stopPills();
     control.stop();
     stopCommands();
