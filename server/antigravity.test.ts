@@ -77,6 +77,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     ["without a session bus", { code: 1, stdout: "", stderr: "Error connecting: Cannot autolaunch D-Bus without X11 $DISPLAY\n", timedOut: false }, false],
   ] as const)("checks the desktop keyring when it is %s", async (_label, keyring, indeterminate) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-"));
+    vi.stubEnv("HOME", home);
     const adapter = new AntigravityAdapter();
     vi.spyOn(adapter, "env").mockResolvedValue({
       HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
@@ -96,6 +97,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       // gdbus's messages are matched in English, whatever the daemon's locale.
       expect(run).toHaveBeenCalledWith("gdbus", expect.any(Array), expect.objectContaining({ env: expect.objectContaining({ LC_ALL: "C" }) }));
     } finally {
+      vi.unstubAllEnvs();
       await rm(home, { recursive: true });
     }
   });
@@ -107,6 +109,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     ["has no D-Bus session bus", { DBUS_SESSION_BUS_ADDRESS: "", SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
   ])("uses only the token file when the CLI login %s", async (_label, storage) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-file-only-"));
+    vi.stubEnv("HOME", home);
     const adapter = new AntigravityAdapter();
     vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, ...storage });
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
@@ -117,6 +120,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
       expect(run).toHaveBeenCalledTimes(1);
     } finally {
+      vi.unstubAllEnvs();
       await rm(home, { recursive: true });
     }
   });
@@ -261,13 +265,29 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("keeps the CLI environment and isolates the added sign-in", async () => {
+  it.skipIf(process.platform !== "linux")("starts an added account's agy on its own folder and leaves HOME to the tools it runs", async () => {
     const adapter = new AntigravityAdapter();
     expect(await adapter.env(null)).toEqual({});
-    expect(await adapter.env("/isolated")).toMatchObject({
-      HOME: "/isolated", SSH_CONNECTION: "paseo", GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
+    const env = await adapter.env("/isolated");
+    expect(env).toMatchObject({
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
       AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
     });
+    expect(env).not.toHaveProperty("HOME");
+    expect(env).not.toHaveProperty("SSH_CONNECTION");
+    const { run: realRun } = await vi.importActual<typeof import("./process")>("./process");
+    const dir = await mkdtemp(join(tmpdir(), "zerosub-agy-wrap-"));
+    try {
+      const agy = join(dir, "agy");
+      await writeFile(agy, '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 3\n', { mode: 0o700 });
+      // Paseo starts a wrapped session as [...wrap, command, ...args].
+      const [executable, ...wrapArgs] = await adapter.launchWrap(join(dir, "account"));
+      await expect(realRun(executable, [...wrapArgs, agy, "acp", "two words"])).resolves.toMatchObject({
+        code: 3, stdout: `--gemini_dir=${join(dir, "account", ".gemini")}\nacp\ntwo words\n`,
+      });
+    } finally {
+      await rm(dir, { recursive: true });
+    }
   });
 
   it.skipIf(process.platform !== "linux")("launches a gateway account with its own credentials and proxy", async () => {
@@ -287,7 +307,7 @@ describe("Antigravity accounts", () => {
       expect((await stat(join(home, "zerosub-gateway.json"))).mode & 0o777).toBe(0o600);
       expect(await adapter.api(home)).toEqual({ baseUrl, keyHint: "-key" });
       expect(await adapter.env(home)).toMatchObject({
-        HOME: home, AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
         AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai", GOOGLE_GEMINI_BASE_URL: "",
         HTTPS_PROXY: proxy,
       });
@@ -321,6 +341,7 @@ describe("Antigravity accounts", () => {
         list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
         ref: () => ({ get: async () => null }),
       },
+      providers: { snapshot: async () => ({ entries: [{ provider: "antigravity", status: "ready", launchWrap: true }] }) },
     } as never;
     try {
       const gateway = { family: "antigravity" as const, label: "Gateway", key: "gateway-test-key", baseUrl: "https://gateway.example.test" };
@@ -335,6 +356,8 @@ describe("Antigravity accounts", () => {
         AGY_LLM_GATEWAY_API_KEY: gateway.key, AGY_LLM_GATEWAY_URL: gateway.baseUrl,
         AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai", GEMINI_API_KEY: "",
       });
+      const home = findAccount(await store.read(), id)!.home!;
+      expect(opened).toMatchObject({ wrap: await new AntigravityAdapter().launchWrap(home) });
       const state = await store.read();
       expect(state.bindings["test-steer"]).toMatchObject({ accountId: id, source: "user" });
       expect(state.nextAgent.antigravity).toBeNull();
@@ -353,6 +376,51 @@ describe("Antigravity accounts", () => {
         reason: "create", purpose: "interactive", env: {},
       }, { paseo } as never);
       expect(balanced?.env.AGY_LLM_GATEWAY_URL).toBe(gateway.baseUrl);
+    } finally {
+      await service.stop();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("leaves a session to the CLI login when Paseo can't start it in an added account's folder", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-nowrap-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    const store = new StateStore();
+    const service = new Service({
+      claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: new AntigravityAdapter(),
+    }, store);
+    let launchWrap: boolean | undefined;
+    const paseo = {
+      config: { get: async () => ({ config: { agents: { providers: {} } } }) },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({ get: async () => null }),
+      },
+      providers: { snapshot: async () => ({ entries: [{ provider: "antigravity", status: "ready", ...(launchWrap === undefined ? {} : { launchWrap }) }] }) },
+    } as never;
+    const open = (agentId: string, wrap?: readonly string[]) => service.onSessionOpen({
+      provider: "antigravity", agentId, workspaceId: "test-workspace", cwd: root,
+      reason: "create", purpose: "interactive", env: {}, ...(wrap ? { wrap } : {}),
+    }, { paseo } as never);
+    try {
+      const id = await service.addApiAccount({ family: "antigravity", label: "Gateway", key: "gateway-test-key", baseUrl: "https://gateway.example.test" });
+      await store.update((draft) => { draft.defaults.antigravity = id; });
+      await service.setNextAgent(id, true);
+      // Paseo before 0.18 drops a wrap it doesn't know, so the session opens unrouted, and the next
+      // agent's pick waits for one that can take it.
+      await expect(open("old-paseo")).resolves.toBeUndefined();
+      expect((await store.read()).sessions["old-paseo"]).toBeUndefined();
+      expect((await store.read()).nextAgent.antigravity).toMatchObject({ accountId: id });
+      // Another plugin's wrap is the session's: a second one would fail the open.
+      launchWrap = true;
+      await expect(open("other-wrap", ["/usr/bin/sandbox"])).resolves.toBeUndefined();
+      expect((await store.read()).sessions["other-wrap"]).toBeUndefined();
+      expect((await store.read()).nextAgent.antigravity).toMatchObject({ accountId: id });
+      await expect(open("wrapped")).resolves.toHaveProperty("wrap");
+      expect((await store.read()).sessions["wrapped"]?.accountId).toBe(id);
+      expect((await store.read()).nextAgent.antigravity).toBeNull();
     } finally {
       await service.stop();
       vi.unstubAllEnvs();
@@ -381,8 +449,15 @@ describe("Antigravity accounts", () => {
   it.skipIf(process.platform !== "linux")("passes the pasted code to the official login process", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-login-"));
     const command = join(home, "agy");
-    await writeFile(command, '#!/bin/sh\nprintf "https://accounts.google.com/sign-in\\n"\nread -r code\n[ "$code" = "test-code" ]\n', { mode: 0o700 });
-    const login = new AntigravityLogin(command, { ...process.env, HOME: home });
+    await writeFile(command, [
+      "#!/bin/sh",
+      '[ "$*" = "--gemini_dir=/fixture acp --login --disable-telemetry" ] || exit 9',
+      'printf "https://accounts.google.com/sign-in\\n"',
+      "read -r code",
+      '[ "$code" = "test-code" ]',
+      "",
+    ].join("\n"), { mode: 0o700 });
+    const login = new AntigravityLogin(command, process.env, ["--gemini_dir=/fixture"]);
     try {
       await vi.waitFor(() => expect(login.progress).toMatchObject({ step: "waiting", codeUrl: "https://accounts.google.com/sign-in" }));
       await expect(login.submitCode("first\nsecond")).rejects.toThrow("single authorization code");
@@ -413,10 +488,11 @@ describe("Antigravity accounts", () => {
       await writeFile(keyring, '#!/bin/sh\nprintf \'%s\\n\' \'{"auth_method":"consumer","id_token_email":"desktop@example.test"}\'\n', { mode: 0o700 });
       const env = { HOME: home, PATH: home };
       const desktop = { ...env, DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" };
-      await expect(signedInAntigravityEmail(env)).resolves.toBe("file@example.test");
-      await expect(signedInAntigravityEmail(desktop)).resolves.toBe("desktop@example.test");
-      await expect(signedInAntigravityEmail({ ...desktop, SSH_CONNECTION: "fixture" })).resolves.toBe("file@example.test");
-      await expect(signedInAntigravityEmail({ ...env, GEMINI_API_KEY: "fixture" })).resolves.toBeNull();
+      const gemini = join(home, ".gemini");
+      await expect(signedInAntigravityEmail(env, gemini)).resolves.toBe("file@example.test");
+      await expect(signedInAntigravityEmail(desktop, gemini)).resolves.toBe("desktop@example.test");
+      await expect(signedInAntigravityEmail({ ...desktop, SSH_CONNECTION: "fixture" }, gemini)).resolves.toBe("file@example.test");
+      await expect(signedInAntigravityEmail({ ...env, GEMINI_API_KEY: "fixture" }, gemini)).resolves.toBeNull();
     } finally {
       await rm(home, { recursive: true });
     }

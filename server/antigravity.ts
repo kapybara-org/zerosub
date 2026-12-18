@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
-import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type RedeemReply, type UsageRead } from "./adapter";
+import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LaunchWrap, type LoginHandle, type ProxyState, type RedeemReply, type UsageRead } from "./adapter";
 import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
@@ -30,23 +30,27 @@ function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
   return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) || !env.DBUS_SESSION_BUS_ADDRESS;
 }
 
-function tokenFile(env: NodeJS.ProcessEnv): string {
-  return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+/** The folder agy keeps a sign-in and conversations in (its `--gemini_dir`); `home === null` is the CLI login's. */
+function geminiDir(home: string | null): string {
+  return join(home ?? homedir(), ".gemini");
 }
 
-/** The folder agy keeps an added account's sign-in and conversations in. */
-function geminiDir(home: string): string {
-  return join(home, ".gemini");
+function geminiDirArgs(home: string | null): string[] {
+  return home ? [`--gemini_dir=${geminiDir(home)}`] : [];
+}
+
+function tokenFile(dir: string): string {
+  return join(dir, "antigravity-cli", "antigravity-oauth-token");
 }
 
 async function holdsSignIn(home: string): Promise<boolean> {
-  return lstat(join(geminiDir(home), "antigravity-cli", "antigravity-oauth-token")).then(() => true, () => false);
+  return lstat(tokenFile(geminiDir(home))).then(() => true, () => false);
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
-async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
+async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, dir: string, isolated: boolean): Promise<boolean> {
   try {
-    await lstat(tokenFile(env));
+    await lstat(tokenFile(dir));
     return false;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
@@ -121,14 +125,14 @@ export function antigravityEmail(raw: string): string | null {
   }
 }
 
-export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
+/** `dir`: the folder agy keeps the sign-in in (see `geminiDir`). */
+export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv, dir: string): Promise<string | null> {
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
-  const configDir = join(env.HOME || homedir(), ".gemini", "antigravity-cli");
-  const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
+  const settings = await readJson(join(dir, "antigravity-cli", "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // With a desktop keyring, a token file may belong to a different Google account.
   if (usesTokenFile(env)) {
-    const token = await readFile(tokenFile(env), "utf8").catch(() => null);
+    const token = await readFile(tokenFile(dir), "utf8").catch(() => null);
     return token ? antigravityEmail(token) : null;
   }
   const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
@@ -167,8 +171,9 @@ export class AntigravityAdapter implements FamilyAdapter {
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return {};
     if (process.platform !== "linux") throw new Error(unsupported);
-    // Linux agy uses an account-specific token file in SSH mode instead of the shared desktop keyring.
-    const env: Record<string, string> = { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
+    // The sign-in stays in a file in the account's folder (see `launchWrap`), never in the desktop
+    // keyring the CLI login may share with it.
+    const env: Record<string, string> = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
     const gateway = await readGateway(home);
     if (!gateway?.key || !gateway.baseUrl) return env;
     env.AGY_LLM_GATEWAY_URL = gateway.baseUrl;
@@ -184,6 +189,15 @@ export class AntigravityAdapter implements FamilyAdapter {
       for (const key of NO_PROXY_KEYS) env[key] = noProxy;
     }
     return env;
+  }
+
+  /**
+   * agy has no variable for its folder, only `--gemini_dir`, which goes before the subcommand Paseo
+   * passes (`agy acp`). Its sessions' `HOME` stays the user's, for the tools they run.
+   */
+  async launchWrap(home: string): Promise<LaunchWrap> {
+    if (process.platform !== "linux") throw new Error(unsupported);
+    return ["/bin/sh", "-c", 'dir=$1; shift; cli=$1; shift; exec "$cli" --gemini_dir="$dir" "$@"', "zerosub-agy", geminiDir(home)];
   }
 
   async api(home: string | null): Promise<ApiSummary | null> {
@@ -242,17 +256,18 @@ export class AntigravityAdapter implements FamilyAdapter {
   async identity(home: string | null): Promise<Identity> {
     const command = await antigravityBinary();
     const env = spawnEnv(await this.env(home), this.family);
-    const result = await run(command, ["models"], { env, timeoutMs: 20_000 });
+    const dir = geminiDir(home);
+    const result = await run(command, [...geminiDirArgs(home), "models"], { env, timeoutMs: 20_000 });
     if (result.code !== 0 || result.timedOut) {
       // agy prints the same sign-in prompt when it can't renew a stored token offline as when Google
       // refuses it, so with one stored the prompt counts only while Google's token service answers.
       const output = stripAnsi(`${result.stdout}\n${result.stderr}`);
       if (result.timedOut || result.code === null || (!invalidGrant.test(output) && !(signInPrompt.test(output) &&
-          (await signInStoreIsEmpty(env, home !== null) || await tokenServiceAnswers(env))))) {
+          (await signInStoreIsEmpty(env, dir, home !== null) || await tokenServiceAnswers(env))))) {
         throw new Error("Antigravity could not check the sign-in.");
       }
     }
-    const email = result.code === 0 ? await signedInAntigravityEmail(env).catch(() => null) : null;
+    const email = result.code === 0 ? await signedInAntigravityEmail(env, dir).catch(() => null) : null;
     return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}` };
   }
 
@@ -265,7 +280,7 @@ export class AntigravityAdapter implements FamilyAdapter {
       return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "Sign in to this Antigravity account to read its usage." };
     }
     const command = await antigravityBinary();
-    const result = await run(command, ["-p", "/usage", "--output-format", "json"], {
+    const result = await run(command, [...geminiDirArgs(home), "-p", "/usage", "--output-format", "json"], {
       env: spawnEnv(await this.env(home), this.family), timeoutMs: 20_000,
     });
     const windows = result.code === 0 ? parseAntigravityUsage(result.stdout) : [];
@@ -277,7 +292,7 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async login(home: string | null): Promise<LoginHandle> {
     const command = await antigravityBinary();
-    return new AntigravityLogin(command, spawnEnv(await this.env(home), this.family));
+    return new AntigravityLogin(command, spawnEnv(await this.env(home), this.family), geminiDirArgs(home));
   }
 
   // Removing a managed home deletes its file-backed login with it.
@@ -297,9 +312,10 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
   private ended = false;
   private submitted = false;
 
-  constructor(command: string, env: NodeJS.ProcessEnv) {
+  /** `globalArgs` go before the subcommand: `--gemini_dir` for an added account. */
+  constructor(command: string, env: NodeJS.ProcessEnv, globalArgs: readonly string[] = []) {
     super();
-    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    this.child = spawn(command, [...globalArgs, "acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"] });
     let output = "";
     const read = (chunk: string) => {
       output = (output + chunk).slice(-8192);

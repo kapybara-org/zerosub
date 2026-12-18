@@ -52,6 +52,7 @@ import {
   type AgentTimelineItem,
   type FamilyAdapter,
   type Identity,
+  type LaunchWrap,
   type LimitHit,
   type LimitKind,
   type LoginHandle,
@@ -533,6 +534,9 @@ function samePick(a: NextAgentPick | null | undefined, b: NextAgentPick | null |
 function dropNextPick(state: StoredState, account: StoredAccount): void {
   if (state.nextAgent[account.family]?.accountId === account.id) state.nextAgent[account.family] = null;
 }
+
+/** A session open as Paseo 0.18 and later take it: behind a launch wrap (see `FamilyAdapter.launchWrap`). */
+type SessionOpen = PluginSessionOpenRequest & { wrap?: LaunchWrap };
 
 /**
  * Whether a session may take the "next new agent" pick: one of the user's own agents, which always
@@ -1603,7 +1607,7 @@ export class Service {
     request: PluginSessionOpenRequest,
     context: PluginHookContext,
     abandoned?: AbortSignal,
-  ): Promise<PluginSessionOpenRequest | undefined> {
+  ): Promise<SessionOpen | undefined> {
     if (request.purpose !== "interactive") return this.route(request, context);
     const { agentId } = request;
     const opening: Opening = { startedAt: Date.now() };
@@ -1729,7 +1733,7 @@ export class Service {
     context: PluginHookContext,
     opening?: Opening,
     abandoned?: AbortSignal,
-  ): Promise<PluginSessionOpenRequest | undefined> {
+  ): Promise<SessionOpen | undefined> {
     this.attach(context.paseo);
     this.noteAccountHomes(await this.store.read());
     const family = (await this.families.resolve(context.paseo))[request.provider];
@@ -1743,6 +1747,8 @@ export class Service {
       return undefined;
     }
     const adapter = this.adapters[family];
+    // Added accounts start behind a launch wrap (see `FamilyAdapter.launchWrap`).
+    const refused = adapter.launchWrap ? await this.wrapRefused(context.paseo, request) : null;
     // A move a stop cut short is finished first, so no session opens on a folder that has moved.
     if (this.hasRecordedMoves(await this.store.read())) await this.finishRecordedMoves();
     const now = Date.now();
@@ -1801,6 +1807,13 @@ export class Service {
       console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: no account is signed in in ${shownPath(main)}`);
       return undefined;
     }
+    if (refused && first.account.kind === "managed") {
+      // Decided before anything is recorded: the session runs on the CLI login, as for a family that
+      // isn't available, and its binding and the next agent's pick wait for a session Paseo can wrap.
+      if (opening) opening.unavailable = true;
+      console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: ${refused} (${request.reason})`);
+      return undefined;
+    }
     if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent");
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
@@ -1828,6 +1841,7 @@ export class Service {
         // finds it taken or changed since it decided decides again on what's there now.
         if (decision.nextPick && !samePick(draft.nextAgent[family], decision.nextPick)) {
           decision = chooseAccount(this.scopedState(draft, main), input) ?? { ...first, nextPick: undefined };
+          if (refused && decision.account.kind === "managed") decision = { ...first, nextPick: undefined };
         }
         if (decision.nextPick) draft.nextAgent[family] = null;
         const { bind } = decision;
@@ -1884,7 +1898,32 @@ export class Service {
       const through = await this.cliFolderClearText(request.provider, account, home);
       if (through) throw new Error(`${account.label} sends its key over plain http://, and for ${request.provider} it would go through ${maskProxy(through)}, which could read it.`);
     }
-    return { ...request, env: applyEnv(patch, request.env) };
+    const wrap = home && adapter.launchWrap ? await adapter.launchWrap(home) : undefined;
+    return { ...request, env: applyEnv(patch, request.env), ...(wrap ? { wrap } : {}) };
+  }
+
+  /**
+   * Why Paseo can't start this session behind a launch wrap of ours, if it can't: Paseo before 0.18
+   * drops a wrap it doesn't know, which would start an account's session in the CLI login's folder,
+   * and a `wrap` already on the request is another plugin's, which Paseo won't let a second replace.
+   */
+  private async wrapRefused(paseo: PaseoApi, request: PluginSessionOpenRequest): Promise<string | null> {
+    if ("wrap" in request && request.wrap !== undefined) return "another plugin starts it behind its own launcher";
+    if (!(await this.takesLaunchWrap(paseo, request.provider))) return "starting it in an added account's folder needs Paseo 0.18 or later";
+    return null;
+  }
+
+  /** Providers Paseo has said it starts behind a launch wrap. One that hasn't is asked again next time. */
+  private readonly wrapped = new Set<string>();
+
+  private async takesLaunchWrap(paseo: PaseoApi, provider: string): Promise<boolean> {
+    if (this.wrapped.has(provider)) return true;
+    // A Paseo without the providers API predates launch wraps.
+    const snapshot = await paseo.providers?.snapshot().catch(() => null);
+    const entry = snapshot?.entries.find((candidate) => candidate.provider === provider);
+    if (!entry || !("launchWrap" in entry) || entry.launchWrap !== true) return false;
+    this.wrapped.add(provider);
+    return true;
   }
 
   /**
