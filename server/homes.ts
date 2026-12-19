@@ -1414,7 +1414,7 @@ export function prepareAntigravityHome(home: string, dir: string, force = false,
 /**
  * Copies the conversation folders `cli` has of its own, from before they were shared, into main's, a
  * file of the same name there staying as it is, and keeps each beside as `<name>.bak-<time>`, so the
- * sync can link it; an empty one just goes. Says whether any went.
+ * sync can link it; an empty one just goes, and one that can't be copied stays. Says whether any went.
  */
 async function moveConversationsToMain(cli: string, main: string): Promise<boolean> {
   const own: string[] = [];
@@ -1429,6 +1429,8 @@ async function moveConversationsToMain(cli: string, main: string): Promise<boole
   // writes next would go to the copy kept aside, not to main's.
   if (own.length === 0 || (await conversationsOpen(cli))) return emptied;
   let moved = emptied;
+  const couldNot = (name: string, error: unknown) =>
+    console.warn(`[ZeroSub] could not share ${name} with ${cli}`, error instanceof Error ? error.message : error);
   for (const name of own) {
     const path = join(cli, name);
     // Moved aside before anything is copied: Windows won't move it while agy has a file in it open,
@@ -1437,11 +1439,28 @@ async function moveConversationsToMain(cli: string, main: string): Promise<boole
     try {
       await rename(path, kept);
     } catch (error) {
-      console.warn(`[ZeroSub] could not share ${name} with ${cli}`, error instanceof Error ? error.message : error);
+      couldNot(name, error);
       continue;
     }
-    await mkdir(join(main, name), { recursive: true, mode: 0o700 });
-    await cp(kept, join(main, name), { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false });
+    const copied: string[] = [];
+    try {
+      await mkdir(join(main, name), { recursive: true, mode: 0o700 });
+      await cp(kept, join(main, name), {
+        recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false, errorOnExist: false,
+        filter: async (_from, to) => {
+          if (!(await lstat(to).catch(() => null))) copied.push(to);
+          return true;
+        },
+      });
+    } catch (error) {
+      // Put back, so the sync links nothing to main's before a later one has copied it all. What this
+      // one copied goes too: the agent writes on in the folder put back, and a later copy keeps a file
+      // main already has.
+      for (const entry of copied.reverse()) await rm(entry, { recursive: true, force: true });
+      await rename(kept, path);
+      couldNot(name, error);
+      continue;
+    }
     moved = true;
   }
   return moved;

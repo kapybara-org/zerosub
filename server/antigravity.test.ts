@@ -567,6 +567,47 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("keeps an account's own conversations in place when copying them fails, and shares them all later", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-copy-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("HOME", root);
+    const adapter = new AntigravityAdapter();
+    const home = join(homesDir(), "antigravity-000000000001");
+    const cli = join(home, ".gemini", "antigravity-cli");
+    const shared = join(root, ".gemini", "antigravity-cli", "conversations");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await mkdir(join(cli, "conversations"), { recursive: true });
+      await mkdir(shared, { recursive: true });
+      await writeFile(join(shared, "main's.db"), "main's");
+      // tmpfs lists the newest first, so `earlier.db` is copied before the copy fails.
+      await writeFile(join(cli, "conversations", "unreadable.db"), "unreadable");
+      await writeFile(join(cli, "conversations", "earlier.db"), "earlier");
+      // Stands in for a copy failing partway (a full disk, say).
+      await chmod(join(cli, "conversations", "unreadable.db"), 0o000);
+      await adapter.prepareHome(home);
+      expect(warn).toHaveBeenCalled();
+      expect((await lstat(join(cli, "conversations"))).isSymbolicLink()).toBe(false);
+      expect((await readdir(join(cli, "conversations"))).sort()).toEqual(["earlier.db", "unreadable.db"]);
+      expect((await readdir(cli)).filter((name) => name.includes(".bak-"))).toEqual([]);
+      expect(await readdir(shared)).toEqual(["main's.db"]);
+
+      // The agent stays on the account meanwhile, and its next turns go to the folder put back.
+      await writeFile(join(cli, "conversations", "earlier.db"), "earlier, and a later turn");
+      await chmod(join(cli, "conversations", "unreadable.db"), 0o644);
+      forgetSyncs();
+      await adapter.prepareHome(home);
+      expect((await lstat(join(cli, "conversations"))).isSymbolicLink()).toBe(true);
+      expect((await readdir(shared)).sort()).toEqual(["earlier.db", "main's.db", "unreadable.db"]);
+      expect(await readFile(join(shared, "earlier.db"), "utf8")).toBe("earlier, and a later turn");
+      expect(await readFile(join(shared, "unreadable.db"), "utf8")).toBe("unreadable");
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("waits to share an account's own conversations while a process has one open", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-running-"));
     vi.stubEnv("PASEO_HOME", root);
