@@ -70,6 +70,36 @@ describe("Antigravity accounts whose plans offer different models", () => {
     const unknown = stateWith([cli, pro, { ...free, models: undefined }], { defaults: state.defaults });
     expect(chooseAccount(unknown, { ...fresh, model: "gemini-4-neon" })?.account.id).toBe(free.id);
   });
+
+  it("keeps agents off a default whose plan lacks their model, balanced or not", () => {
+    const onFree = stateWith([cli, free], { defaults: { ...emptyState().defaults, antigravity: free.id } });
+    const open = { ...input, current: cli.id, model: "gemini-4-neon" };
+    expect(chooseAccount(onFree, open)?.account.id).toBe(cli.id);
+    for (const balanceNewAgents of [true, false]) {
+      const decision = chooseAccount(onFree, { ...open, agentId: "new", reason: "create", current: undefined, balanceNewAgents });
+      expect(decision?.account.id).toBe(cli.id);
+    }
+    expect(chooseAccount(onFree, { ...open, model: "gemini-helium" })?.account.id).toBe(free.id);
+  });
+
+  it("moves a bound agent off an account whose plan lacks its model, keeping the binding for later", () => {
+    const bound = stateWith([cli, free], { bindings: { agent: { accountId: free.id, source: "user", at: new Date(NOW).toISOString() } } });
+    const decision = chooseAccount(bound, { ...input, model: "gemini-4-neon" });
+    expect(decision?.account.id).toBe(cli.id);
+    expect(decision?.bind).toBeNull();
+    expect(decision?.skipped).toMatchObject({ account: { id: free.id }, why: "no_model" });
+    expect(chooseAccount(bound, { ...input, model: "gemini-helium" })?.account.id).toBe(free.id);
+  });
+
+  it("passes over a requested or picked account whose plan lacks the agent's model", () => {
+    const until = new Date(NOW + 60_000).toISOString();
+    const picked = stateWith([cli, free], { nextAgent: { ...emptyState().nextAgent, antigravity: { accountId: free.id, until } } });
+    const fresh = { ...input, agentId: "new", reason: "create" as const, balanceNewAgents: false, model: "gemini-4-neon" };
+    for (const decision of [chooseAccount(picked, { ...fresh, allowNextPick: true }), chooseAccount(stateWith([cli, free]), { ...fresh, requested: free.id })]) {
+      expect(decision?.account.id).toBe(cli.id);
+      expect(decision?.skipped).toBeNull();
+    }
+  });
 });
 
 describe("Antigravity with a missing or signed-out CLI login", () => {

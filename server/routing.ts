@@ -480,7 +480,7 @@ export interface RouteDecision {
   /** A binding to persist so the agent stays where it was routed. */
   bind: Binding | null;
   /** Why the preferred account was skipped, if it was. */
-  skipped: { account: StoredAccount; why: "limited" | "signed_out" | "disabled" } | null;
+  skipped: { account: StoredAccount; why: "limited" | "signed_out" | "disabled" | "no_model" } | null;
   /**
    * The "next new agent" pick routing looked at, to be cleared: it's spent whether the agent starts
    * on its account or that account couldn't take it.
@@ -530,7 +530,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   // The account named for this very agent outranks the pick, which waits for an agent that names
   // none. One that can't take the agent is passed over, and the agent routes as usual.
   const takes = (candidate: StoredAccount | undefined): candidate is StoredAccount =>
-    candidate?.family === input.family && candidate.signedIn && !candidate.disabled && !(input.autoSwitch && isLimitedFor(candidate, input.now, input.model, input.usageOf(candidate.id)));
+    candidate?.family === input.family && candidate.signedIn && !candidate.disabled && offersModel(candidate, input.model) && !(input.autoSwitch && isLimitedFor(candidate, input.now, input.model, input.usageOf(candidate.id)));
   const requested = !account && fresh ? findAccount(state, input.requested) : undefined;
   if (takes(requested)) {
     account = requested;
@@ -598,7 +598,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   if (!account) return null;
 
   let skipped: RouteDecision["skipped"] = null;
-  const why = !account.signedIn ? "signed_out" : account.disabled ? "disabled" : isLimitedFor(account, input.now, input.model, input.usageOf(account.id)) ? "limited" : null;
+  const why = !account.signedIn ? "signed_out" : account.disabled ? "disabled" : !offersModel(account, input.model) ? "no_model" : isLimitedFor(account, input.now, input.model, input.usageOf(account.id)) ? "limited" : null;
   const mayMove = fresh || input.portable;
   // Pinned with `allowLimited`: the agent runs on this account past its limit on purpose.
   const keepLimited = why === "limited" && account === bound && keepsPastLimit(account, binding, input.now, input.model, input.usageOf(account.id));
@@ -626,12 +626,13 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       skipped = { account, why };
       account = alternative;
       // A thread that can't move lives where it starts. Otherwise a disabled account keeps its
-      // agents' bindings, so they return when it's enabled again; a limit re-pins them, except onto
+      // agents' bindings, so they return when it's enabled again (one whose plan lacks the model,
+      // once the agent's model is one it offers); a limit re-pins them, except onto
       // a paid stand-in (Bedrock), which they leave again once a subscription account has room.
       bind =
         !input.portable
           ? { accountId: alternative.id, source: "thread", at }
-          : why === "disabled" || standIn(alternative)
+          : why === "disabled" || why === "no_model" || standIn(alternative)
             ? null
             : { accountId: alternative.id, source: "auto", at };
     }
