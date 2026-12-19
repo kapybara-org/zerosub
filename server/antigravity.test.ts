@@ -567,7 +567,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("waits to share an account's own conversations while an agy runs on its folder", async () => {
+  it.skipIf(process.platform !== "linux")("waits to share an account's own conversations while a process has one open", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-running-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("HOME", root);
@@ -575,37 +575,44 @@ describe("Antigravity accounts", () => {
     const home = join(homesDir(), "antigravity-000000000001");
     const cli = join(home, ".gemini", "antigravity-cli");
     const shared = join(root, ".gemini", "antigravity-cli", "conversations");
-    // Stand-ins for agy: one started on the folder, one started the way ZeroSub did before launch wraps.
-    const agys = [
-      () => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", `--gemini_dir=${join(home, ".gemini")}`, "acp"], { stdio: "ignore" }),
-      () => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", "--gemini_dir", join(home, ".gemini")], { stdio: "ignore" }),
-      () => spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", env: { ...process.env, HOME: home } }),
-    ];
+    // Stands in for agy, which keeps a conversation's database open for its whole session.
+    const holding = async (file: string, cwd?: string) => {
+      const agy = spawn(process.execPath, ["-e", "require('fs').openSync(process.argv[1], 'r'); console.log('open'); setInterval(() => {}, 1000)", file], { cwd, stdio: ["ignore", "pipe", "ignore"] });
+      await once(agy.stdout, "data");
+      return agy;
+    };
+    const stop = async (agy: ReturnType<typeof spawn>) => {
+      agy.kill();
+      await once(agy, "exit");
+    };
     try {
       await mkdir(join(cli, "conversations"), { recursive: true });
+      await mkdir(join(cli, "brain", "earlier"), { recursive: true });
       await writeFile(join(cli, "conversations", "earlier.db"), "earlier");
-      for (const start of agys) {
-        const agy = start();
-        await once(agy, "spawn");
+      await writeFile(join(cli, "brain", "earlier", "plan.md"), "plan");
+      // However agy was started: the file opened by its full path, by one relative to the folder, or in brain.
+      const opened: [file: string, cwd?: string][] = [[join(cli, "conversations", "earlier.db")], [join("conversations", "earlier.db"), cli], [join(cli, "brain", "earlier", "plan.md")]];
+      for (const [file, cwd] of opened) {
+        const agy = await holding(file, cwd);
         try {
           forgetSyncs();
           await adapter.prepareHome(home);
           expect((await lstat(join(cli, "conversations"))).isSymbolicLink()).toBe(false);
           expect(await readdir(shared).catch(() => [])).toEqual([]);
         } finally {
-          agy.kill();
-          await once(agy, "exit");
+          await stop(agy);
         }
       }
-      // An agy on another account's folder doesn't hold this one up. It moves at once, though the folder
-      // was just synced: an agent leaving it reopens from main's.
-      const elsewhere = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", "--gemini_dir", join(root, "other")], { stdio: "ignore" });
-      await once(elsewhere, "spawn");
+      // A file open in another account's folder doesn't hold this one up. It moves at once, though the
+      // folder was just synced: an agent leaving it reopens from main's.
+      const other = join(root, "other", "antigravity-cli", "conversations");
+      await mkdir(other, { recursive: true });
+      await writeFile(join(other, "theirs.db"), "theirs");
+      const elsewhere = await holding(join(other, "theirs.db"));
       try {
         await adapter.prepareHome(home);
       } finally {
-        elsewhere.kill();
-        await once(elsewhere, "exit");
+        await stop(elsewhere);
       }
       expect((await lstat(join(cli, "conversations"))).isSymbolicLink()).toBe(true);
       expect(await readdir(shared)).toEqual(["earlier.db"]);

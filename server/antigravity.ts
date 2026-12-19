@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -48,24 +48,6 @@ export async function geminiDir(home: string | null): Promise<string> {
   if (!home) return mainAntigravityDir();
   const own = await lstat(join(home, "antigravity-cli")).then((entry) => entry.isDirectory(), () => false);
   return own ? home : join(home, ".gemini");
-}
-
-/**
- * Whether an agy runs on `dir` now: started on it with `--gemini_dir`, or with `home` as its `HOME`,
- * as ZeroSub started added accounts before launch wraps. Linux only: Windows won't move a folder agy
- * has a file in open anyway.
- */
-async function agyRunsOn(home: string, dir: string): Promise<boolean> {
-  if (process.platform !== "linux") return false;
-  const flags = [`--gemini_dir=${dir}`, `--gemini-dir=${dir}`];
-  for (const pid of await readdir("/proc").catch(() => [] as string[])) {
-    if (!/^\d+$/.test(pid)) continue;
-    const args = (await readFile(join("/proc", pid, "cmdline"), "utf8").catch(() => "")).split("\0");
-    if (args.some((arg, index) => flags.includes(arg) || (/^--gemini[_-]dir$/.test(arg) && args[index + 1] === dir))) return true;
-    const environment = (await readFile(join("/proc", pid, "environ"), "utf8").catch(() => "")).split("\0");
-    if (environment.includes(`HOME=${home}`)) return true;
-  }
-  return false;
 }
 
 async function geminiDirArgs(home: string | null): Promise<string[]> {
@@ -347,7 +329,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   async prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
     if (!isolates()) throw new Error(unsupported);
     const dir = await geminiDir(home);
-    await prepareAntigravityHome(home, dir, false, wanted, () => agyRunsOn(home, dir));
+    await prepareAntigravityHome(home, dir, false, wanted);
   }
 
   async identity(home: string | null): Promise<Identity> {

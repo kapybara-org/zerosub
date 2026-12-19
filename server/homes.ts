@@ -1,6 +1,6 @@
 import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ApiKeyKind, ApiSummary, Family, TrafficSwitches } from "../shared/model";
 import { AZURE_FILE, isAzureHome, syncAzureConfig } from "./azure";
 import { BEDROCK_FILE, bedrockSettings, isBedrockHome, readBedrockAccount } from "./bedrock";
@@ -1395,17 +1395,15 @@ const ANTIGRAVITY_SHARED_DIRS = ["conversations", "brain", "annotations"];
 /**
  * Brings an Antigravity folder (`dir`, the `--gemini_dir` of `home`) in step with main: its
  * conversations are main's, the rest (the sign-in included) its own. Conversations it has of its own
- * are moved to main's only while `inUse` says no agy runs on it. `wanted` as for `prepareClaudeHome`.
+ * are moved to main's once none is open. `wanted` as for `prepareClaudeHome`.
  */
-export function prepareAntigravityHome(
-  home: string, dir: string, force = false, wanted?: () => Promise<boolean>, inUse?: () => Promise<boolean>,
-): Promise<void> {
+export function prepareAntigravityHome(home: string, dir: string, force = false, wanted?: () => Promise<boolean>): Promise<void> {
   return withHome(home, async () => {
     if (wanted && !(await wanted())) return;
     const cli = join(dir, "antigravity-cli");
     const main = join(mainAntigravityDir(), "antigravity-cli");
     // Before the wait between syncs: an agent leaving the account reopens elsewhere from what moves here.
-    const moved = await moveConversationsToMain(cli, main, inUse);
+    const moved = await moveConversationsToMain(cli, main);
     const last = lastSync.get(home);
     if (!moved && !force && last && Date.now() - last < SYNC_TTL_MS) return;
     await syncOverlay(cli, { main, shareDirs: ANTIGRAVITY_SHARED_DIRS, isPrivate: (name) => !ANTIGRAVITY_SHARED_DIRS.includes(name) });
@@ -1418,7 +1416,7 @@ export function prepareAntigravityHome(
  * file of the same name there staying as it is, and keeps each beside as `<name>.bak-<time>`, so the
  * sync can link it; an empty one just goes. Says whether any went.
  */
-async function moveConversationsToMain(cli: string, main: string, inUse?: () => Promise<boolean>): Promise<boolean> {
+async function moveConversationsToMain(cli: string, main: string): Promise<boolean> {
   const own: string[] = [];
   let emptied = false;
   for (const name of ANTIGRAVITY_SHARED_DIRS) {
@@ -1429,7 +1427,7 @@ async function moveConversationsToMain(cli: string, main: string, inUse?: () => 
   }
   // agy keeps a conversation's database open for its whole session: moved under it, the turns it
   // writes next would go to the copy kept aside, not to main's.
-  if (own.length === 0 || (await inUse?.())) return emptied;
+  if (own.length === 0 || (await conversationsOpen(cli))) return emptied;
   let moved = emptied;
   for (const name of own) {
     const path = join(cli, name);
@@ -1447,6 +1445,25 @@ async function moveConversationsToMain(cli: string, main: string, inUse?: () => 
     moved = true;
   }
   return moved;
+}
+
+/**
+ * Whether a process has a file open in one of `cli`'s conversation folders, however it was started.
+ * Linux only: Windows won't move a folder with a file in it open anyway.
+ */
+async function conversationsOpen(cli: string): Promise<boolean> {
+  if (process.platform !== "linux") return false;
+  const real = await realpath(cli).catch(() => cli);
+  const folders = ANTIGRAVITY_SHARED_DIRS.map((name) => join(real, name) + sep);
+  for (const pid of await readdir("/proc").catch(() => [] as string[])) {
+    if (!/^\d+$/.test(pid)) continue;
+    const fds = join("/proc", pid, "fd");
+    for (const fd of await readdir(fds).catch(() => [] as string[])) {
+      const target = await readlink(join(fds, fd)).catch(() => "");
+      if (folders.some((folder) => target.startsWith(folder))) return true;
+    }
+  }
+  return false;
 }
 
 // --------------------------------------------------------------------------- Grok
