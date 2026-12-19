@@ -221,6 +221,13 @@ export const importAccount = defineRpc({
   output: z.object({ accountId: z.string() }),
 });
 
+/** Adds a folder agy is signed in with already (its `--gemini_dir`) as an Antigravity account, where it is. */
+export const importAntigravityAccount = defineRpc({
+  name: "zerosub.accounts.antigravity.import",
+  input: z.object({ path: z.string().trim().min(1).max(1024) }),
+  output: z.object({ accountId: z.string() }),
+});
+
 /**
  * Changes the folder added Pi accounts' homes are kept in (empty: the default, `~/.pi-config`); the
  * accounts kept before move there. `moving`: how many are due to move.

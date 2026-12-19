@@ -56,6 +56,11 @@ export function mainCodexHome(): string {
   return configured ? resolve(configured) : join(homedir(), ".codex");
 }
 
+/** agy's own folder, its default `--gemini_dir`: `~/.gemini`. */
+export function mainAntigravityDir(): string {
+  return join(homedir(), ".gemini");
+}
+
 /** Grok Build's home: `GROK_HOME` in the daemon's environment, else `~/.grok`. */
 export function mainGrokHome(): string {
   const configured = process.env.GROK_HOME?.trim();
@@ -124,7 +129,7 @@ export function inHomesDir(home: string): boolean {
  */
 export function holdsCliHome(home: string): boolean {
   const path = resolve(home);
-  if (path === mainClaudeDir() || path === mainCodexHome() || path === mainPiDir() || path === mainGrokHome()) return true;
+  if (path === mainClaudeDir() || path === mainCodexHome() || path === mainPiDir() || path === mainGrokHome() || path === mainAntigravityDir()) return true;
   for (const main of [mainCursorConfigDir(), mainConfigHome()]) {
     const inside = relative(path, main);
     if (inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) return true;
@@ -141,7 +146,7 @@ export async function reachesCliHome(home: string): Promise<boolean> {
   const real = (path: string) => realpath(path).catch(() => resolve(path));
   const path = await real(home);
   if (holdsCliHome(home) || holdsCliHome(path)) return true;
-  for (const main of [mainClaudeDir(), mainCodexHome(), mainPiDir(), mainGrokHome()]) {
+  for (const main of [mainClaudeDir(), mainCodexHome(), mainPiDir(), mainGrokHome(), mainAntigravityDir()]) {
     if ((await real(main)) === path) return true;
   }
   for (const main of [mainCursorConfigDir(), mainConfigHome()]) {

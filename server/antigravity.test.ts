@@ -11,6 +11,7 @@ import { missingAdapter, type Identity } from "./adapter";
 import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
+import { homesDir, shownPath } from "./paths";
 import { run } from "./process";
 import { openTunnel } from "./proxy";
 import { Service } from "./service";
@@ -493,6 +494,123 @@ describe("Antigravity accounts", () => {
       await service.stop();
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("adds a folder agy is signed in with where it is, and keeps it when removed", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-import-"));
+    vi.stubEnv("PASEO_HOME", join(root, "paseo"));
+    vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    vi.stubEnv(process.platform === "win32" ? "USERPROFILE" : "HOME", root);
+    const store = new StateStore();
+    const adapter = new AntigravityAdapter();
+    const signedOut: Identity = { signedIn: false, email: null, identity: null, organization: null, plan: null };
+    const person: Identity = { ...signedOut, signedIn: true, email: "person@example.test", identity: "antigravity|person@example.test" };
+    const identify = vi.spyOn(adapter, "identity").mockResolvedValue(signedOut);
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], error: null, cached: false, resets: null });
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: adapter }, store);
+    const paseo = {
+      config: { get: async () => ({ config: { agents: { providers: {} } } }) },
+      agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }), ref: () => ({ get: async () => null }) },
+    } as never;
+    const agyFolder = async (name: string) => {
+      const folder = join(root, name);
+      await mkdir(join(folder, "antigravity-cli"), { recursive: true });
+      return folder;
+    };
+    try {
+      await mkdir(join(root, "project"));
+      await expect(service.importAntigravityAccount(join(root, "project"))).rejects.toThrow("no antigravity-cli folder");
+      await mkdir(join(root, ".gemini", "antigravity-cli"), { recursive: true });
+      await expect(service.importAntigravityAccount(join(root, ".gemini"))).rejects.toThrow("CLI login");
+
+      const work = await agyFolder(".gemini.work");
+      const signIn = process.platform === "win32" ? '$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy' : "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy";
+      await expect(service.importAntigravityAccount(work)).rejects.toThrow(
+        `agy isn't signed in with ${shownPath(work)}. Sign in there first (${signIn} --gemini_dir=${shownPath(work)}), or add the account with a Google sign-in instead.`,
+      );
+      const legacy = join(root, "legacy");
+      await mkdir(join(legacy, ".gemini", "antigravity-cli"), { recursive: true });
+      // The sign-in command names the folder agy runs on, the `.gemini` in a home.
+      await expect(service.importAntigravityAccount(legacy)).rejects.toThrow(`--gemini_dir=${shownPath(join(legacy, ".gemini"))})`);
+      identify.mockRejectedValueOnce(new Error("agy crashed"));
+      await expect(service.importAntigravityAccount(work)).rejects.toThrow(`ZeroSub couldn't tell whether ${shownPath(work)} is signed in: agy crashed`);
+      // A removed gateway account's folder isn't asked who it is: agy would sign in there with its key.
+      const gateway = join(homesDir(), "antigravity-cccccccccccc");
+      await mkdir(join(gateway, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(join(gateway, "zerosub-gateway.json"), JSON.stringify({ baseUrl: "https://gateway.example.test", key: "secret" }));
+      identify.mockClear();
+      await expect(service.importAntigravityAccount(gateway)).rejects.toThrow(`${shownPath(gateway)} is an Antigravity gateway account's folder`);
+      expect(identify).not.toHaveBeenCalled();
+      identify.mockResolvedValueOnce({ ...signedOut, signedIn: true });
+      await expect(service.importAntigravityAccount(work)).rejects.toThrow("its sign-in names no Google account");
+      expect((await store.read()).accounts).toEqual([]);
+
+      identify.mockResolvedValue(person);
+      const id = await service.importAntigravityAccount(work);
+      expect(findAccount(await store.read(), id)).toMatchObject({ home: work, signedIn: true, email: person.email, label: "person", kind: "managed" });
+      // Its sessions start on the folder itself, not a `.gemini` inside it.
+      expect((await adapter.launchWrap(work)).at(-1)).toBe(work);
+      await expect(service.importAntigravityAccount(work)).rejects.toThrow("already added");
+      await expect(service.importAntigravityAccount(await agyFolder(".gemini.again"))).rejects.toThrow(`${person.email} is already added`);
+      // The app says removing it leaves the folder and offers to sign it out.
+      expect((await service.view(paseo)).accounts.find((entry) => entry.id === id)).toMatchObject({ externalHome: true });
+
+      await service.remove(paseo, id);
+      const state = await store.read();
+      expect(findAccount(state, id)).toBeUndefined();
+      expect(Object.keys(state.cleanup)).toEqual([]);
+      expect((await stat(work)).isDirectory()).toBe(true);
+
+      // A folder ZeroSub is signing in right now isn't taken from under it.
+      vi.spyOn(adapter, "available").mockResolvedValue({ ok: true, detail: null });
+      vi.spyOn(adapter, "login").mockResolvedValue({
+        progress: { step: "waiting", url: "https://accounts.google.com/o/oauth2/auth", codeUrl: null, userCode: null, message: null },
+        onProgress: () => undefined,
+        submitCode: async () => undefined,
+        cancel: () => undefined,
+        finished: new Promise(() => undefined),
+      });
+      const login = await service.startLogin("antigravity", "code");
+      const signingIn = join(homesDir(), `antigravity-${login.id}`);
+      await mkdir(join(signingIn, ".gemini", "antigravity-cli"), { recursive: true });
+      await expect(service.importAntigravityAccount(signingIn)).rejects.toThrow(`${shownPath(signingIn)} is being signed in right now.`);
+      // Another folder is added meanwhile, and only one in homes/ comes back under the ID its name gives.
+      identify.mockResolvedValueOnce({ ...person, email: "other@example.test", identity: "antigravity|other@example.test" });
+      const lookalike = await agyFolder("antigravity-bbbbbbbbbbbb");
+      expect(await service.importAntigravityAccount(lookalike)).not.toBe("antigravity-bbbbbbbbbbbb");
+
+      await service.cancelLogin(login.id);
+
+      // A removed account's folder kept in homes/ comes back under its ID, and is no longer cleaned up.
+      const kept = join(homesDir(), "antigravity-aaaaaaaaaaaa");
+      await mkdir(join(kept, ".gemini", "antigravity-cli"), { recursive: true });
+      await store.update((draft) => {
+        draft.cleanup[kept] = { family: "antigravity", accountId: "antigravity-aaaaaaaaaaaa", why: "removed", at: "2026-12-01T00:00:00.000Z" };
+      });
+      expect(await service.importAntigravityAccount(kept)).toBe("antigravity-aaaaaaaaaaaa");
+      // The cancelled sign-in's folder is still cleaned up.
+      expect(Object.keys((await store.read()).cleanup)).toEqual([signingIn]);
+      expect((await service.view(paseo)).accounts.find((entry) => entry.id === "antigravity-aaaaaaaaaaaa")).toMatchObject({ externalHome: false });
+    } finally {
+      await service.stop();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("signs out an account's folder by removing only its token file", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-logout-"));
+    const token = join(folder, "antigravity-cli", "antigravity-oauth-token");
+    try {
+      await mkdir(dirname(token), { recursive: true });
+      await writeFile(token, "fixture");
+      await writeFile(join(folder, "antigravity-cli", "settings.json"), "{}");
+      await new AntigravityAdapter().logout(folder);
+      await expect(stat(token)).rejects.toThrow();
+      expect((await stat(join(folder, "antigravity-cli", "settings.json"))).isFile()).toBe(true);
+    } finally {
+      await rm(folder, { recursive: true });
     }
   });
 

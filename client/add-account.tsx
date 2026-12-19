@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatPlan } from "../shared/format";
 import { FAMILY_LABEL, onAnthropicApi, type AccountView, type Family, type LoginMethod, type LoginView } from "../shared/model";
-import { cancelLogin, importAccount, startLogin, submitLoginCode } from "../shared/rpc";
+import { cancelLogin, importAccount, importAntigravityAccount, startLogin, submitLoginCode } from "../shared/rpc";
 import { ApiAccountForm } from "./api-account";
 import { AzureAccountForm } from "./azure-account";
 import { BedrockAccountForm } from "./bedrock-account";
@@ -168,7 +168,7 @@ export function AddAccountModal({
       <>
         <Text style={text.heading}>Account added</Text>
         <Text style={text.body}>
-          {added ? describeAccount(added) : "The account"} is ready, signed in as it was. New Claude agents
+          {added ? describeAccount(added) : "The account"} is ready, signed in as it was. New {FAMILY_LABEL[family]} agents
           {multiHost ? ` on ${host.label}` : ""} can use it, and you can move an agent to it from the account button in the
           message box.
         </Text>
@@ -177,7 +177,7 @@ export function AddAccountModal({
         </Row>
       </>
     ) : (
-      <ImportStep theme={theme} store={store} onDone={setImported} onCancel={close} />
+      <ImportStep theme={theme} store={store} family={antigravity ? "antigravity" : "claude"} onDone={setImported} onCancel={close} />
     );
   } else if (mode === "api" || mode === "bedrock") {
     const added = apiAdded ? state?.accounts.find((entry) => entry.id === apiAdded) : undefined;
@@ -638,12 +638,20 @@ function ModeStep({
           />
         </>
       ) : antigravity ? (
-        <Choice
-          theme={theme}
-          title="Gateway API key"
-          detail="Connect Antigravity to a Gemini-compatible gateway using its base URL and API key."
-          onPress={onApi}
-        />
+        <>
+          <Choice
+            theme={theme}
+            title="Gateway API key"
+            detail="Connect Antigravity to a Gemini-compatible gateway using its base URL and API key."
+            onPress={onApi}
+          />
+          <Choice
+            theme={theme}
+            title="A folder that's signed in already"
+            detail="An agy folder (its --gemini_dir) signed in with Google: one you set up yourself, or one kept when you removed its account here. No sign-in; it stays where it is."
+            onPress={onImport}
+          />
+        </>
       ) : (
         <Choice
           theme={theme}
@@ -676,8 +684,20 @@ function Choice({ theme, title, detail, onPress }: { theme: Theme; title: string
   );
 }
 
-/** Adds a folder Claude Code is signed in with already, where it is. */
-function ImportStep({ theme, store, onDone, onCancel }: { theme: Theme; store: ZeroSubStore; onDone(accountId: string): void; onCancel(): void }) {
+/** Adds a folder Claude Code or agy is signed in with already, where it is. */
+function ImportStep({
+  theme,
+  store,
+  family,
+  onDone,
+  onCancel,
+}: {
+  theme: Theme;
+  store: ZeroSubStore;
+  family: "claude" | "antigravity";
+  onDone(accountId: string): void;
+  onCancel(): void;
+}) {
   const text = useText(theme);
   const inputStyle = useInputStyle(theme);
   const [path, setPath] = useState("");
@@ -688,7 +708,7 @@ function ImportStep({ theme, store, onDone, onCancel }: { theme: Theme; store: Z
     setBusy(true);
     setError(null);
     try {
-      const result = await store.rpc(importAccount, { path: path.trim() });
+      const result = await store.rpc(family === "antigravity" ? importAntigravityAccount : importAccount, { path: path.trim() });
       await store.refresh();
       onDone(result.accountId);
     } catch (failure) {
@@ -696,19 +716,20 @@ function ImportStep({ theme, store, onDone, onCancel }: { theme: Theme; store: Z
     } finally {
       setBusy(false);
     }
-  }, [path, store, onDone]);
+  }, [path, store, family, onDone]);
   return (
     <View style={{ gap: 12 }}>
       <Text style={text.strong}>Folder on this host</Text>
       <Text style={text.muted}>
-        The folder Claude Code was started with as CLAUDE_CONFIG_DIR, written the same way: its sign-in is saved under that exact path. ZeroSub
-        checks who it's signed in as, and adds it unless that account is here already.
+        {family === "antigravity"
+          ? "The folder agy was started with as --gemini_dir, the one holding antigravity-cli. ZeroSub checks who it's signed in as, and adds it unless that account is here already."
+          : "The folder Claude Code was started with as CLAUDE_CONFIG_DIR, written the same way: its sign-in is saved under that exact path. ZeroSub checks who it's signed in as, and adds it unless that account is here already."}
       </Text>
       <TextInput
         value={path}
         onChangeText={setPath}
         maxLength={1024}
-        placeholder="~/.claude-config/claude-work"
+        placeholder={family === "antigravity" ? "~/.gemini.work" : "~/.claude-config/claude-work"}
         placeholderTextColor={theme.colors.foregroundMuted}
         autoCapitalize="none"
         autoCorrect={false}
@@ -718,8 +739,9 @@ function ImportStep({ theme, store, onDone, onCancel }: { theme: Theme; store: Z
         accessibilityLabel="Folder to add"
       />
       <Text style={text.small}>
-        A full path; ~ is your home folder. Its files are kept as they are; ZeroSub only adds what it shares with your other accounts. Removing the
-        account here later only takes it out of ZeroSub again.
+        {family === "antigravity"
+          ? "A full path; ~ is your home folder. Its files are kept as they are. Removing the account here later only takes it out of ZeroSub again."
+          : "A full path; ~ is your home folder. Its files are kept as they are; ZeroSub only adds what it shares with your other accounts. Removing the account here later only takes it out of ZeroSub again."}
       </Text>
       {error ? <Text style={text.danger}>{error}</Text> : null}
       <Row>

@@ -60,7 +60,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
-import { normalizeAntigravityGatewayUrl } from "./antigravity";
+import { geminiDir, isGatewayHome, normalizeAntigravityGatewayUrl } from "./antigravity";
 import { FamilyResolver, claudeCliFolderEnv, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
@@ -103,7 +103,7 @@ import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
-import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
+import { chooseHomesDir, chooseImportedAntigravityHome, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
@@ -4887,7 +4887,8 @@ export class Service {
         }
         if (account.kind === "main" && adapter.mainApi && adapter.api) apis.set(account.id, await adapter.api(null).catch(() => null));
         if (account.kind !== "managed" || !account.home) return;
-        if (adapter.homesInUse && !(await isOwnHome(account.home))) external.add(account.id);
+        // Antigravity's homes don't move, but one added from a folder stays outside `homes/`.
+        if ((adapter.homesInUse || account.family === "antigravity") && !(await isOwnHome(account.home))) external.add(account.id);
         if (adapter.sessionsShared) sessions.set(account.id, await adapter.sessionsShared(account.home).catch(() => false));
         if (account.auth === "api" && adapter.api) apis.set(account.id, await adapter.api(account.home).catch(() => null));
         if (isAzureAccount(account)) {
@@ -6476,6 +6477,51 @@ export class Service {
     console.log(`[ZeroSub] added ${home}, signed in already, as ${added.label}`);
     await this.placeHomes().catch((error: unknown) => log("moving accounts' homes failed", error));
     await this.refreshLaunchers().catch((error: unknown) => log("could not write the shell launchers", error));
+    void this.refreshUsage(added.id, true).catch(() => undefined);
+    return added.id;
+  }
+
+  /**
+   * Adds a folder agy is signed in with already as an Antigravity account, where it is. Removing the
+   * account later only takes it out of ZeroSub, as for any folder outside `homes/`. Refused, saying
+   * why, for a folder `chooseImportedAntigravityHome` turns down, one that isn't signed in, or one
+   * signed in as an account here already. Returns the new account's ID.
+   */
+  async importAntigravityAccount(input: string): Promise<string> {
+    const home = await chooseImportedAntigravityHome(input, (await this.store.read()).accounts);
+    const shown = shownPath(home);
+    if ([...this.logins.values()].some((login) => login.home === home && !login.finishedAt)) throw new Error(`${shown} is being signed in right now.`);
+    // A removed gateway account's home, waiting in `homes/` to be deleted: agy signs in there with its
+    // key, so it would pass for a Google sign-in.
+    if (isGatewayHome(home)) throw new Error(`${shown} is an Antigravity gateway account's folder, not one signed in with Google. Add it again with "Gateway API key" instead.`);
+    const identity = await this.adapters.antigravity.identity(home).catch((error: unknown) => {
+      throw new Error(`ZeroSub couldn't tell whether ${shown} is signed in: ${describe(error)}`);
+    });
+    if (!identity.signedIn) {
+      const dir = shownPath(await geminiDir(home));
+      const command =
+        process.platform === "win32" ? `$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy --gemini_dir=${dir}` : `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --gemini_dir=${dir}`;
+      throw new Error(`agy isn't signed in with ${shown}. Sign in there first (${command}), or add the account with a Google sign-in instead.`);
+    }
+    if (!identity.identity) throw new Error(`${shown} is signed in, but its sign-in names no Google account, so ZeroSub can't tell it from the others.`);
+    let account: StoredAccount | undefined;
+    await this.store.update((draft) => {
+      if (draft.accounts.some((entry) => entry.home && resolve(entry.home) === home)) throw new Error(`${shown} is already added.`);
+      const duplicate = managedLoginDuplicate(draft, "antigravity", identity);
+      if (duplicate) throw new Error(`${identity.email ?? shown} is already added as "${duplicate.label}".`);
+      // A folder of ZeroSub's own gets its ID back: a managed account's ID matches its folder's name there.
+      const name = basename(home);
+      const id = inHomesDir(home) && /^antigravity-[0-9a-f]{12}$/.test(name) && !findAccount(draft, name) ? name : `antigravity-${randomBytes(6).toString("hex")}`;
+      account = newAccount({ id, family: "antigravity", kind: "managed", home });
+      draft.accounts.push(account);
+      applyIdentity(account, identity, draft);
+      enforceSubscriptionLoginPair(draft, account, this.adapters.antigravity.portable);
+      // A removed account's folder that's back isn't cleaned up after all.
+      for (const folder of Object.keys(draft.cleanup)) if (resolve(folder) === home) delete draft.cleanup[folder];
+    });
+    const added = account!;
+    this.identityCheckedAt.set(added.id, Date.now());
+    console.log(`[ZeroSub] added ${home}, signed in already, as ${added.label}`);
     void this.refreshUsage(added.id, true).catch(() => undefined);
     return added.id;
   }

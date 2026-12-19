@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
@@ -12,7 +12,7 @@ import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { readJson, readText, writeJsonAtomic } from "./json-file";
-import { dataDir } from "./paths";
+import { dataDir, mainAntigravityDir } from "./paths";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
@@ -39,13 +39,19 @@ function tokenStore(env: NodeJS.ProcessEnv): "file" | "keyring" | "file-then-key
   return env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY || !env.DBUS_SESSION_BUS_ADDRESS ? "file" : "keyring";
 }
 
-/** The folder agy keeps a sign-in and conversations in (its `--gemini_dir`); `home === null` is the CLI login's. */
-function geminiDir(home: string | null): string {
-  return join(home ?? homedir(), ".gemini");
+/**
+ * The folder agy keeps an account's sign-in and conversations in, its `--gemini_dir`: a folder added
+ * as it is holds `antigravity-cli` itself, and ZeroSub's own keep it in `.gemini`, where agy did when
+ * they were its `HOME`. `home === null` is the CLI login's.
+ */
+export async function geminiDir(home: string | null): Promise<string> {
+  if (!home) return mainAntigravityDir();
+  const own = await lstat(join(home, "antigravity-cli")).then((entry) => entry.isDirectory(), () => false);
+  return own ? home : join(home, ".gemini");
 }
 
-function geminiDirArgs(home: string | null): string[] {
-  return home ? [`--gemini_dir=${geminiDir(home)}`] : [];
+async function geminiDirArgs(home: string | null): Promise<string[]> {
+  return home ? [`--gemini_dir=${await geminiDir(home)}`] : [];
 }
 
 function tokenFile(dir: string): string {
@@ -53,7 +59,7 @@ function tokenFile(dir: string): string {
 }
 
 async function holdsSignIn(home: string): Promise<boolean> {
-  return lstat(tokenFile(geminiDir(home))).then(() => true, () => false);
+  return lstat(tokenFile(await geminiDir(home))).then(() => true, () => false);
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
@@ -110,6 +116,11 @@ interface GatewayAccount {
 }
 
 const gatewayPath = (home: string) => join(home, "zerosub-gateway.json");
+
+/** Whether `home` is a gateway account's: agy there signs in with the key it keeps, not Google. */
+export function isGatewayHome(home: string): boolean {
+  return existsSync(gatewayPath(home));
+}
 
 async function readGateway(home: string): Promise<GatewayAccount | undefined> {
   return await readJson(gatewayPath(home)) as GatewayAccount | undefined;
@@ -251,9 +262,9 @@ export class AntigravityAdapter implements FamilyAdapter {
    * passes (`agy acp`). Its sessions' `HOME` stays the user's, for the tools they run.
    */
   async launchWrap(home: string): Promise<LaunchWrap> {
-    if (process.platform === "win32") return [await windowsLauncher(), geminiDir(home)];
+    if (process.platform === "win32") return [await windowsLauncher(), await geminiDir(home)];
     if (!isolates()) throw new Error(unsupported);
-    return ["/bin/sh", "-c", 'dir=$1; shift; cli=$1; shift; exec "$cli" --gemini_dir="$dir" "$@"', "zerosub-agy", geminiDir(home)];
+    return ["/bin/sh", "-c", 'dir=$1; shift; cli=$1; shift; exec "$cli" --gemini_dir="$dir" "$@"', "zerosub-agy", await geminiDir(home)];
   }
 
   async api(home: string | null): Promise<ApiSummary | null> {
@@ -312,8 +323,8 @@ export class AntigravityAdapter implements FamilyAdapter {
   async identity(home: string | null): Promise<Identity> {
     const command = await antigravityBinary();
     const env = spawnEnv(await this.env(home), this.family);
-    const dir = geminiDir(home);
-    const result = await run(command, [...geminiDirArgs(home), "models"], { env, timeoutMs: 20_000 });
+    const dir = await geminiDir(home);
+    const result = await run(command, [...await geminiDirArgs(home), "models"], { env, timeoutMs: 20_000 });
     if (result.code !== 0 || result.timedOut) {
       // agy prints the same sign-in prompt when it can't renew a stored token offline as when Google
       // refuses it, so with one stored the prompt counts only while Google's token service answers.
@@ -336,7 +347,7 @@ export class AntigravityAdapter implements FamilyAdapter {
       return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "Sign in to this Antigravity account to read its usage." };
     }
     const command = await antigravityBinary();
-    const result = await run(command, [...geminiDirArgs(home), "-p", "/usage", "--output-format", "json"], {
+    const result = await run(command, [...await geminiDirArgs(home), "-p", "/usage", "--output-format", "json"], {
       env: spawnEnv(await this.env(home), this.family), timeoutMs: 20_000,
     });
     const windows = result.code === 0 ? parseAntigravityUsage(result.stdout) : [];
@@ -348,11 +359,12 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async login(home: string | null): Promise<LoginHandle> {
     const command = await antigravityBinary();
-    return new AntigravityLogin(command, spawnEnv(await this.env(home), this.family), geminiDirArgs(home));
+    return new AntigravityLogin(command, spawnEnv(await this.env(home), this.family), await geminiDirArgs(home));
   }
 
-  // Removing a managed home deletes its file-backed login with it.
-  async logout(): Promise<void> {}
+  async logout(home: string): Promise<void> {
+    await rm(tokenFile(await geminiDir(home)), { force: true });
+  }
 
   async redeemReset(): Promise<RedeemReply> {
     return { outcome: "none", message: "Antigravity has no banked resets in ZeroSub.", left: null };

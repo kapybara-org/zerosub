@@ -27,6 +27,7 @@ import {
   setAccountEnabled,
   forkAgent,
   importAccount,
+  importAntigravityAccount,
   importPiAccount,
   setAccountProxy,
   setAccountSessionsShared,
@@ -167,6 +168,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(importAccount, async ({ path }) => ({ accountId: await service.importAccount(path) }));
   server.handle(setPiHomesDir, async ({ dir }) => ({ ok: true as const, ...(await service.setPiHomesDir(dir)) }));
   server.handle(importPiAccount, async ({ path }) => ({ accountId: await service.importPiAccount(path) }));
+  server.handle(importAntigravityAccount, async ({ path }) => ({ accountId: await service.importAntigravityAccount(path) }));
 
   return async () => {
     stopSettings();
