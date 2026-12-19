@@ -1,5 +1,5 @@
 import type { ReactElement, ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountView, StateView } from "../shared/model";
 import { DEFAULT_CONTINUE_PROMPT, preferences, type Preferences } from "../shared/preferences";
 import { setCodexFastUntil } from "../shared/rpc";
@@ -44,12 +44,13 @@ const paseo = vi.hoisted(() => ({
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useState: hooks.useState,
+  useRef: (initial: unknown) => hooks.useState({ current: initial })[0],
   useCallback: (callback: unknown) => callback,
   useMemo: (make: () => unknown) => make(),
   useEffect: () => undefined,
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
 }));
-vi.mock("react-native", () => ({ ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator" }));
+vi.mock("react-native", () => ({ Modal: "Overlay", Platform: { OS: "ios" }, useWindowDimensions: () => ({ width: 375, height: 800 }), ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [{ serverId: "host", status: "online" }], useSettings: () => paseo.settings }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: "SettingsAction",
@@ -100,15 +101,13 @@ function find(tree: ReactNode, match: (element: Element) => boolean): Element {
   return found;
 }
 
-/** A card's button; one a wide card keeps under "…" is found once "…" is opened. */
 function cardButton(render: () => ReactNode, label: string): Element | undefined {
-  const look = () => [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === label);
-  const shown = look();
-  if (shown) return shown;
-  const more = [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === "More actions");
-  if (!more) return undefined;
-  (more.props.onPress as () => void)();
-  return look();
+  const tree = [...elements(render())];
+  if (!tree.some((element) => element.type === "ModalContent" && element.props.contentContainerStyle)) {
+    const trigger = tree.find((element) => element.type === "IconButton" && element.props.icon === "Ellipsis");
+    (trigger!.props.onPress as () => void)();
+  }
+  return [...elements(render())].find((element) => element.type === "Pressable" && element.props.accessibilityLabel === label);
 }
 
 function textOf(node: ReactNode): string {
@@ -125,6 +124,7 @@ const theme = { colors: new Proxy({}, { get: () => "#000" }) };
 beforeEach(() => {
   paseo.toast = { show: vi.fn(), error: vi.fn() };
 });
+afterEach(() => vi.useRealTimers());
 
 describe("the preferences screen", () => {
   function setUp(continuePrompt: string) {
@@ -363,7 +363,7 @@ describe("the accounts screen", () => {
     function open(proxy: string | null, overrides: Partial<AccountView> = {}) {
       const { card } = setUp({ accounts: [account("work", { isDefault: true }), account("home", { proxy, proxyEditable: true, ...overrides })] });
       const render = card("home");
-      (cardButton(render, "Proxy")!.props.onPress as () => void)();
+      (cardButton(render, "Proxy settings")!.props.onPress as () => void)();
       const modal = find(render(), (element) => typeof element.type === "function" && element.type.name === "ProxyModal");
       const draw = mount(modal.type as (props: unknown) => ReactNode, modal.props);
       const input = (tree: Element) => find(tree, named("TextInput"));
@@ -600,30 +600,108 @@ describe("the accounts screen", () => {
 
   it("refreshes one Claude subscription account's usage from its card", () => {
     const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("home"), account("metered", { auth: "api" })] });
-    const button = (render: () => Element) =>
-      [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === "Refresh usage");
+    const button = (render: () => Element) => cardButton(render, "Refresh usage");
     (button(card("home"))!.props.onPress as () => void)();
     expect(store.refresh).toHaveBeenCalledWith({ refreshUsage: true, accountId: "home" });
     // An API account has no usage to read.
     expect(button(card("metered"))).toBeUndefined();
   });
 
-  it("keeps a few of a wide card's buttons beside the name, and opens the rest from \"…\" under it", () => {
-    const { card } = setUp({
-      accounts: [account("work", { isDefault: true }), account("home", { status: "limited", proxyEditable: true })],
-    });
+  it("previews a cross-row drag, cancels cleanly and saves only on release", async () => {
+    vi.useFakeTimers();
+    const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c"), account("api", { auth: "api" })] });
+    const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
+    const render = mount(section.type as (props: unknown) => ReactNode, section.props);
+    const cards = () => [...elements(render())].filter((entry) => entry.props.account);
+    const layout = [...elements(render())].filter((entry) => entry.props.onLayout);
+    layout.forEach((entry, i) => (entry.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { x: (i % 2) * 200, y: Math.floor(i / 2) * 150, width: 200, height: 150 } },
+    }));
+    expect(cards()[3]?.props.dragHandle).toBeUndefined();
+    const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => void>;
+    const drag = () => {
+      handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 165 } });
+      // On a touch screen the finger rests on the header first.
+      vi.advanceTimersByTime(300);
+      handle.onResponderMove!({ nativeEvent: { pageX: 220, pageY: 15 } });
+    };
+    drag();
+    expect(cards().map((entry) => entry.props.displayPriority)).toEqual([1, 3, 2, undefined]);
+    handle.onResponderTerminate!();
+    expect(store.rpc).not.toHaveBeenCalled();
+    drag();
+    handle.onResponderRelease!();
+    expect(store.rpc).toHaveBeenCalledTimes(1);
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ orderedIds: ["a", "c", "b"] }));
+    await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
+  });
+
+  it("leaves a swipe or a tap on a card's header to the scroll view on a touch screen", () => {
+    vi.useFakeTimers();
+    const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c")] });
+    const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
+    const render = mount(section.type as (props: unknown) => ReactNode, section.props);
+    const cards = () => [...elements(render())].filter((entry) => entry.props.account);
+    [...elements(render())].filter((entry) => entry.props.onLayout).forEach((entry, i) => (entry.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { x: 0, y: i * 150, width: 400, height: 150 } },
+    }));
+    const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => unknown>;
+    const scrolls = () => find(surface(), named("ScrollView")).props.scrollEnabled;
+    const press = () => handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 320 } });
+    // A swipe up from the header: the scroll view may take the touch, and the card stays put.
+    press();
+    expect(scrolls()).toBe(true);
+    expect(handle.onResponderTerminationRequest!()).toBe(true);
+    handle.onResponderMove!({ nativeEvent: { pageX: 20, pageY: 20 } });
+    vi.advanceTimersByTime(1000);
+    handle.onResponderRelease!();
+    expect(scrolls()).toBe(true);
+    expect(cards().map((entry) => entry.props.displayPriority)).toEqual([undefined, undefined, undefined]);
+    // A tap doesn't pick it up either.
+    press();
+    vi.advanceTimersByTime(100);
+    handle.onResponderRelease!();
+    vi.advanceTimersByTime(1000);
+    expect(scrolls()).toBe(true);
+    // Once the finger has rested, it's a drag: the page holds still and keeps the touch.
+    press();
+    vi.advanceTimersByTime(300);
+    expect(scrolls()).toBe(false);
+    expect(handle.onResponderTerminationRequest!()).toBe(false);
+    handle.onResponderTerminate!();
+    expect(scrolls()).toBe(true);
+    expect(store.rpc).not.toHaveBeenCalled();
+  });
+
+  it("opens one labeled menu with leading icons and closes it before showing a dialog", () => {
+    const { card } = setUp({ accounts: [account("home", { proxyEditable: true })] });
     const render = card("home");
-    const labels = (tree: Element) => [...elements(tree)].filter((element) => element.type === "IconButton").map((element) => element.props.label);
-    const closed = labels(render());
-    expect(closed).toContain("More actions");
-    expect(closed).not.toContain("Remove");
-    expect(closed).toHaveLength(4);
-    (find(render(), named("IconButton", "More actions")).props.onPress as () => void)();
-    const opened = labels(render());
-    expect(opened).toContain("Fewer actions");
-    expect(opened).toEqual(expect.arrayContaining(["Proxy", "Rename", "Remove"]));
-    (find(render(), named("IconButton", "Fewer actions")).props.onPress as () => void)();
-    expect(labels(render())).toEqual(closed);
+    const triggers = [...elements(render())].filter((element) => element.type === "IconButton");
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]?.props).toMatchObject({ icon: "Ellipsis", label: "Account actions for home" });
+    expect(textOf(render())).not.toContain("Proxy settings");
+    const proxy = cardButton(render, "Proxy settings")!;
+    expect(textOf(proxy)).toBe("Proxy settings");
+    expect([...elements(proxy.props.children)][0]?.props.name).toBe("Globe");
+    (proxy.props.onPress as () => void)();
+    expect(textOf(render())).not.toContain("Rename account");
+  });
+
+  it("shows the current order, goes back without a write, and sets or clears a number directly", async () => {
+    const { card, store } = setUp({ accounts: [account("home", { priority: 2 }), account("work"), account("team")] });
+    const render = card("home");
+    const press = (label: string) => (cardButton(render, label)!.props.onPress as () => void)();
+    press("Set order");
+    expect(cardButton(render, "Order 2")!.props.accessibilityState).toEqual({ checked: true });
+    press("Account actions");
+    expect(store.rpc).not.toHaveBeenCalled();
+    press("Set order");
+    press("Order 1");
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "home", priority: 1 });
+    await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
+    press("Set order");
+    press("No priority");
+    expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", priority: null });
   });
 
   it("shares an added Claude account's sessions from its card, or gives it its own again, once confirmed", async () => {
@@ -635,7 +713,7 @@ describe("the accounts screen", () => {
     const confirm = (render: () => Element, label: string) => find(render(), (element) => element.type === "Button" && element.props.label === label);
     const home = card("home");
     // The card's button only asks.
-    (button(home, "Use the default sessions folder")!.props.onPress as () => void)();
+    (button(home, "Share sessions with CLI")!.props.onPress as () => void)();
     expect(store.rpc).not.toHaveBeenCalled();
     await (confirm(home, "Use the default folder").props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", shared: true });
@@ -644,7 +722,7 @@ describe("the accounts screen", () => {
     await (confirm(shared, "Use its own folder").props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "shared", shared: false });
     // Where the server doesn't offer it (the CLI login, another provider, an older server), there's none.
-    expect(button(card("work"), "Use the default sessions folder")).toBeUndefined();
+    expect(button(card("work"), "Share sessions with CLI")).toBeUndefined();
   });
 
   it("asks whether to sign out an account whose folder stays, off each time the dialog opens", async () => {
@@ -653,14 +731,14 @@ describe("the accounts screen", () => {
     const signOutSwitch = (render: () => Element) => [...elements(render())].find((element) => element.type === "SettingsSwitch" && element.props.label === "Also sign it out");
     const removeButton = (render: () => Element) => find(render(), (element) => element.type === "Button" && element.props.label === "Remove");
     const render = card("home");
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(signOutSwitch(render)!.props.value).toBe(false);
     (signOutSwitch(render)!.props.onValueChange as (value: boolean) => void)(true);
     expect(removeButton(render).props.tooltip).toContain("sign it out");
     await (removeButton(render).props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", signOut: true });
     // Opened again, it starts off.
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(signOutSwitch(render)!.props.value).toBe(false);
     // A folder ZeroSub deletes is always signed out: nothing to ask.
     const own = card("own");
@@ -682,7 +760,7 @@ describe("the accounts screen", () => {
     const dialog = () => find(render(), (element) => element.props.title === "Remove chatgpt?");
     // Selectable, so an agent's ID can be copied.
     const said = () => [...elements(dialog())].find((element) => element.type === "Text" && element.props.selectable === true);
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(said()).toBeUndefined();
     (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
     expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "chatgpt" });
@@ -693,7 +771,7 @@ describe("the accounts screen", () => {
     // Closed and opened again, it starts without it.
     (find(dialog(), named("Button", "Cancel")).props.onPress as () => void)();
     expect(dialog().props.open).toBe(false);
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(dialog().props.open).toBe(true);
     expect(said()).toBeUndefined();
     // Once nothing holds the account, removing it closes the dialog as before.
