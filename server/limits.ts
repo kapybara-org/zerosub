@@ -84,7 +84,7 @@ export function turnRows(entries: ReadonlyArray<{ item: AgentTimelineItem; turnI
  * failed before it started has only its failure: Paseo never recorded its message, so the timeline
  * still ends with the previous turn.
  */
-function notices(event: TurnEvent, includeFinalReplies: boolean): string[] {
+function notices(event: TurnEvent, includeFinalReplies: boolean, max = MAX_NOTICE): string[] {
   const found: string[] = [];
   if (event.outcome.kind === "failed") found.push(event.outcome.error.message);
   const timeline = event.turnId === null ? [] : event.timeline;
@@ -101,7 +101,7 @@ function notices(event: TurnEvent, includeFinalReplies: boolean): string[] {
       replies += 1;
     }
   }
-  return found.map(clean).filter((text) => text.length > 0 && text.length <= MAX_NOTICE);
+  return found.map(clean).filter((text) => text.length > 0 && text.length <= max);
 }
 
 function firstLine(text: string): string {
@@ -202,6 +202,27 @@ export function detectAzureLimit(event: TurnEvent, now: Date = new Date()): Limi
 export function detectAzureSignOut(event: TurnEvent): string | null {
   if (event.outcome.kind !== "failed") return null;
   for (const text of notices(event, false)) if (AZURE_REFUSED.test(text) && !AZURE_RATE_LIMIT.test(text)) return firstLine(text);
+  return null;
+}
+
+// --------------------------------------------------------------------------- OpenAI API key (an added ChatGPT account)
+
+/**
+ * OpenAI refusing the key, in its own words ("Incorrect API key provided: sk-…") or code
+ * (`invalid_api_key`). Nothing broader: unlike an Azure key, this one isn't asked about again before
+ * the account is taken for signed out (see `confirmSignedOut`), and a bare 401 can be an MCP server's.
+ */
+const OPENAI_KEY_REFUSED = /invalid_api_key|incorrect api key provided/i;
+/** Codex quotes the refused key (masked, at its full length) before the URL and request ID: longer than `MAX_NOTICE`. */
+const OPENAI_KEY_NOTICE_MAX = 2_000;
+
+/**
+ * A failed turn on an added OpenAI API-key account whose key OpenAI refused. Its quota and rate
+ * limits read as an Azure account's (see `detectAzureLimit`): Codex words them the same.
+ */
+export function detectOpenAiKeyRefusal(event: TurnEvent): string | null {
+  if (event.outcome.kind !== "failed") return null;
+  for (const text of notices(event, false, OPENAI_KEY_NOTICE_MAX)) if (OPENAI_KEY_REFUSED.test(text)) return firstLine(text);
   return null;
 }
 

@@ -6,7 +6,7 @@ import { type ViewProps, type ViewStyle, Modal as Overlay, Platform, Pressable, 
 import { useCardDrag, type CardScroll } from "./card-drag";
 import { inOrder } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
-import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, staleNotice, usageSummary } from "../shared/format";
+import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, paidStandIn, staleNotice, usageSummary } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, shownFamilies, type AccountView, type Family, type StateView } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import {
@@ -32,7 +32,7 @@ import { PaceSection } from "./pace";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
 import { Badge, Button, Card, IconButton, UsageBar, useText } from "./ui";
-import { cardActions, claudeCardDetails, offersSignOut, removeText, type CardActionKey } from "./card-actions";
+import { cardActions, claudeCardDetails, offersSignOut, openAiCardDetails, removeText, type CardActionKey } from "./card-actions";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -407,7 +407,7 @@ function AccountCard({
   const [editingBedrock, setEditingBedrock] = useState(false);
   const details = bedrock
     ? [bedrockCardDetails(account), claudeCardDetails(account)].filter(Boolean).join(" · ")
-    : (piCardDetails(account) ?? claudeCardDetails(account) ?? azureCardDetails(account));
+    : (piCardDetails(account) ?? claudeCardDetails(account) ?? azureCardDetails(account) ?? openAiCardDetails(account));
   const [confirmRemove, setConfirmRemove] = useState(false);
   // Why the server refused to remove it, shown in the Remove dialog; cleared each time it opens.
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -870,7 +870,9 @@ function AccountCard({
         ) : api ? (
           <Text style={text.small}>
             {[
-              "Billed per use · used only as the default or when picked for an agent",
+              paidFallback && paidStandIn(account)
+                ? "Billed per use · used by itself only when every subscription account is out, or as the default or when picked for an agent"
+                : "Billed per use · used only as the default or when picked for an agent",
               account.api?.disableNonessentialTraffic
                 ? "nonessential traffic off"
                 : [account.api?.disableTelemetry ? "telemetry off" : null, account.api?.disableErrorReporting ? "error reporting off" : null].filter(Boolean).join(", ") || null,
@@ -1030,7 +1032,7 @@ function AccountCard({
         <RenameModal theme={theme} account={account} store={store} onClose={() => setRenaming(false)} />
       ) : null}
       {editingApi ? (
-        account.family === "claude" || account.family === "antigravity" ? (
+        account.family === "claude" || account.family === "antigravity" || account.family === "codex" ? (
           <ApiAccountModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
         ) : (
           <ApiKeyModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />

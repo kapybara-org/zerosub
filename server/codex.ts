@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { CODEX_API_KEY_PLAN, type Credits, type LoginMethod, type ResetOffer, type Usage, type UsageWindow } from "../shared/model";
+import { join } from "node:path";
+import { CODEX_API_KEY_PLAN, type ApiSummary, type Credits, type LoginMethod, type ResetOffer, type Usage, type UsageWindow } from "../shared/model";
 import {
   ProgressEmitter,
   spawnEnv,
@@ -12,7 +13,8 @@ import {
 } from "./adapter";
 import { providerCommand } from "./binaries";
 import { AZURE_KEY_ENV, azureIdentity, isAzureHome, readAzureAccount, syncAzureConfig } from "./azure";
-import { codexSqliteHome, prepareCodexHome } from "./homes";
+import { codexSqliteHome, KEY_HINT_MIN_LENGTH, prepareCodexHome, type ApiConfig } from "./homes";
+import { readJson } from "./json-file";
 import { detectCodexLimit, detectCodexSignOut } from "./limits";
 import { run } from "./process";
 
@@ -367,6 +369,45 @@ export class CodexAdapter implements FamilyAdapter {
       await server.request("account/logout");
     } finally {
       server.close();
+    }
+  }
+
+  /** An OpenAI API-key account's key, reduced to a hint; null for a ChatGPT sign-in, an Azure account or the CLI login. */
+  async api(home: string | null): Promise<ApiSummary | null> {
+    if (!home || isAzureHome(home)) return null;
+    const auth = (await readJson(join(home, "auth.json")).catch(() => undefined)) as { auth_mode?: unknown; OPENAI_API_KEY?: unknown; tokens?: unknown } | null | undefined;
+    // A ChatGPT sign-in can keep a key too, one its login exchanged its tokens for: only Codex's
+    // API-key login counts. Codex before `auth_mode` took a key with tokens beside it for a ChatGPT sign-in.
+    if (!auth || (auth.auth_mode == null ? auth.tokens != null : auth.auth_mode !== "apikey")) return null;
+    const key = typeof auth.OPENAI_API_KEY === "string" ? auth.OPENAI_API_KEY.trim() : "";
+    if (!key) return null;
+    return { keyHint: key.length >= KEY_HINT_MIN_LENGTH ? key.slice(-4) : "", baseUrl: null };
+  }
+
+  /**
+   * Signs an added account's home in with an OpenAI API key through Codex's own login
+   * (`account/login/start`, type `apiKey`), which writes its `auth.json`. The key always goes to
+   * OpenAI's API: another endpoint is an Azure OpenAI account. `key: null` keeps the current one.
+   */
+  async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
+    if (!home) throw new Error("Your Codex CLI login's key isn't set here.");
+    if (isAzureHome(home)) throw new Error("Azure OpenAI accounts use an API key: change it from the account's card.");
+    if (config.baseUrl !== null) throw new Error("An OpenAI API key goes to OpenAI's API. For another endpoint, add an Azure OpenAI account.");
+    if (config.keyKind !== "api_key") throw new Error("OpenAI takes an API key, not an auth token.");
+    if (config.key === null) return;
+    // Linked up before Codex first starts there: a folder Codex makes in an empty home (its `skills`)
+    // would stay the home's own, and main's would never be linked in.
+    await prepareCodexHome(home, false, wanted);
+    if (wanted && !(await wanted())) throw new Error("That account no longer exists.");
+    this.snapshots.delete(home);
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
+    try {
+      await server.request("account/login/start", { type: "apiKey", apiKey: config.key });
+    } catch (error) {
+      throw new Error(friendlyCodexError(error instanceof Error ? error.message : String(error)));
+    } finally {
+      server.close();
+      this.snapshots.delete(home);
     }
   }
 

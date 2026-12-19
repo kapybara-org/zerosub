@@ -791,6 +791,25 @@ describe("the accounts screen", () => {
     expect(paseo.toast.error).not.toHaveBeenCalled();
     expect(paseo.toast.show).toHaveBeenCalledWith(expect.stringMatching(/^Still removing home/), expect.objectContaining({ variant: "info" }));
   });
+
+  it("opens an OpenAI API key's settings, and its Fix key, in the API account form, and a Pi key's in Pi's", () => {
+    const api = { keyKind: "api_key", keyHint: "2222", baseUrl: null, disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false } as const;
+    /** The form the card of an API account called `key` opens with `open`. */
+    const opened = (overrides: Partial<AccountView>, open: (render: () => Element) => void) => {
+      const { card } = setUp({ accounts: [account("work", { isDefault: true }), account("key", { auth: "api", api, ...overrides })] });
+      const render = card("key");
+      open(render);
+      const modal = [...elements(render())].find(
+        (element) => element.type === "ApiAccountModal" || (typeof element.type === "function" && element.type.name === "ApiKeyModal"),
+      );
+      return modal && (typeof modal.type === "function" ? modal.type.name : modal.type);
+    };
+    const settings = (render: () => Element) => (cardButton(render, "API settings")!.props.onPress as () => void)();
+    const fixKey = (render: () => Element) => (find(render(), named("Button", "Fix key")).props.onPress as () => void)();
+    expect(opened({ family: "codex" }, settings)).toBe("ApiAccountModal");
+    expect(opened({ family: "codex", status: "signed_out" }, fixKey)).toBe("ApiAccountModal");
+    expect(opened({ family: "pi" }, settings)).toBe("ApiKeyModal");
+  });
 });
 
 describe("an agent's account menu", () => {

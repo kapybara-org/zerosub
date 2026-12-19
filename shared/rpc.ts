@@ -87,14 +87,16 @@ const ApiFieldsSchema = TrafficSwitchesSchema.extend({
 });
 
 /**
- * Adds a Claude, Pi, or Antigravity account using an API credential and an optional proxy.
- * Antigravity requires a Gemini-compatible gateway base URL.
+ * Adds an account that uses an API key or token instead of a subscription: a Claude one, or a Pi one
+ * (an Anthropic API key Pi agents on it use), with an optional base URL and proxy; an Antigravity one,
+ * which requires a Gemini-compatible gateway base URL; or a ChatGPT one (an OpenAI API key, sent with
+ * `family: "codex"`, no base URL or proxy).
  */
 export const addApiAccount = defineRpc({
   name: "zerosub.accounts.api.add",
   input: ApiFieldsSchema.extend({
     /** Left out, it's a Claude one when `keyKind` is given and a Pi one otherwise. */
-    family: z.enum(["claude", "pi", "antigravity"]).optional(),
+    family: z.enum(["claude", "codex", "pi", "antigravity"]).optional(),
     label: z.string().trim().min(1).max(40),
     key: z.string().trim().min(1).max(4096),
     proxy: z.string().trim().max(2048).optional(),
