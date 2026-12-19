@@ -109,7 +109,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, offersModel, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -4867,6 +4867,7 @@ export class Service {
         pendingAccountId: pending,
         waiting: !pending ? null : this.movesWhen(state, agent, family, pending, accountId, canReopen, now),
         movable: this.adapters[family].portable || !agent.hasHistory,
+        withoutModel: accountsOf(state, family).filter((account) => !offersModel(account, agent.model ?? this.agentModels.get(agent.id))).map((account) => account.id),
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
@@ -5404,6 +5405,10 @@ export class Service {
       );
     }
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
+    // Routing passes over an account whose plan lacks the agent's model: the agent couldn't reopen there.
+    if (!offersModel(target, await this.modelOf(paseo, agentId))) {
+      throw new Error(`${target.label}'s plan doesn't offer this agent's model. Pick another account, or another model first.`);
+    }
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
     // limit couldn't follow: refused rather than ignored.
     if (allowLimited && !adapter.portable) throw new Error(`${FAMILY_LABEL[family]} agents can't be kept on an account past its limit.`);
@@ -7452,6 +7457,7 @@ function applyIdentityFields(account: StoredAccount, identity: Identity, state: 
   account.plan = identity.plan ?? account.plan;
   account.organization = identity.organization ?? account.organization;
   if (!vaguer) account.identity = account.family === "antigravity" ? identity.identity : identity.identity ?? account.identity;
+  if (account.family === "antigravity") account.models = identity.models;
   // An identity without an email (Pi's) has nothing better to call an account that has a name.
   if ((account.autoLabel && (identity.email || !account.label)) || !account.label) {
     account.label = suggestLabel(account, state);

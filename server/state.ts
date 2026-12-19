@@ -49,6 +49,11 @@ export const StoredAccountSchema = z.object({
    * agents on that model off the account; the account itself stays usable for every other model.
    */
   modelLimits: z.record(z.string(), z.object({ until: z.string(), at: z.string(), source: z.enum(["turn", "reading"]) })).default({}),
+  /**
+   * The models an Antigravity account's plan offers, by the ID Paseo picks them by (`gemini-4-neon`),
+   * as its sign-in check last listed them. Absent, it's taken to offer every model.
+   */
+  models: z.array(z.string()).optional(),
   quotaCeilings: z.record(z.string(), z.number().int().min(1).max(99)).optional(),
   /**
    * The user's order for this account among its family's: when routing picks an account by itself, one

@@ -98,8 +98,13 @@ export function keepsPastLimit(account: StoredAccount, binding: Binding | undefi
     !quotaCeilingHit(account, usage, now, model ?? null);
 }
 
+/** Whether the account's plan offers `model` (see `StoredAccount.models`); any model, when unknown. */
+export function offersModel(account: StoredAccount, model: string | null | undefined): boolean {
+  return !model || model.toLowerCase() === "default" || !account.models || account.models.includes(model);
+}
+
 export function isUsable(account: StoredAccount, now: number, model?: string | null, usage?: Usage | null): boolean {
-  return account.signedIn && !account.disabled && !isLimitedFor(account, now, model, usage);
+  return account.signedIn && !account.disabled && offersModel(account, model) && !isLimitedFor(account, now, model, usage);
 }
 
 /**

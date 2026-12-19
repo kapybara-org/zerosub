@@ -223,6 +223,17 @@ async function windowsLauncher(): Promise<string> {
   return path;
 }
 
+/**
+ * The models `agy models` lists (`<id>\t<name>` a line), by the ID Paseo picks them by: without the
+ * thinking level agy appends, which Paseo sets apart. Undefined when it lists none in that form.
+ */
+function antigravityModels(output: string): string[] | undefined {
+  const ids = stripAnsi(output).split(/\r?\n/)
+    .flatMap((line) => /^\s*([\w.-]+)\t/.exec(line)?.[1] ?? [])
+    .map((id) => id.replace(/-(?:low|medium|high|xhigh)$/, ""));
+  return ids.length > 0 ? [...new Set(ids)] : undefined;
+}
+
 export function parseAntigravityUsage(output: string): UsageWindow[] {
   let body: unknown;
   try {
@@ -354,7 +365,9 @@ export class AntigravityAdapter implements FamilyAdapter {
       }
     }
     const email = result.code === 0 ? await signedInAntigravityEmail(env, dir).catch(() => null) : null;
-    return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}` };
+    // A gateway's models are its own, named as it likes: only a Google plan's are kept.
+    const models = result.code === 0 && !env.AGY_LLM_GATEWAY_URL ? antigravityModels(result.stdout) : undefined;
+    return { signedIn: result.code === 0, email, plan: null, organization: null, identity: email && `antigravity|${email}`, models };
   }
 
   async usage(home: string | null): Promise<UsageRead> {

@@ -518,6 +518,11 @@ export const AgentRouteSchema = z.object({
    */
   movable: z.boolean(),
   /**
+   * The accounts whose plan doesn't offer the agent's model: it can't reopen there. Absent from
+   * servers that don't know which models a plan offers.
+   */
+  withoutModel: z.array(z.string()).optional(),
+  /**
    * The agent is pinned to `accountId` with `allowLimited` (see `zerosub.agents.account`), so a
    * provider limit there doesn't move it. Absent from servers that don't support the option.
    */

@@ -21,6 +21,8 @@ export interface Identity {
   organization: string | null;
   /** Key for spotting the same account twice (org + email, or ChatGPT workspace + member email). */
   identity: string | null;
+  /** The models its plan offers (see `StoredAccount.models`), where the CLI lists them. */
+  models?: string[];
 }
 
 /**

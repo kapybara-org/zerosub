@@ -45,6 +45,33 @@ function usage(percent: number): Usage {
   };
 }
 
+describe("Antigravity accounts whose plans offer different models", () => {
+  const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, models: ["gemini-4-neon", "gemini-helium"] });
+  const pro = account({ id: "pro", family: "antigravity", models: ["gemini-4-neon", "gemini-helium"], limitedUntil: new Date(NOW + 60_000).toISOString(), limitKind: "window" });
+  const free = account({ id: "free", family: "antigravity", models: ["gemini-helium"], priority: 1 });
+  const state = stateWith([cli, pro, free], {
+    defaults: { ...emptyState().defaults, antigravity: cli.id },
+    bindings: { agent: { accountId: pro.id, source: "user", at: new Date(NOW).toISOString() } },
+  });
+  const input = {
+    agentId: "agent", family: "antigravity" as const, reason: "refresh" as const, now: NOW, autoSwitch: true,
+    balanceNewAgents: true, portable: true, usageOf: () => null,
+  };
+
+  it("moves an agent off a limit only to an account that offers its model", () => {
+    expect(chooseAccount(state, { ...input, model: "gemini-4-neon" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...input, model: "gemini-helium" })?.account.id).toBe(free.id);
+  });
+
+  it("opens a new agent only where its model is offered, and anywhere before the plans are known", () => {
+    const fresh = { ...input, agentId: "new", reason: "create" as const };
+    expect(chooseAccount(state, { ...fresh, model: "gemini-4-neon" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...fresh, model: "gemini-helium" })?.account.id).toBe(free.id);
+    const unknown = stateWith([cli, pro, { ...free, models: undefined }], { defaults: state.defaults });
+    expect(chooseAccount(unknown, { ...fresh, model: "gemini-4-neon" })?.account.id).toBe(free.id);
+  });
+});
+
 describe("Antigravity with a missing or signed-out CLI login", () => {
   const gateway = account({ id: "antigravity-gateway", family: "antigravity", auth: "api" });
   const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, signedIn: false });

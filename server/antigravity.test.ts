@@ -361,6 +361,90 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("keeps the models an account's plan offers, by the ID Paseo picks them by", async () => {
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    const listed = (stdout: string) => vi.mocked(run).mockResolvedValue({ code: 0, stdout, stderr: "", timedOut: false });
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-models-"));
+    const adapter = new AntigravityAdapter();
+    try {
+      listed([
+        "Fetching available models...",
+        "gemini-4-neon-high\tGemini Neon (High)",
+        "gemini-4-neon-low\tGemini Neon (Low)",
+        "gemini-pro-orchestrator-neon\tGemini Pro Orchestrator Neon",
+        "claude-opus-5-5-xhigh\tClaude Opus 5.5 (XHigh)",
+        "",
+      ].join("\n"));
+      expect((await adapter.identity(home)).models).toEqual(["gemini-4-neon", "gemini-pro-orchestrator-neon", "claude-opus-5-5"]);
+      listed("gemini-helium-low\tGemini Helium (Low)\n");
+      expect((await adapter.identity(home)).models).toEqual(["gemini-helium"]);
+      // A list in a form ZeroSub doesn't know limits nothing.
+      listed("No models available.\n");
+      expect((await adapter.identity(home)).models).toBeUndefined();
+      // A gateway serves models of its own, named as it likes.
+      await adapter.setApi(home, {
+        keyKind: "api_key", key: "gateway-test-key", baseUrl: "https://gateway.example.test",
+        disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false,
+      });
+      listed("gateway-model-high\tGateway model\n");
+      expect((await adapter.identity(home)).models).toBeUndefined();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("keeps an agent off an account whose plan lacks its model, in its menu and when picked there", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-plan-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    const store = new StateStore();
+    const plan = (id: string) => StoredAccountSchema.parse({
+      id, family: "antigravity", kind: "managed", auth: "subscription", label: id, home: join(homesDir(), id),
+      signedIn: true, createdAt: new Date().toISOString(),
+    });
+    await store.update((draft) => {
+      draft.accounts.push(plan("antigravity-pro"), plan("antigravity-free"));
+      draft.defaults.antigravity = "antigravity-pro";
+    });
+    // Each plan's models, as its sign-in check (`agy models`) lists them.
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockImplementation(async (_command, args) => ({
+      code: 0, stderr: "", timedOut: false,
+      stdout: args.some((arg) => arg.includes("antigravity-free"))
+        ? "gemini-helium-high\tGemini Helium (High)\n"
+        : "gemini-4-neon-high\tGemini Neon (High)\ngemini-helium-high\tGemini Helium (High)\n",
+    }));
+    const service = new Service({
+      claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: new AntigravityAdapter(),
+    }, store);
+    const at = new Date().toISOString();
+    const agent = { id: "agent-1", provider: "antigravity", status: "idle", model: "gemini-4-neon", lastUserMessageAt: at, updatedAt: at, labels: {} };
+    const paseo = {
+      config: { get: async () => ({ config: { agents: { providers: {} } } }) },
+      agents: {
+        list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({ get: async () => agent, refresh: async () => ({ agent }) }),
+      },
+      providers: { snapshot: async () => ({ entries: [{ provider: "antigravity", status: "ready", launchWrap: true }] }) },
+    } as never;
+    try {
+      // Before any check, every account is offered.
+      const routeIn = async (refresh: boolean) => (await service.view(paseo, refresh)).agents.find((entry) => entry.agentId === agent.id);
+      expect(await routeIn(false)).toMatchObject({ accountId: "antigravity-pro", movable: true, withoutModel: [] });
+      expect(await routeIn(true)).toMatchObject({ accountId: "antigravity-pro", movable: true, withoutModel: ["antigravity-free"] });
+      await expect(service.setAgentAccount(paseo, agent.id, "antigravity-free")).rejects.toThrow("antigravity-free's plan doesn't offer this agent's model");
+      await store.update((draft) => {
+        draft.defaults.antigravity = "antigravity-free";
+      });
+      await expect(service.setAgentAccount(paseo, agent.id, null)).rejects.toThrow("antigravity-free's plan doesn't offer this agent's model");
+      expect((await store.read()).bindings[agent.id]).toBeUndefined();
+    } finally {
+      await service.stop();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("launches a gateway account with its own credentials and proxy", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-gateway-"));
     const adapter = new AntigravityAdapter();
