@@ -575,6 +575,35 @@ export const LoginViewSchema = z.object({
 });
 export type LoginView = z.infer<typeof LoginViewSchema>;
 
+/** Where a rule pins accounts for new agents: a Paseo project, one workspace, or the projects under a folder. */
+export const RuleScopeSchema = z.enum(["project", "workspace", "folder"]);
+export type RuleScope = z.infer<typeof RuleScopeSchema>;
+
+/**
+ * Accounts pinned to one place: per provider family, the account a new agent there starts on.
+ * Families are plain keys, so a family a later version adds is kept as it is by this one.
+ */
+export const AccountRuleSchema = z.object({
+  accounts: z.record(z.string(), z.string()).default({}),
+  /** What the app called the place when the rule was set (a project's or workspace's name), or a folder as shown. Display only. */
+  label: z.string().optional(),
+  /** A workspace's project, so the workspace can be listed under it. */
+  projectId: z.string().optional(),
+});
+export type AccountRule = z.infer<typeof AccountRuleSchema>;
+
+/**
+ * The rules, by place: Paseo project IDs, workspace IDs, and folders (full paths on the daemon's
+ * machine). For a new agent, the workspace's own rule comes first, then its project's, then the
+ * deepest folder holding the project's root (see `ruleFor` in shared/rules.ts).
+ */
+export const AccountRulesSchema = z.object({
+  projects: z.record(z.string(), AccountRuleSchema).default({}),
+  workspaces: z.record(z.string(), AccountRuleSchema).default({}),
+  folders: z.record(z.string(), AccountRuleSchema).default({}),
+});
+export type AccountRules = z.infer<typeof AccountRulesSchema>;
+
 /**
  * Agent metadata (Paseo 0.16 and later) naming the account a new agent starts on. The account
  * control in a composer that has no agent yet sets it, and anything else that creates an agent can
@@ -647,6 +676,11 @@ export const StateViewSchema = z.object({
   paidApiFallback: z.boolean().optional(),
   /** "Keep going after a switch": the follow-up goes out after a switch or a banked reset. */
   autoContinue: z.boolean().default(true),
+  /**
+   * Accounts pinned to Paseo projects, workspaces and folders for new agents (`zerosub.rules.set`).
+   * A folder's `label` is its path as shown (under `~`). Missing from servers without rules.
+   */
+  rules: AccountRulesSchema.optional(),
   warnings: z.array(z.string()),
 });
 export type StateView = z.infer<typeof StateViewSchema>;

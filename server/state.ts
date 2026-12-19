@@ -1,7 +1,7 @@
 import { chmod, copyFile, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { AccountKindSchema, ApiProviderSchema, AuthKindSchema, FamilySchema, type Family } from "../shared/model";
+import { AccountKindSchema, AccountRuleSchema, AccountRulesSchema, ApiProviderSchema, AuthKindSchema, FamilySchema, type AccountRules, type Family } from "../shared/model";
 import { Mutex, readJson, readText, writeJsonAtomic } from "./json-file";
 import { statePath } from "./paths";
 
@@ -274,8 +274,18 @@ export const StoredStateSchema = z.object({
   claudeHomes: HomesSchema.default({ dir: null, from: [] }),
   /** Homes being moved, by account (see `Service.placeHomes`). */
   moves: z.record(z.string(), MoveSchema).default({}),
+  /**
+   * Accounts pinned to Paseo projects, workspaces and folders, which new agents there start on (see
+   * `setAccountRules`). A version before them drops them when it next writes the registry.
+   */
+  // A function, not a value: Zod copies a default only one level deep, so its lists would be shared.
+  rules: AccountRulesSchema.default(noRules),
 });
 export type StoredState = z.infer<typeof StoredStateSchema>;
+
+export function noRules(): AccountRules {
+  return { projects: {}, workspaces: {}, folders: {} };
+}
 
 export const MAIN_ACCOUNT_ID: Record<Family, string> = { claude: "claude-main", codex: "codex-main", pi: "pi-main", grok: "grok-main", cursor: "cursor-main", antigravity: "antigravity-main" };
 
@@ -325,9 +335,25 @@ export function salvageState(raw: unknown): { state: StoredState; dropped: boole
       piHomes: keep(HomesSchema, source.piHomes ?? {}) ?? { dir: null, from: [] },
       claudeHomes: keep(HomesSchema, source.claudeHomes ?? {}) ?? { dir: null, from: [] },
       moves: records(MoveSchema, source.moves),
+      rules: salvageRules(source.rules, keep),
     },
     dropped: true,
   };
+}
+
+/** Each rule that still validates, by place, as `salvageState` keeps records. */
+function salvageRules(raw: unknown, keep: <T>(schema: z.ZodType<T>, value: unknown) => T | undefined): AccountRules {
+  const rules = noRules();
+  if (!isRecord(raw)) return rules;
+  for (const list of ["projects", "workspaces", "folders"] as const) {
+    const entries = raw[list];
+    if (!isRecord(entries)) continue;
+    for (const [key, entry] of Object.entries(entries)) {
+      const parsed = keep(AccountRuleSchema, entry);
+      if (parsed !== undefined) rules[list][key] = parsed;
+    }
+  }
+  return rules;
 }
 
 /**

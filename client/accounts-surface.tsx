@@ -29,6 +29,7 @@ import { ComposerPillRows } from "./composer-settings";
 import { ForkDestinationRows, OpenCodeForkRows } from "./fork-settings";
 import { AddPiAccountModal, ApiKeyModal, HomesHint, PiSectionNotes, ProxyModal, ShellHint, piCardDetails } from "./pi-accounts";
 import { PaceSection } from "./pace";
+import { ProjectRules } from "./project-rules";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
 import { Badge, Button, Card, IconButton, UsageBar, useText } from "./ui";
@@ -157,6 +158,8 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
               />
             ))
           : null}
+
+        {state?.rules ? <ProjectRules theme={theme} state={state} store={store} /> : null}
 
         <AutomationSettings theme={theme} compact={layout.compact} claudeConfigDirs={state?.claudeConfigDirs === true} />
       </ScrollView>

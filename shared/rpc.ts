@@ -1,7 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { CodexFastUntilSchema } from "./codex-fast-date";
-import { ApiKeyKindSchema, ApiPriceSchema, BedrockSourceSchema, FamilySchema, LoginMethodSchema, LoginViewSchema, StateViewSchema, TrafficSwitchesSchema } from "./model";
+import { ApiKeyKindSchema, ApiPriceSchema, BedrockSourceSchema, FamilySchema, LoginMethodSchema, LoginViewSchema, RuleScopeSchema, StateViewSchema, TrafficSwitchesSchema } from "./model";
 
 export const getState = defineRpc({
   name: "zerosub.state",
@@ -315,6 +315,30 @@ export const setNextAgentAccount = defineRpc({
   name: "zerosub.accounts.next_agent",
   input: z.object({ accountId: z.string(), enabled: z.boolean() }),
   output: z.object({ until: z.string().nullable() }),
+});
+
+/** The longest name a rule keeps for its project or workspace; the app cuts a longer one short. */
+export const RULE_LABEL_MAX = 200;
+
+/**
+ * Pins accounts to a Paseo project, one workspace, or the projects under a folder: new agents there
+ * start on them (see `ruleFor` in shared/rules.ts). Each provider family in `accounts` gets that
+ * account, or loses its rule there with `null`; families left out keep theirs. Answers with the
+ * rule's key as kept: a folder's full path.
+ */
+export const setAccountRules = defineRpc({
+  name: "zerosub.rules.set",
+  input: z.object({
+    scope: RuleScopeSchema,
+    /** The project's or workspace's Paseo ID, or the folder's full path (`~` is the home folder). */
+    key: z.string().trim().min(1).max(4096),
+    accounts: z.record(z.string(), z.string().min(1).nullable()),
+    /** The project's or workspace's name, to list the rule by. */
+    label: z.string().trim().max(RULE_LABEL_MAX).optional(),
+    /** A workspace's project, to list the workspace under it. */
+    projectId: z.string().trim().min(1).max(4096).optional(),
+  }),
+  output: z.object({ ok: z.literal(true), key: z.string() }),
 });
 
 export const setDefaultAccount = defineRpc({

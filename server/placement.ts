@@ -25,7 +25,7 @@ function within(path: string, folder: string): boolean {
 }
 
 /** A path typed in the app, as a full path (`~` is the home folder); refused unless it's one, with `example`. */
-function typedPath(typed: string, example: string): string {
+export function typedPath(typed: string, example: string): string {
   const expanded = typed === "~" ? homedir() : typed.startsWith("~/") ? join(homedir(), typed.slice(2)) : typed;
   if (!isAbsolute(expanded)) throw new Error(`Enter a full path, like ${example}.`);
   return resolve(expanded);

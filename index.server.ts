@@ -23,6 +23,7 @@ import {
   reorderAccounts,
   setAgentAccount,
   moveBeforeLimit,
+  setAccountRules,
   setDefaultAccount,
   setNextAgentAccount,
   setAccountEnabled,
@@ -104,6 +105,10 @@ export default function contribute(server: PluginServerContext) {
   server.on("agent.archived", (event) => {
     void service.onAgentArchived(event.agent.id).catch(() => undefined);
   });
+  // A new workspace's project, for the accounts pinned to it, should Paseo's list not have it yet.
+  server.on("workspace.created", (event) => {
+    service.onWorkspaceCreated(event.workspace);
+  });
   // Paseo 0.11 and later say when an agent closes, though the plugin SDK's types don't list it yet.
   // An older Paseo refuses the event; agents then keep their record until their session next opens.
   try {
@@ -144,6 +149,7 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true as const, movedAgents: affected, moves };
   });
   server.handle(setNextAgentAccount, ({ accountId, enabled }) => service.setNextAgent(accountId, enabled));
+  server.handle(setAccountRules, async (input) => ({ ok: true as const, ...(await service.setRules(input)) }));
   server.handle(setDefaultAccount, ({ accountId }, { paseo }) => service.setDefault(paseo, accountId));
   server.handle(clearAccountLimit, async ({ accountId }) => {
     await service.clearLimit(accountId);

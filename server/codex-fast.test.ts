@@ -194,6 +194,32 @@ describe("temporary Fast mode for one ChatGPT account", () => {
     await expect(service.onAgentCreate(handoff(OTHER), context)).resolves.toEqual({ ...request, metadata: { other: "kept" } });
   });
 
+  it("leaves a create alone while an account pinned to any project can't run Fast, as the agent may open there", async () => {
+    const { service, context, request, store } = await setUp();
+    // The create doesn't say where the agent opens, so the account pinned to the project may be its own.
+    await store.update((draft) => {
+      draft.rules.projects["project-1"] = { accounts: { codex: OTHER } };
+    });
+    await expect(service.onAgentCreate(request, context)).resolves.toBeUndefined();
+    // One that can't take a new agent is passed over, so it doesn't count.
+    await store.update((draft) => {
+      draft.accounts[1]!.disabled = true;
+    });
+    await expect(service.onAgentCreate(request, context)).resolves.toMatchObject({ metadata: { [CODEX_FAST_METADATA_KEY]: true } });
+    // Nor does one when the agent's composer named an account, which comes before any rule.
+    await store.update((draft) => {
+      draft.accounts[1]!.disabled = false;
+    });
+    await expect(service.onAgentCreate({ ...request, metadata: { "zerosub.account": MAIN } } as typeof request, context)).resolves.toMatchObject({
+      metadata: { [CODEX_FAST_METADATA_KEY]: true },
+    });
+    // Pinned to the opted-in login, the agent runs Fast wherever it opens.
+    await store.update((draft) => {
+      draft.rules.projects["project-1"] = { accounts: { codex: MAIN } };
+    });
+    await expect(service.onAgentCreate(request, context)).resolves.toMatchObject({ metadata: { [CODEX_FAST_METADATA_KEY]: true } });
+  });
+
   it("validates the date and clears only the specified account", async () => {
     const { service, context, store } = await setUp();
     expect(setCodexFastUntil.input.safeParse({ accountId: MAIN, until: "2026-02-30" }).success).toBe(false);
