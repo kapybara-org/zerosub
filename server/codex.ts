@@ -1,6 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { CODEX_API_KEY_PLAN, type ApiSummary, type Credits, type LoginMethod, type ResetOffer, type Usage, type UsageWindow } from "../shared/model";
 import {
@@ -396,8 +395,10 @@ export class CodexAdapter implements FamilyAdapter {
     if (config.baseUrl !== null) throw new Error("An OpenAI API key goes to OpenAI's API. For another endpoint, add an Azure OpenAI account.");
     if (config.keyKind !== "api_key") throw new Error("OpenAI takes an API key, not an auth token.");
     if (config.key === null) return;
+    // Linked up before Codex first starts there: a folder Codex makes in an empty home (its `skills`)
+    // would stay the home's own, and main's would never be linked in.
+    await prepareCodexHome(home, false, wanted);
     if (wanted && !(await wanted())) throw new Error("That account no longer exists.");
-    await mkdir(home, { recursive: true, mode: 0o700 });
     this.snapshots.delete(home);
     const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
     try {

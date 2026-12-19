@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -27,6 +27,8 @@ vi.mock("node:child_process", () => ({
         write(chunk, _encoding, callback) {
           const request = JSON.parse(chunk.toString());
           responses.requests.push({ method: request.method, params: request.params });
+          // What Codex makes in its home as it starts: a folder for its own skills.
+          if (request.method === "initialize") mkdirSync(join(options.env.CODEX_HOME!, "skills", ".system"), { recursive: true });
           // What Codex 0.175 writes for an API-key login.
           if (request.method === "account/login/start" && request.params?.type === "apiKey") {
             writeFileSync(join(options.env.CODEX_HOME!, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: request.params.apiKey }));
@@ -91,6 +93,29 @@ describe("an OpenAI API-key account", () => {
       expect(responses.requests).toEqual([]);
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("links a new home to main's skills before Codex first starts there, and leaves the CLI login's auth.json alone", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-codex-key-"));
+    const previous = process.env.CODEX_HOME;
+    const main = join(root, "main");
+    const home = join(root, "codex-aaaaaaaaaaaa");
+    process.env.CODEX_HOME = main;
+    try {
+      await mkdir(join(main, "skills"), { recursive: true });
+      const login = JSON.stringify({ auth_mode: "chatgpt", tokens: { refresh_token: "refresh" } });
+      writeFileSync(join(main, "auth.json"), login);
+      const adapter = new CodexAdapter();
+      await adapter.setApi(home, config);
+      expect((await lstat(join(home, "skills"))).isSymbolicLink()).toBe(true);
+      expect(await realpath(join(home, "skills"))).toBe(await realpath(join(main, "skills")));
+      expect(readFileSync(join(main, "auth.json"), "utf8")).toBe(login);
+      expect(await adapter.api(home)).toEqual({ keyHint: "3333", baseUrl: null });
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+      await rm(root, { recursive: true, force: true });
     }
   });
 
