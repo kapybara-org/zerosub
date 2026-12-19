@@ -2554,7 +2554,11 @@ export class Service {
       (reason === "limit"
         ? `its ChatGPT account (${account.label}) reached its usage limit`
         : `its ChatGPT account (${account.label}) was signed out`) +
-      (paid ? ` and every other ChatGPT account is out too, so it moved to Azure OpenAI (${next.label}, a paid API billed per token)` : "");
+      (paid
+        ? ` and every other ChatGPT account is out too, so it moved to ${
+            isAzureAccount(next) ? `Azure OpenAI (${next.label}, a paid API billed per token)` : `an OpenAI API key (${next.label}, billed per use)`
+          }`
+        : "");
     try {
       const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto");
       this.switchGuard.note(agentId, now);

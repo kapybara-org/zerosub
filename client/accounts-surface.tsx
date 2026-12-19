@@ -1032,7 +1032,7 @@ function AccountCard({
         <RenameModal theme={theme} account={account} store={store} onClose={() => setRenaming(false)} />
       ) : null}
       {editingApi ? (
-        account.family === "claude" || account.family === "antigravity" ? (
+        account.family === "claude" || account.family === "antigravity" || account.family === "codex" ? (
           <ApiAccountModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />
         ) : (
           <ApiKeyModal theme={theme} store={store} account={account} onClose={() => setEditingApi(false)} />

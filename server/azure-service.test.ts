@@ -360,6 +360,8 @@ async function failoverSetUp(paidApiFallback: boolean, autoRedeem = false, redee
 
   const created: Create[] = [];
   const notes: SwitchRow[] = [];
+  /** What was sent to agents, in order: a new agent's first message says why the work moved there. */
+  const sent: string[] = [];
   const create = vi.fn(async (request: Create) => {
     created.push(request);
     addAgent(request.agentId!, { labels: request.labels, title: request.title, currentModeId: request.config.modeId ?? null, lastUserMessageAt: null });
@@ -387,7 +389,7 @@ async function failoverSetUp(paidApiFallback: boolean, autoRedeem = false, redee
       list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } }),
       ref: (id: string) => ({
         refresh: async () => (agents.has(id) ? { agent: structuredClone(agents.get(id)) } : null),
-        send: async () => undefined,
+        send: async (text: string) => void sent.push(text),
         timeline: {
           refetch: (options: Parameters<typeof refetch>[1]) => refetch(id, options),
           append: async (item: { data: SwitchRow }) => void notes.push(item.data),
@@ -421,7 +423,7 @@ async function failoverSetUp(paidApiFallback: boolean, autoRedeem = false, redee
       { agent: { id: "root", provider: "codex" }, turnId: `turn-${clock++}`, outcome: { kind: "failed", error: { message } }, timeline: [] } as never,
       { paseo } as never,
     );
-  return { service, store, paseo, created, create, notes, endTurn, redeemReset: adapter.redeemReset as ReturnType<typeof vi.fn> };
+  return { service, store, paseo, created, create, notes, sent, endTurn, redeemReset: adapter.redeemReset as ReturnType<typeof vi.fn> };
 }
 
 describe("moving work onto Azure by itself", () => {
@@ -441,8 +443,25 @@ describe("moving work onto Azure by itself", () => {
     expect(t.created).toHaveLength(1);
     const state = await t.store.read();
     expect(state.bindings[t.created[0]!.agentId!]?.accountId).toBe("azure");
+    expect(t.sent[0]).toContain("so it moved to Azure OpenAI (Azure, a paid API billed per token).");
     expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", to: "Azure" });
     expect(t.notes.at(-1)?.detail).toMatch(/Azure OpenAI, a paid API billed per token/);
+  });
+
+  it("names an added OpenAI API key, not Azure, when that's where the work moved", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const t = await failoverSetUp(true);
+    await t.store.update((draft) => {
+      const at = draft.accounts.findIndex((account) => account.id === "azure");
+      draft.accounts[at] = codexAccount({ id: "openai", kind: "managed", home: join(root, "azure"), auth: "api", identity: "api|openai|0123456789abcdef", label: "OpenAI" });
+    });
+    await t.endTurn(LIMIT);
+    expect(t.created).toHaveLength(1);
+    expect((await t.store.read()).bindings[t.created[0]!.agentId!]?.accountId).toBe("openai");
+    expect(t.sent[0]).toContain("so it moved to an OpenAI API key (OpenAI, billed per use).");
+    expect(t.sent[0]).not.toContain("Azure");
+    expect(t.notes.at(-1)).toMatchObject({ outcome: "continued", to: "OpenAI" });
+    expect(t.notes.at(-1)?.detail).toMatch(/runs on OpenAI: an OpenAI API key, billed per use/);
   });
 
   it("isn't needed with it on while a subscription account has room", async () => {
