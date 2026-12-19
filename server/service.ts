@@ -866,10 +866,10 @@ export class Service {
       if (login.finishedAt && now - login.finishedAt > LOGIN_TTL_MS) this.logins.delete(id);
       else if (!login.finishedAt && now - Date.parse(login.view.startedAt) > LOGIN_TTL_MS) void this.cancelLogin(id);
     }
-    // Keep added Claude and Pi homes in step with main (shared entries, generated settings; a Pi home's
-    // sign-ins too) even when they're only used from a terminal, which ZeroSub never sees start.
+    // Keep added Claude, Pi and Antigravity homes in step with main (shared entries, generated settings;
+    // a Pi home's sign-ins too) even when they're only used from a terminal, which ZeroSub never sees start.
     for (const account of (await this.store.read()).accounts) {
-      if ((account.family === "claude" || account.family === "pi") && account.kind === "managed" && account.home && !this.moving.has(account.id)) {
+      if ((account.family === "claude" || account.family === "pi" || account.family === "antigravity") && account.kind === "managed" && account.home && !this.moving.has(account.id)) {
         await this.adapters[account.family]
           .prepareHome(account.home, this.stillHas(account))
           .catch((error: unknown) => log(`could not refresh the home of ${account.label}`, error));
@@ -1831,6 +1831,12 @@ export class Service {
       }
     };
 
+    // An Antigravity conversation reopens from main's: the account it leaves gives main what it still
+    // holds of its own, now that its agy has closed (see `prepareAntigravityHome`).
+    const leaving = family === "antigravity" ? findAccount(state, state.sessions[request.agentId]?.accountId) : undefined;
+    if (leaving && leaving.id !== first.account.id && leaving.kind === "managed" && leaving.home && !this.moving.has(leaving.id)) {
+      await adapter.prepareHome(leaving.home, this.stillHas(leaving)).catch((error: unknown) => log(`could not refresh the home of ${leaving.label}`, error));
+    }
     await prepare(first.account);
     const seenBinding = state.bindings[request.agentId]?.accountId;
     const bindingChanged = (bind: Binding | null) => bind !== null && seenBinding !== bind.accountId;
