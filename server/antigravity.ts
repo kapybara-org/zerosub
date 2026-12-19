@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type RedeemReply, type UsageRead } from "./adapter";
-import { providerCommand } from "./binaries";
+import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { readJson, writeJsonAtomic } from "./json-file";
@@ -219,7 +219,7 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async available(): Promise<{ ok: boolean; detail: string | null }> {
     if (process.platform !== "linux") return { ok: false, detail: unsupported };
-    const { command } = await providerCommand(this.family);
+    const command = await antigravityBinary();
     const result = await run(command, ["acp", "--help"], { timeoutMs: 10_000 }).catch(() => null);
     const ok = result?.code === 0 && /--login\b/.test(`${result.stdout}\n${result.stderr}`);
     return { ok, detail: ok ? null : "Install an agy version with ACP terminal sign-in (1.5 or later)." };
@@ -231,7 +231,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async identity(home: string | null): Promise<Identity> {
-    const { command } = await providerCommand(this.family);
+    const command = await antigravityBinary();
     const env = spawnEnv(await this.env(home), this.family);
     const result = await run(command, ["models"], { env, timeoutMs: 20_000 });
     if (result.code !== 0 || result.timedOut) {
@@ -251,7 +251,7 @@ export class AntigravityAdapter implements FamilyAdapter {
     if (home && (await readGateway(home))?.key) {
       return { fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: "The Antigravity gateway manages usage." };
     }
-    const { command } = await providerCommand(this.family);
+    const command = await antigravityBinary();
     const result = await run(command, ["-p", "/usage", "--output-format", "json"], {
       env: spawnEnv(await this.env(home), this.family), timeoutMs: 20_000,
     });
@@ -263,7 +263,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async login(home: string | null): Promise<LoginHandle> {
-    const { command } = await providerCommand(this.family);
+    const command = await antigravityBinary();
     return new AntigravityLogin(command, spawnEnv(await this.env(home), this.family));
   }
 

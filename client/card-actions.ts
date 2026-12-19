@@ -17,9 +17,6 @@ export function cardActions(
   if (!account.isDefault && !signedOut && !disabled) keys.push("default");
   // Only accounts routing picks by itself have a place in the order: no Pi or API-key account.
   if (account.family !== "pi" && account.auth !== "api") keys.push("priority");
-  // No Pi account stands in for another, so a disabled one would still be used (see the server's
-  // `setAccountEnabled`). One disabled before can still be enabled.
-  if (account.family !== "pi" || disabled) keys.push("toggle");
   // Only a ChatGPT subscription account runs Fast mode: API accounts are billed per use instead.
   if (account.family === "codex" && account.auth === "subscription" && account.plan !== "API key" && !account.azure) keys.push("fast");
   if (account.family === "claude" && account.auth !== "api") keys.push("usage");
@@ -32,31 +29,11 @@ export function cardActions(
   // Only an added Claude account's can be shared, and an older server doesn't say.
   if (typeof account.sessionsShared === "boolean") keys.push("sessions");
   keys.push("rename");
+  // No Pi account stands in for another, so a disabled one would still be used (see the server's
+  // `setAccountEnabled`). One disabled before can still be enabled.
+  if (account.family !== "pi" || disabled) keys.push("toggle");
   if (account.kind !== "main") keys.push("remove");
   return keys;
-}
-
-/** A family's cards as the user ordered them: numbered accounts by number, then the rest as they were. */
-export function inOrder<T extends Pick<AccountView, "priority">>(accounts: readonly T[]): T[] {
-  return [...accounts].sort((a, b) => (a.priority ?? 10) - (b.priority ?? 10));
-}
-
-/** How many buttons a wide card keeps beside the account's name; the rest open from "…" under it. */
-export const INLINE_CARD_ACTIONS = 3;
-
-/** Kept beside the name first, when the card has them: the ones used most. */
-const INLINE_FIRST: readonly CardActionKey[] = ["clear", "usage", "default", "next"];
-
-/**
- * A wide card's buttons sit beside the account's name, and nine of them leave the name little
- * room. So up to `INLINE_CARD_ACTIONS` stay there and the rest open from "…" into a row under it.
- * One button more than that fits as well as "…" does, so then they all stay. Both keep the card's order.
- */
-export function splitCardActions(keys: readonly CardActionKey[]): { inline: CardActionKey[]; more: CardActionKey[] } {
-  if (keys.length <= INLINE_CARD_ACTIONS + 1) return { inline: [...keys], more: [] };
-  const kept = new Set(INLINE_FIRST.filter((key) => keys.includes(key)).slice(0, INLINE_CARD_ACTIONS));
-  for (const key of keys) if (kept.size < INLINE_CARD_ACTIONS) kept.add(key);
-  return { inline: keys.filter((key) => kept.has(key)), more: keys.filter((key) => !kept.has(key)) };
 }
 
 /** Whether removing an account moves its agents' conversations to the default account (see the server's `remove`). */

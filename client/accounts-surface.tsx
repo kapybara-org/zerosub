@@ -1,8 +1,10 @@
 import { useHosts, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ViewProps, type ViewStyle, Modal as Overlay, Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { useCardDrag, type CardScroll } from "./card-drag";
+import { inOrder } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
 import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, paidStandIn, staleNotice, usageSummary } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, shownFamilies, type AccountView, type Family, type StateView } from "../shared/model";
@@ -29,8 +31,8 @@ import { AddPiAccountModal, ApiKeyModal, HomesHint, PiSectionNotes, ProxyModal, 
 import { PaceSection } from "./pace";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
-import { Badge, Button, Card, IconButton, UsageBar, useText, type TooltipAlign } from "./ui";
-import { cardActions, inOrder, splitCardActions, claudeCardDetails, offersSignOut, openAiCardDetails, removeText, type CardActionKey } from "./card-actions";
+import { Badge, Button, Card, IconButton, UsageBar, useText } from "./ui";
+import { cardActions, claudeCardDetails, offersSignOut, openAiCardDetails, removeText, type CardActionKey } from "./card-actions";
 
 type Theme = PluginSurfaceProps["theme"];
 
@@ -38,7 +40,11 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
   const { theme, layout, host, store } = props;
   const { state, error, updatedAt } = useStore(store);
   const text = useText(theme);
-  const [adding, setAdding] = useState<{ family: Family; accountId?: string } | null>(null);
+  const [adding, setAdding] = useState<{ family: Family; accountId?: string; scope?: string } | null>(null);
+  const viewport = useRef<View>(null);
+  const scrollView = useRef<ScrollView>(null);
+  const scrollOffset = useRef(0);
+  const [dragging, setDragging] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const refreshUsage = useCallback(async () => {
     setRefreshing(true);
@@ -58,8 +64,12 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
 
   const families = shownFamilies(state?.accounts ?? [], state?.antigravityAvailable);
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <View ref={viewport} collapsable={false} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <ScrollView
+        ref={scrollView}
+        scrollEnabled={!dragging}
+        scrollEventThrottle={16}
+        onScroll={(event) => { scrollOffset.current = event.nativeEvent.contentOffset.y; }}
         contentContainerStyle={{
           padding: layout.compact ? 16 : 28,
           gap: layout.compact ? 20 : 28,
@@ -136,18 +146,19 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
               <FamilySection
                 key={family}
                 family={family}
+                scroll={{ viewport, view: scrollView, offset: scrollOffset, setDragging }}
                 accounts={inOrder(state.accounts.filter((account) => account.family === family))}
                 state={state}
                 theme={theme}
                 compact={layout.compact}
                 store={store}
                 onAdd={() => setAdding({ family })}
-                onSignIn={(account) => setAdding({ family, accountId: account.id })}
+                onSignIn={(account, scope) => setAdding({ family, accountId: account.id, scope })}
               />
             ))
           : null}
 
-        <AutomationSettings theme={theme} compact={layout.compact} />
+        <AutomationSettings theme={theme} compact={layout.compact} claudeConfigDirs={state?.claudeConfigDirs === true} />
       </ScrollView>
 
       {adding?.family === "pi" ? (
@@ -161,6 +172,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
           store={store}
           family={adding.family}
           accountId={adding.accountId}
+          scope={adding.scope}
           onClose={() => setAdding(null)}
         />
       ) : null}
@@ -235,6 +247,7 @@ function HostScope({ theme, label }: { theme: Theme; label: string }) {
 const SECTION_TITLE: Record<Family, string> = { claude: "Claude", codex: "ChatGPT (Codex)", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity" };
 
 function FamilySection({
+  scroll,
   family,
   accounts,
   state,
@@ -244,6 +257,7 @@ function FamilySection({
   onAdd,
   onSignIn,
 }: {
+  scroll: CardScroll;
   family: Family;
   accounts: AccountView[];
   state: StateView;
@@ -251,8 +265,9 @@ function FamilySection({
   compact: boolean;
   store: ZeroSubStore;
   onAdd(): void;
-  onSignIn(account: AccountView): void;
+  onSignIn(account: AccountView, scope?: string): void;
 }) {
+  const { cells, ranks } = useCardDrag(accounts, family, store, scroll, compact);
   const text = useText(theme);
   return (
     <View style={{ gap: 10 }}>
@@ -300,39 +315,59 @@ function FamilySection({
           one you pick for them.
         </Text>
       ) : null}
-      {chunk(accounts, compact ? 1 : 2).map((row) => (
-        <View key={row.map((account) => account.id).join()} style={{ flexDirection: "row", gap: 10 }}>
-          {row.map((account) => (
-            <AccountCard
-              key={account.id}
-              account={account}
-              theme={theme}
-              store={store}
-              paidFallback={state.paidApiFallback ?? false}
-              ranks={accounts.filter((other) => other.family !== "pi" && other.auth !== "api").length}
-              compact={compact}
-              onSignIn={() => onSignIn(account)}
-            />
-          ))}
-          {!compact && row.length === 1 ? <View style={{ flex: 1 }} /> : null}
-        </View>
-      ))}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", margin: -5 }}>
+        {cells.map(({ account, offset, target, dragged, priority, handle, layout, undo }) => (
+          <View
+            key={account.id}
+            onLayout={(event) => layout(event.nativeEvent.layout)}
+            style={{ width: compact ? "100%" : "50%", padding: 5, zIndex: dragged ? 2 : offset ? 1 : 0 }}
+          >
+            {target ? (
+              <View pointerEvents="none" style={{
+                position: "absolute", top: 5, bottom: 5, left: 5, right: 5, borderWidth: 2,
+                borderStyle: "dashed", borderColor: theme.colors.accent, borderRadius: 12, backgroundColor: theme.colors.surface2,
+              }} />
+            ) : null}
+            <View style={{
+              flexGrow: 1,
+              transform: offset ? [{ translateX: offset.x }, { translateY: offset.y }] : undefined,
+              shadowOpacity: dragged ? 0.24 : 0, shadowRadius: 12, shadowColor: "#000", shadowOffset: { width: 0, height: 6 },
+            }}>
+              <AccountCard
+                account={account}
+                theme={theme}
+                store={store}
+                paidFallback={state.paidApiFallback ?? false}
+                ranks={ranks}
+                dragHandle={handle}
+                displayPriority={priority}
+                undo={undo}
+                compact={compact}
+                onSignIn={(scope) => onSignIn(account, scope)}
+              />
+            </View>
+          </View>
+        ))}
+      </View>
     </View>
   );
 }
 
-/** One of the icon buttons in a card's header. */
+/** One labeled entry in the account menu. */
 interface CardAction {
   key: string;
   icon: string;
   label: string;
-  tooltip: string;
+  tooltip?: string;
+  selected?: boolean;
   tone?: "danger";
-  busy?: boolean;
   onPress(): void;
 }
 
 function AccountCard({
+  dragHandle,
+  displayPriority,
+  undo,
   account,
   theme,
   store,
@@ -348,9 +383,12 @@ function AccountCard({
   paidFallback: boolean;
   /** How many places the family's order has: its accounts that routing picks by itself. */
   ranks: number;
-  /** A phone-sized screen: the header's buttons get a row of their own, so the name keeps its room. */
+  dragHandle?: ViewProps;
+  displayPriority: number | null | undefined;
+  undo?: () => void;
   compact: boolean;
-  onSignIn(): void;
+  /** With `scope`, signs the account in in its home in that provider's own config folder. */
+  onSignIn(scope?: string): void;
 }) {
   const text = useText(theme);
   const toast = useToast();
@@ -373,8 +411,10 @@ function AccountCard({
   const [confirmRemove, setConfirmRemove] = useState(false);
   // Why the server refused to remove it, shown in the Remove dialog; cleared each time it opens.
   const [removeError, setRemoveError] = useState<string | null>(null);
-  // A wide card's buttons past the first few, shown under the name (see `splitCardActions`).
-  const [moreActions, setMoreActions] = useState(false);
+  const [menu, setMenu] = useState<"actions" | "order" | null>(null);
+  const trigger = useRef<View>(null);
+  const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(null);
+  const screen = useWindowDimensions();
   // Moving the sessions folder copies and renames files, so the card's button asks first.
   const [confirmSessions, setConfirmSessions] = useState(false);
   // Asked in the Remove dialog of an account whose folder stays; off each time it opens.
@@ -429,8 +469,7 @@ function AccountCard({
     }
   }, [account, store, toast]);
 
-  const nextPriority = account.priority ? (account.priority < Math.min(ranks, 9) ? account.priority + 1 : null) : 1;
-  const changePriority = useCallback(async () => {
+  const changePriority = useCallback(async (nextPriority: number | null) => {
     setBusy("priority");
     try {
       await store.rpc(setAccountPriority, { accountId: account.id, priority: nextPriority });
@@ -441,7 +480,7 @@ function AccountCard({
     } finally {
       setBusy(null);
     }
-  }, [account, nextPriority, store, toast]);
+  }, [account, store, toast]);
 
   const nextAgent = useCallback(async () => {
     setBusy("next");
@@ -539,19 +578,17 @@ function AccountCard({
     clear: {
       key: "clear",
       icon: "CircleCheck",
-      label: "Mark as available again (it has room)",
+      label: "Mark as available",
       tooltip: "Mark as available: use it again before its limit resets, e.g. after upgrading",
-      busy: busy === "clear",
       onPress: () => void markAvailable(),
     },
     next: {
       key: "next",
       icon: account.nextAgentUntil ? "CircleX" : "SquarePlus",
-      label: account.nextAgentUntil ? "Cancel: next new agent goes back to the default" : "Use for the next new agent",
+      label: account.nextAgentUntil ? "Cancel next agent pick" : "Use for next agent",
       tooltip: account.nextAgentUntil
         ? "Your next new agent starts here. Click to cancel"
         : "Next new agent: the next agent you start (new workspace or tab) uses this account, once",
-      busy: busy === "next",
       onPress: () => void nextAgent(),
     },
     default: {
@@ -559,25 +596,20 @@ function AccountCard({
       icon: "Star",
       label: "Make default",
       tooltip: "Make default: new agents start on this account",
-      busy: busy === "default",
       onPress: () => void makeDefault(),
     },
     priority: {
       key: "priority",
       icon: "ListOrdered",
-      label: account.priority ? `Order: number ${account.priority}` : "Set its place in the order",
-      tooltip: `Order: when ZeroSub picks an account by itself, one with room and a lower number goes first. ${
-        nextPriority ? `Click to make it number ${nextPriority}` : "Click to take it out of the order"
-      }`,
-      busy: busy === "priority",
-      onPress: () => void changePriority(),
+      label: "Set order",
+      tooltip: "When ZeroSub picks an account, lower numbers go first",
+      onPress: () => setMenu("order"),
     },
     toggle: {
       key: "toggle",
       icon: disabled ? "CirclePlay" : "CirclePause",
       label: disabled ? "Enable account" : "Disable for now",
       tooltip: disabled ? "Enable: agents can use this account again" : "Disable for now: agents stop using it and move to your other accounts",
-      busy: busy === "toggle",
       onPress: () => void toggle(),
     },
     fast: {
@@ -594,7 +626,6 @@ function AccountCard({
       icon: "RefreshCw",
       label: "Refresh usage",
       tooltip: account.proxy ? `Refresh usage: read this account's now, through ${account.proxy}` : "Refresh usage: read this account's now",
-      busy: busy === "usage",
       onPress: () => void refreshUsage(),
     },
     api: {
@@ -618,27 +649,25 @@ function AccountCard({
       tooltip: "Bedrock settings: region, credentials, models and prices",
       onPress: () => setEditingBedrock(true),
     },
-    proxy: { key: "proxy", icon: "Globe", label: "Proxy", tooltip: "Proxy: the network this account uses", onPress: () => setEditingProxy(true) },
+    proxy: { key: "proxy", icon: "Globe", label: "Proxy settings", tooltip: "Proxy: the network this account uses", onPress: () => setEditingProxy(true) },
     sessions: {
       key: "sessions",
       icon: account.sessionsShared ? "Unlink" : "Link",
-      label: account.sessionsShared ? "Use its own sessions folder" : "Use the default sessions folder",
+      label: account.sessionsShared ? "Use its own sessions folder" : "Share sessions with CLI",
       tooltip: account.sessionsShared
         ? "Uses the default sessions folder (~/.claude/sessions). Asks before giving this account a folder of its own again"
         : "Uses a sessions folder of its own. Asks before switching it to the default one (~/.claude/sessions)",
-      busy: busy === "sessions",
       onPress: () => setConfirmSessions(true),
     },
-    rename: { key: "rename", icon: "Pencil", label: "Rename", tooltip: "Rename this account", onPress: () => setRenaming(true) },
+    rename: { key: "rename", icon: "Pencil", label: "Rename account", tooltip: "Rename this account", onPress: () => setRenaming(true) },
     remove: {
       key: "remove",
       icon: "Trash2",
-      label: "Remove",
+      label: "Remove account…",
       tooltip: account.externalHome ? "Remove from ZeroSub only: its sign-in, files and launcher stay" : api
           ? "Remove: delete its saved key"
           : "Remove: sign it out and delete its saved login",
       tone: "danger",
-      busy: busy === "remove",
       onPress: () => {
         setSignOut(false);
         setRemoveError(null);
@@ -646,65 +675,126 @@ function AccountCard({
       },
     },
   };
-  const keys = cardActions(account);
-  const split = splitCardActions(keys);
-  const iconButton = (action: CardAction, align: TooltipAlign) => (
-    <IconButton
-      key={action.key}
-      theme={theme}
-      icon={action.icon}
-      label={action.label}
-      tooltip={action.tooltip}
-      tooltipAlign={align}
-      tone={action.tone}
-      busy={action.busy}
-      onPress={action.onPress}
-    />
-  );
-  // On a phone the buttons go on a row under the name, which leaves the name its room: up to nine 30 pt
-  // buttons beside it would leave a 375 pt phone's card none. That row is 261 pt wide there (eight take
-  // 254, a ninth wraps) and starts 75 pt from the screen's left, so a 240 pt tip opens rightwards from
-  // the first two, centred over the next three and leftwards from the rest, and stays on screen; a
-  // wrapped one counts from its row's start.
-  const rowAlign = (index: number): TooltipAlign => (index % 8 < 2 ? "start" : index % 8 < 5 ? "center" : "end");
-  const actionRow = compact ? (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2, marginLeft: -6 }}>
-      {keys.map((key, index) => iconButton(offered[key], rowAlign(index)))}
-    </View>
-  ) : (
-    // Beside the name on a wider screen only a few, and "…" for the rest (see `splitCardActions`).
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginTop: -4, marginRight: -6 }}>
-      {split.inline.map((key) => iconButton(offered[key], "end"))}
-      {split.more.length > 0
-        ? iconButton(
-            {
-              key: "more",
-              icon: "Ellipsis",
-              label: moreActions ? "Fewer actions" : "More actions",
-              tooltip: moreActions ? "Hide the other actions" : "More actions for this account",
-              onPress: () => setMoreActions((open) => !open),
-            },
-            "end",
-          )
-        : null}
-    </View>
-  );
-  // Under the name and the card's full width, so the name stays readable; it starts at the card's left.
-  const moreRow =
-    !compact && moreActions && split.more.length > 0 ? (
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2, marginLeft: -6, marginTop: -6 }}>
-        {split.more.map((key, index) => iconButton(offered[key], rowAlign(index)))}
+  const openMenu = () => {
+    if (Platform.OS === "web" && trigger.current) {
+      trigger.current.measureInWindow((x, y, width, height) => {
+        // Fix the top edge once so switching pages never jumps across the trigger.
+        const below = y + height + 6;
+        const actions = cardActions(account);
+        const pickerRows = actions.includes("priority") ? Math.min(9, ranks) + 2 : 0;
+        const menuHeight = Math.max(actions.length, pickerRows) * (compact ? 46 : 40) + 32;
+        const top = screen.height - below < menuHeight + 8 && y > screen.height - below
+          ? Math.max(8, y - menuHeight - 6) : below;
+        setAnchor({ right: x + width, top });
+        setMenu("actions");
+      });
+    } else setMenu("actions");
+  };
+  const closeMenu = () => setMenu(null);
+  const { colors } = theme;
+  const entries: CardAction[] = [];
+  if (menu === "order") {
+    entries.push({ key: "back", icon: "ChevronLeft", label: "Account actions", onPress: () => setMenu("actions") });
+    const count = Math.min(9, ranks);
+    entries.push(...Array.from({ length: count }, (_, index) => {
+      const rank = index + 1;
+      return {
+        key: String(rank), icon: "Hash", label: `Order ${rank}`, selected: account.priority === rank,
+        onPress: () => void changePriority(rank),
+      };
+    }));
+    entries.push({
+      key: "none", icon: "Minus", label: "No priority", selected: !account.priority,
+      onPress: () => void changePriority(null),
+    });
+  } else if (menu) {
+    for (const key of cardActions(account)) entries.push(offered[key]);
+  }
+  const group = (key: string) => {
+    if (["next", "default", "priority", "clear", "back"].includes(key)) return "routing";
+    if (["toggle", "remove", "none"].includes(key)) return "last";
+    return "settings";
+  };
+  const rows = entries.map((action, index) => {
+    const previous = entries[index - 1];
+    const danger = action.tone === "danger";
+    const color = danger ? colors.statusDanger : action.selected ? colors.accent : colors.foreground;
+    const order = action.key === "priority";
+    return (
+      <View key={action.key}>
+        {previous && group(previous.key) !== group(action.key) ? (
+          <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 4, marginHorizontal: 6 }} />
+        ) : null}
+        <Pressable
+          accessibilityRole={action.selected === undefined ? "button" : "radio"}
+          accessibilityState={{ checked: action.selected }}
+          accessibilityLabel={action.label}
+          accessibilityHint={action.tooltip}
+          accessibilityValue={order ? { text: account.priority ? `Order ${account.priority}` : "No priority" } : undefined}
+          onPress={() => {
+            if (!order && action.key !== "back") closeMenu();
+            action.onPress();
+          }}
+          style={(state) => ({
+            flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 6,
+            paddingHorizontal: 12, paddingVertical: 8, minHeight: compact ? 46 : 40,
+            backgroundColor: state.pressed || (state as { hovered?: boolean }).hovered || action.selected ? colors.surface2 : "transparent",
+          })}
+        >
+          <Icon name={action.icon} size={16} color={danger ? color : colors.foregroundMuted} />
+          <Text style={{ flex: 1, fontSize: 14, color }}>{action.label}</Text>
+          {order && account.priority ? <Text style={{ color: colors.foregroundMuted }}>{account.priority}</Text> : null}
+          {order ? <Icon name="ChevronRight" size={16} color={colors.foregroundMuted} /> : null}
+          {action.selected ? <Icon name="Check" size={16} color={color} /> : null}
+        </Pressable>
       </View>
-    ) : null;
+    );
+  });
+  // Each web card creates a stacking context. Render outside it so later cards cannot cover the menu.
+  // Native gets Paseo's scrollable sheet, including safe areas and the system Back button.
+  let popup = null;
+  if (menu && anchor) {
+    const width = Math.min(compact ? screen.width - 32 : 270, screen.width - 16);
+    const top = Math.max(8, Math.min(anchor.top, screen.height - 96));
+    const maxHeight = screen.height - top - 8;
+    popup = (
+      <Overlay transparent visible onRequestClose={closeMenu}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Close menu" onPress={closeMenu}
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 999 }} />
+        <View style={{
+          position: "absolute", zIndex: 1000, width, maxHeight,
+          left: compact ? 16 : Math.max(8, Math.min(anchor.right - width, screen.width - width - 8)),
+          top,
+          borderRadius: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1,
+          shadowColor: "#000", shadowOpacity: 0.15, shadowRadius: 12, shadowOffset: { width: 0, height: 6 },
+        }}>
+          <ScrollView key={menu} style={{ maxHeight }} contentContainerStyle={{ padding: 6 }}>{rows}</ScrollView>
+        </View>
+      </Overlay>
+    );
+  } else if (menu) {
+    popup = (
+      <Modal title={account.label} open onOpenChange={(open) => { if (!open) closeMenu(); }}>
+        <Modal.Content contentContainerStyle={{ padding: 8, gap: 0 }}>{rows}</Modal.Content>
+      </Modal>
+    );
+  }
 
   return (
     <Card theme={theme} fill>
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
-        <View style={faded}>
-          <Avatar theme={theme} label={account.label} />
-        </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
-          <View style={[{ gap: 3 }, faded]}>
+        <View
+          {...dragHandle}
+          style={{
+            flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8,
+            ...(dragHandle && Platform.OS === "web" ? { cursor: "grab", touchAction: "none", userSelect: "none" } as unknown as ViewStyle : {}),
+          }}
+        >
+          {dragHandle ? <Icon name="GripVertical" size={17} color={theme.colors.foregroundMuted} /> : null}
+          <View style={faded}>
+            <Avatar theme={theme} label={account.label} />
+          </View>
+          <View style={[{ flex: 1, minWidth: 0, gap: 3 }, faded]}>
             <Text style={text.strong} numberOfLines={1}>
               {account.label}
             </Text>
@@ -714,15 +804,22 @@ function AccountCard({
               </Text>
             ) : null}
           </View>
-          {compact ? actionRow : null}
         </View>
-        {compact ? null : actionRow}
+        <View ref={trigger} collapsable={false}>
+          <IconButton theme={theme} icon="Ellipsis" label={`Account actions for ${account.label}`}
+            tooltip="Account actions" tooltipAlign="end" busy={busy !== null} onPress={openMenu} />
+          {popup}
+        </View>
       </View>
-      {moreRow}
 
       <View style={[{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }, faded]}>
         {account.isDefault ? <Badge theme={theme} label="Default" tone="accent" /> : null}
-        {account.priority ? <Badge theme={theme} label={`Order ${account.priority}`} /> : null}
+        {displayPriority ? <Badge theme={theme} label={`Order ${displayPriority}`} /> : null}
+        {undo ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="Undo reorder" hitSlop={6} onPress={undo}>
+            <Text style={{ color: theme.colors.accent, fontWeight: "600", fontSize: 13 }}>Undo</Text>
+          </Pressable>
+        ) : null}
         {disabled ? <Badge theme={theme} label="Disabled" /> : null}
         {plan ? <Badge theme={theme} label={plan} /> : null}
         {azure ? (
@@ -820,6 +917,27 @@ function AccountCard({
           <Text style={text.small}>Check for banked Fable resets in Claude under Settings → Usage.</Text>
         ) : null}
         {!signedOut && resets?.blockedReason ? <Text style={text.small}>{resets.blockedReason}</Text> : null}
+        {!signedOut && account.scopeHomes?.length ? (
+          <View style={{ gap: 6, borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10 }}>
+            {account.scopeHomes.map((scope) => (
+              <View key={scope.folder} style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text selectable style={[text.small, { flexShrink: 1 }]} numberOfLines={2}>
+                  {scope.folder} · {scope.signedIn ? "signed in" : "not signed in: its provider's agents don't use this account"}
+                </Text>
+                {scope.signedIn ? null : (
+                  <Button
+                    theme={theme}
+                    size="small"
+                    label="Sign in for this folder"
+                    accessibilityLabel={`Sign in for ${scope.folder}`}
+                    tooltip={`Sign ${account.label} in for agents of the provider whose config folder is ${scope.folder}, as the same account.`}
+                    onPress={() => onSignIn(scope.folder)}
+                  />
+                )}
+              </View>
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {/* Pinned to the bottom, so cards side by side line up however much each one shows. */}
@@ -863,7 +981,7 @@ function AccountCard({
               label={bedrock ? "Fix settings" : api ? "Fix key" : "Sign in"}
               tooltip={bedrock ? "Fix this account's AWS credentials, region or models" : api ? "Enter a working key for this account" : "Sign this account in again"}
               tooltipAlign="end"
-              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : onSignIn}
+              onPress={azure ? () => setEditingAzure(true) : bedrock ? () => setEditingBedrock(true) : api ? () => setEditingApi(true) : () => onSignIn()}
             />
           </View>
         ) : disabled ? (
@@ -1089,7 +1207,7 @@ function Avatar({ theme, label }: { theme: Theme; label: string }) {
   );
 }
 
-function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean }) {
+function AutomationSettings({ theme, compact, claudeConfigDirs }: { theme: Theme; compact: boolean; claudeConfigDirs: boolean }) {
   const settings = useSettings(preferences);
   const text = useText(theme);
   if (settings.status === "loading") return null;
@@ -1141,6 +1259,15 @@ function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean
             disabled={settings.saving}
             onValueChange={(shareMcpSignIns) => save({ shareMcpSignIns })}
           />
+          {claudeConfigDirs ? (
+            <SettingsSwitch
+              label="Route Claude providers with their own config folder"
+              hint="Off unless you turn it on. A Claude provider whose only own setting is a CLAUDE_CONFIG_DIR (a folder with other MCP servers, say) uses your Claude accounts too: each account gets a home in that folder, with that folder's MCP servers, settings and history, and is signed in there once from its card. Off, such a provider runs on whatever its folder is signed in to."
+              value={settings.values.routeClaudeConfigDirs}
+              disabled={settings.saving}
+              onValueChange={(routeClaudeConfigDirs) => save({ routeClaudeConfigDirs })}
+            />
+          ) : null}
           <SettingsSwitch
             label="Use banked resets when every account is out"
             hint="Spends one of the account's banked resets instead of stopping. Resets are scarce, so this is off unless you turn it on."
@@ -1204,10 +1331,3 @@ function AutomationSettings({ theme, compact }: { theme: Theme; compact: boolean
 function stillMoving(label: string): string {
   return `Still moving agents for ${label}. Their timelines say when each has switched.`;
 }
-
-function chunk<T>(items: T[], size: number): T[][] {
-  const rows: T[][] = [];
-  for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
-  return rows;
-}
-

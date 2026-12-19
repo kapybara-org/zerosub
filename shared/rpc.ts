@@ -24,6 +24,11 @@ export const startLogin = defineRpc({
     proxy: z.string().trim().max(2048).optional(),
     /** A new Claude account starts on the default sessions folder, `~/.claude/sessions` (see `setAccountSessionsShared`). */
     shareSessions: z.boolean().optional(),
+    /**
+     * With `accountId`, sign that Claude account in in its home in this config folder of a provider's
+     * own (an entry of `scopeHomes` in `zerosub.state`), as the same account.
+     */
+    scope: z.string().min(1).max(4096).optional(),
   }),
   output: LoginViewSchema,
 });
@@ -43,6 +48,14 @@ export const cancelLogin = defineRpc({
 export const setQuotaCeiling = defineRpc({
   name: "zerosub.accounts.quota-ceiling",
   input: z.object({ accountId: z.string(), windowId: z.string().min(1).max(128), percent: z.number().int().min(1).max(100) }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+const orderEntry = z.object({ id: z.string(), priority: z.number().int().min(1).max(9).nullable() });
+
+export const reorderAccounts = defineRpc({
+  name: "zerosub.accounts.reorder",
+  input: z.object({ family: FamilySchema, expected: z.array(orderEntry), orderedIds: z.array(z.string()).max(9) }),
   output: z.object({ ok: z.literal(true) }),
 });
 

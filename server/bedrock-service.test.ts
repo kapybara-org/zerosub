@@ -8,6 +8,7 @@ import type { BedrockCheck, BedrockHost } from "./bedrock";
 import { ClaudeAdapter } from "./claude";
 import { absentPi } from "./fakes.test-support";
 import type { FamilyResolver } from "./families";
+import { prepareClaudeMainHome } from "./homes";
 import { BEDROCK_THROTTLE_MS } from "./limits";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
@@ -182,6 +183,19 @@ describe("AWS Bedrock accounts in the service", () => {
     await expect(service.addBedrockAccount({ label: "Twice", region: "eu-central-1", source: "host" })).rejects.toThrow(/already added/);
     await expect(service.addBedrockAccount({ label: "Nameless", region: "eu-central-1", source: "profile" })).rejects.toThrow(/profile/);
     await expect(service.addBedrockAccount({ label: "Nowhere", region: "Frankfurt", source: "host" })).rejects.toThrow(/region/);
+  });
+
+  it("remakes its homes in other config folders from changed settings at once too, not after the 30-second gap between full syncs", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const { service, store } = setUp();
+    const { accountId } = await service.addBedrockAccount({ label: "Bedrock", region: "eu-central-1", source: "host" });
+    const home = findAccount(await store.read(), accountId)!.home!;
+    const scope = join(root, "scope");
+    await mkdir(scope, { recursive: true });
+    const regionThere = async () => JSON.parse(await readFile(join(await prepareClaudeMainHome(scope, accountId, home), "settings.json"), "utf8")).env.AWS_REGION;
+    expect(await regionThere()).toBe("eu-central-1");
+    await service.updateBedrockAccount(accountId, { region: "eu-west-1" });
+    expect(await regionThere()).toBe("eu-west-1");
   });
 
   it("cools down after throttling, and shows AWS's refusal on the card until the settings change", async () => {

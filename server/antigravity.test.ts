@@ -8,14 +8,14 @@ import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
 import { AntigravityAdapter, AntigravityLogin, antigravityEmail, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
-import { providerCommand } from "./binaries";
-import { familiesFromConfig } from "./families";
+import { antigravityBinary } from "./binaries";
+import { acpCommand, familiesFromConfig } from "./families";
 import { run } from "./process";
 import { openTunnel } from "./proxy";
 import { Service } from "./service";
 import { findAccount, StateStore, StoredAccountSchema } from "./state";
 
-vi.mock("./binaries", () => ({ providerCommand: vi.fn() }));
+vi.mock("./binaries", () => ({ antigravityBinary: vi.fn() }));
 vi.mock("./process", async (importOriginal) => ({
   ...await importOriginal<typeof import("./process")>(),
   run: vi.fn(),
@@ -40,7 +40,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
   beforeEach(() => googleAnswers(false));
 
   it("only takes the sign-in prompt as signed out when the SSH token file is absent or Google answers", async () => {
-    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const adapter = new AntigravityAdapter();
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-identity-"));
@@ -82,7 +82,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
       DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture",
     });
-    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : keyring);
     try {
       if (indeterminate) await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
@@ -109,7 +109,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-file-only-"));
     const adapter = new AntigravityAdapter();
     vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, ...storage });
-    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : {
       code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false,
     });
@@ -126,7 +126,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     const adapter = new AntigravityAdapter();
     const proxy = { https_proxy: "", HTTPS_PROXY: "http://127.0.0.1:7890", no_proxy: "", NO_PROXY: "" };
     vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "paseo", ...proxy });
-    vi.mocked(providerCommand).mockResolvedValue({ command: "agy", prefix: [] });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const tunnel = { destroy: vi.fn() };
     vi.mocked(openTunnel).mockClear().mockResolvedValue(tunnel as never);
@@ -161,6 +161,104 @@ describe("Antigravity accounts", () => {
     expect(families).not.toHaveProperty("gateway");
     expect(familiesFromConfig({ antigravity: { env: { HOME: "/other" } } }).antigravity).toBeUndefined();
     expect(familiesFromConfig({ antigravity: { command: ["agy", "acp", "--app-data-dir=/other"] } }).antigravity).toBeUndefined();
+  });
+
+  it("recognises custom ACP Antigravity profiles and leaves independently configured ones alone", () => {
+    const base = {
+      extends: "acp",
+      command: ["/home/me/.local/bin/agy", "acp", "--disable-telemetry", "--include-default-customizations=false", "--agent", "custom-agent"],
+      env: { SSH_CONNECTION: "paseo" },
+    };
+    const families = familiesFromConfig({
+      custom: base,
+      versioned: { extends: "acp", command: ["/opt/bin/agy-1.6.0", "acp", "--agent", "worker"] },
+      blankHome: { ...base, env: { HOME: "", SSH_CONNECTION: "paseo" } },
+      disabled: { ...base, enabled: false },
+      noExtends: { command: ["agy", "acp"] },
+      noAcp: { extends: "acp", command: ["agy", "--agent", "custom-agent"] },
+      otherBinary: { extends: "acp", command: ["my-agy", "acp"] },
+      geminiDir: { extends: "acp", command: ["agy", "acp", "--gemini-dir", "/other"] },
+      geminiDirEq: { extends: "acp", command: ["agy", "acp", "--gemini_dir=/other"] },
+      appDataDir: { extends: "acp", command: ["agy", "acp", "--app-data-dir", "/other"] },
+      appDataDirEq: { extends: "acp", command: ["agy", "acp", "--app_data_dir=/other"] },
+      cliDirName: { extends: "acp", command: ["agy", "acp", "--cli_dir_name", "custom"] },
+      endpoint: { extends: "acp", command: ["agy", "acp", "--cloud_code_endpoint=https://example.test"] },
+      stubby: { extends: "acp", command: ["agy", "acp", "--use_stubby_auth"] },
+      ownHome: { ...base, env: { HOME: "/other", SSH_CONNECTION: "paseo" } },
+      ownProfile: { ...base, env: { USERPROFILE: "C:\\Users\\other" } },
+      apiKey: { ...base, env: { GEMINI_API_KEY: "fixture" } },
+      googleKey: { ...base, env: { GOOGLE_API_KEY: "fixture" } },
+      adcCreds: { ...base, env: { GOOGLE_APPLICATION_CREDENTIALS: "/creds.json" } },
+      adcAuth: { ...base, env: { AGY_ADC_AUTH: "1" } },
+      gcpProject: { ...base, env: { GOOGLE_CLOUD_PROJECT: "proj" } },
+      gcpLocation: { ...base, env: { GOOGLE_CLOUD_LOCATION: "us-central1" } },
+    });
+    expect(families).toMatchObject({
+      antigravity: "antigravity",
+      custom: "antigravity",
+      versioned: "antigravity",
+      blankHome: "antigravity",
+    });
+    const ignored = [
+      "disabled", "noExtends", "noAcp", "otherBinary",
+      "geminiDir", "geminiDirEq", "appDataDir", "appDataDirEq", "cliDirName", "endpoint", "stubby",
+      "ownHome", "ownProfile", "apiKey", "googleKey", "adcCreds", "adcAuth", "gcpProject", "gcpLocation",
+    ];
+    for (const id of ignored) expect(families[id], id).toBeUndefined();
+
+    // Custom ACP profiles stay routed even when the built-in antigravity entry is disabled.
+    const builtInOff = familiesFromConfig({ antigravity: { enabled: false }, custom: base });
+    expect(builtInOff.antigravity).toBeUndefined();
+    expect(builtInOff.custom).toBe("antigravity");
+
+    expect(acpCommand("antigravity", base)).toBe("/home/me/.local/bin/agy");
+    expect(acpCommand("antigravity", { extends: "acp", command: ["cursor-agent", "acp"] })).toBeNull();
+    expect(acpCommand("cursor", base)).toBeNull();
+    expect(acpCommand("grok", base)).toBeNull();
+  });
+
+  it("resolves the agy binary from the built-in provider, falling back to custom ACP profiles and PATH", async () => {
+    const { antigravityBinary } = await vi.importActual<typeof import("./binaries")>("./binaries");
+    const dir = await mkdtemp(join(tmpdir(), "zerosub-agy-bin-"));
+    const prev = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = dir;
+    try {
+      expect(await antigravityBinary()).toBe("agy");
+
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "config.json"), JSON.stringify({
+        agents: {
+          providers: {
+            "antigravity-custom": { extends: "acp", command: ["/opt/local/bin/agy", "acp", "--agent", "custom"] },
+          },
+        },
+      }));
+      expect(await antigravityBinary()).toBe("/opt/local/bin/agy");
+
+      await writeFile(join(dir, "config.json"), JSON.stringify({
+        agents: {
+          providers: {
+            antigravity: { command: ["/usr/local/bin/agy", "acp"] },
+            "antigravity-custom": { extends: "acp", command: ["/opt/local/bin/agy", "acp", "--agent", "custom"] },
+          },
+        },
+      }));
+      expect(await antigravityBinary()).toBe("/usr/local/bin/agy");
+
+      await writeFile(join(dir, "config.json"), JSON.stringify({
+        agents: {
+          providers: {
+            antigravity: { enabled: false, command: ["/disabled/agy", "acp"] },
+            "antigravity-custom": { extends: "acp", command: ["/opt/local/bin/agy", "acp", "--agent", "custom"] },
+          },
+        },
+      }));
+      expect(await antigravityBinary()).toBe("/opt/local/bin/agy");
+    } finally {
+      if (prev === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prev;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform !== "linux")("keeps the CLI environment and isolates the added sign-in", async () => {
