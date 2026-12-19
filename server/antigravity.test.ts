@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -526,14 +526,18 @@ describe("Antigravity accounts", () => {
       await expect(service.importAntigravityAccount(join(root, ".gemini"))).rejects.toThrow("CLI login");
 
       const work = await agyFolder(".gemini.work");
-      // Both shells' forms, with the full path: neither expands a `~` inside an argument.
+      // The machine to run it on, then one command a line, with the full path: no shell expands a `~`
+      // inside an argument.
+      const commands = process.platform === "win32"
+        ? `PowerShell:  $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy "--gemini_dir=${work}"\nGit Bash:    AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy "--gemini_dir=${work}"`
+        : `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy "--gemini_dir=${work}"`;
       await expect(service.importAntigravityAccount(work)).rejects.toThrow(
-        `agy isn't signed in with ${shownPath(work)}. Sign in there first: AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy "--gemini_dir=${work}" (in PowerShell, $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy "--gemini_dir=${work}"), or add the account with a Google sign-in instead.`,
+        `agy isn't signed in with ${shownPath(work)}. Sign it in first, in a terminal on ${hostname()}, where Paseo's daemon runs:\n\n${commands}\n\nOr add the account with a Google sign-in instead.`,
       );
       const legacy = join(root, "legacy");
       await mkdir(join(legacy, ".gemini", "antigravity-cli"), { recursive: true });
       // The sign-in command names the folder agy runs on, the `.gemini` in a home.
-      await expect(service.importAntigravityAccount(legacy)).rejects.toThrow(`agy "--gemini_dir=${join(legacy, ".gemini")}")`);
+      await expect(service.importAntigravityAccount(legacy)).rejects.toThrow(`agy "--gemini_dir=${join(legacy, ".gemini")}"\n`);
       identify.mockRejectedValueOnce(new Error("agy crashed"));
       await expect(service.importAntigravityAccount(work)).rejects.toThrow(`ZeroSub couldn't tell whether ${shownPath(work)} is signed in: agy crashed`);
       // A removed gateway account's folder isn't asked who it is: agy would sign in there with its key.

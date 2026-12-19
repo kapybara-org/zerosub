@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
@@ -6498,10 +6499,13 @@ export class Service {
       throw new Error(`ZeroSub couldn't tell whether ${shown} is signed in: ${describe(error)}`);
     });
     if (!identity.signedIn) {
-      // The full path: no shell expands a `~` inside an argument.
+      // The app may run on another machine than the daemon, whose paths these are. The full path: no
+      // shell expands a `~` inside an argument.
       const dir = `"--gemini_dir=${await geminiDir(home)}"`;
+      const posix = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy ${dir}`;
+      const commands = process.platform === "win32" ? `PowerShell:  $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy ${dir}\nGit Bash:    ${posix}` : posix;
       throw new Error(
-        `agy isn't signed in with ${shown}. Sign in there first: AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy ${dir} (in PowerShell, $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy ${dir}), or add the account with a Google sign-in instead.`,
+        `agy isn't signed in with ${shown}. Sign it in first, in a terminal on ${hostname()}, where Paseo's daemon runs:\n\n${commands}\n\nOr add the account with a Google sign-in instead.`,
       );
     }
     if (!identity.identity) throw new Error(`${shown} is signed in, but its sign-in names no Google account, so ZeroSub can't tell it from the others.`);
