@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import { writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -91,6 +91,58 @@ describe("an OpenAI API-key account", () => {
       expect(responses.requests).toEqual([]);
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("takes a ChatGPT sign-in for no key, though its login keeps the one it exchanged its tokens for", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-codex-key-"));
+    try {
+      const adapter = new CodexAdapter();
+      const tokens = { id_token: "id", access_token: "access", refresh_token: "refresh", account_id: "account" };
+      const write = (auth: object) => writeFileSync(join(home, "auth.json"), JSON.stringify(auth));
+      // What Codex's browser ChatGPT login writes, and what it wrote before it said which login it was.
+      write({ auth_mode: "chatgpt", OPENAI_API_KEY: KEY, tokens, last_refresh: "2026-12-01T00:00:00Z" });
+      expect(await adapter.api(home)).toBeNull();
+      write({ OPENAI_API_KEY: KEY, tokens, last_refresh: "2026-12-01T00:00:00Z" });
+      expect(await adapter.api(home)).toBeNull();
+      // An API-key login from then: the key alone.
+      write({ OPENAI_API_KEY: KEY, tokens: null, last_refresh: null });
+      expect(await adapter.api(home)).toEqual({ keyHint: "3333", baseUrl: null });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("never has cleanup delete an earlier run's unfinished ChatGPT sign-in that holds such a key", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-codex-cleanup-"));
+    const previous = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = root;
+    const home = join(root, "zerosub", "homes", "codex-aaaaaaaaaaaa");
+    const store = new StateStore(join(root, "zerosub", "state.json"));
+    const adapter = new CodexAdapter();
+    const service = new Service(
+      { claude: adapter as never, codex: adapter, pi: absentPi() },
+      store,
+      { resolve: async () => ({ codex: "codex" as const }) } as unknown as FamilyResolver,
+      { locate: async () => null } as unknown as Reopener,
+    );
+    try {
+      await mkdir(home, { recursive: true });
+      writeFileSync(join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: KEY, tokens: { refresh_token: "refresh" } }));
+      await store.update((draft) => void (draft.cleanup[home] = { family: "codex", accountId: "codex-aaaaaaaaaaaa", why: "unfinished", at: "x" }));
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const paseo = { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }), ref: () => ({ refresh: async () => null }) } };
+      await service.cleanUpHomes(paseo as never);
+      // Codex says it's signed in, so it may be an account the registry lost: only its entry goes.
+      expect(responses.requests.map((request) => request.method)).not.toContain("account/logout");
+      expect(existsSync(join(home, "auth.json"))).toBe(true);
+      expect((await store.read()).cleanup).toEqual({});
+    } finally {
+      vi.restoreAllMocks();
+      await service.stop();
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 

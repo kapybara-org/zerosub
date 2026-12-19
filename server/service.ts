@@ -99,7 +99,7 @@ import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
 import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainHome, claudeMainSignedIn, claudeMainsOnDisk, forgetSyncs, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
 import { Mutex } from "./json-file";
-import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
+import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, detectOpenAiKeyRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
@@ -1960,10 +1960,12 @@ export class Service {
     const accountId = recorded?.accountId ?? this.unrecordedOn(ranOn, agentId, event.agent.provider, family) ?? null;
     if (accountId) this.activeAt.set(accountId, Date.now());
     // An Azure OpenAI or AWS Bedrock account fails on the API's errors, not the subscription's
-    // notices, and only a failed turn's (see `detectAzureLimit` and `detectBedrockLimit`).
+    // notices, and only a failed turn's (see `detectAzureLimit` and `detectBedrockLimit`). So does
+    // an added OpenAI API-key account, refused only in OpenAI's own words (`detectOpenAiKeyRefusal`).
     const ranAccount = findAccount(ranOn, accountId);
     const azure = ranAccount !== undefined && isAzureAccount(ranAccount);
     const bedrock = ranAccount !== undefined && isBedrockAccount(ranAccount);
+    const openAiKey = ranAccount !== undefined && !azure && ranAccount.family === "codex" && ranAccount.auth === "api";
     if (azure && accountId) void this.countAzureTurn(context.paseo, agentId, accountId).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
     if (bedrock && accountId) {
       const startedAt = this.turnStartedAt.get(agentId) ?? endedAt - 60 * 60_000;
@@ -2001,9 +2003,15 @@ export class Service {
         if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
         return;
       }
-      const hit = azure ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
+      const hit = azure || openAiKey ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
-      const refusal = azure ? detectAzureSignOut(turn) : bedrock ? (bedrockRefusal?.message ?? null) : adapter.detectSignOut(turn);
+      const refusal = azure
+        ? detectAzureSignOut(turn)
+        : openAiKey
+          ? detectOpenAiKeyRefusal(turn)
+          : bedrock
+            ? (bedrockRefusal?.message ?? null)
+            : adapter.detectSignOut(turn);
       const problem: Problem | null = hit
         ? { kind: "limit", hit }
         : refusal && (await this.signedOutFor(agentId, accountId, refusal, bedrockRefusal?.model === true))

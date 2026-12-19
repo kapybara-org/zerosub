@@ -15,7 +15,7 @@ import type { FamilyResolver } from "./families";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
 import { StateStore, StoredAccountSchema, findAccount, type StoredAccount } from "./state";
-import { AZURE_RATE_LIMIT_MS, detectCodexLimit, detectCodexSignOut } from "./limits";
+import { AZURE_QUOTA_MS, AZURE_RATE_LIMIT_MS, detectCodexLimit, detectCodexSignOut } from "./limits";
 
 const ENDPOINT = "https://example-resource.openai.azure.com/openai/v1";
 const KEY = "azure-secret-key-0123456789abcdef";
@@ -223,6 +223,51 @@ describe("Azure OpenAI accounts in the service", () => {
     const until = Date.parse(account.limitedUntil ?? "");
     expect(until - before).toBeGreaterThanOrEqual(AZURE_RATE_LIMIT_MS - 1_000);
     expect(until - before).toBeLessThanOrEqual(AZURE_RATE_LIMIT_MS + 5_000);
+  });
+});
+
+describe("an added OpenAI API-key account's failed turns", () => {
+  /** agent-1's session open on an OpenAI API-key account, and a way to fail that agent's turn. */
+  async function onOpenAiKey() {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const { service, store } = setUp();
+    const home = join(root, "paseo", "zerosub", "homes", "codex-openai");
+    await mkdir(home, { recursive: true });
+    const key = codexAccount({ id: "codex-openai", kind: "managed", home, auth: "api", identity: "api|openai|0123456789abcdef", label: "OpenAI" });
+    await store.update((draft) => void draft.accounts.push(key));
+    const { paseo } = fakePaseo();
+    await service.setAgentAccount(paseo as never, "agent-1", key.id).catch(() => undefined);
+    await service.onSessionOpen(
+      { agentId: "agent-1", provider: "codex", reason: "create", purpose: "interactive", env: {}, workspaceId: "w", cwd: root } as never,
+      { paseo } as never,
+    );
+    const fail = (message: string) =>
+      service.onTurnEnded({ agent: { id: "agent-1", provider: "codex" }, turnId: "turn-1", outcome: { kind: "failed", error: { message } }, timeline: [] } as never, { paseo } as never);
+    const account = async () => findAccount(await store.read(), key.id)!;
+    return { fail, account };
+  }
+
+  it("signs it out once OpenAI refuses the key, and not on another service's 401", async () => {
+    const t = await onOpenAiKey();
+    // The key can't be asked about again, so a 401 that isn't OpenAI's own refusal changes nothing.
+    await t.fail("MCP client for github failed to start: HTTP 401 Unauthorized");
+    expect(await t.account()).toMatchObject({ signedIn: true, limitedUntil: null });
+    // As Codex reports it, the masked key at its full length running it past a short notice.
+    await t.fail(
+      `unexpected status 401 Unauthorized: Incorrect API key provided: sk-proj-${"*".repeat(152)}3333. You can find your API key at https://platform.openai.com/account/api-keys., url: https://api.openai.com/v1/responses, cf-ray: a40d95aa6bfcb8db-SEA, request id: req_0123456789abcdef0123456789abcdef`,
+    );
+    expect(await t.account()).toMatchObject({ signedIn: false });
+  });
+
+  it("sets it aside for a minute after a rate limit, and half an hour once its credit is out", async () => {
+    const t = await onOpenAiKey();
+    const before = Date.now();
+    await t.fail("exceeded retry limit, last status: 429 Too Many Requests, request id: req_abc");
+    expect(await t.account()).toMatchObject({ signedIn: true, limitKind: "window" });
+    expect(Date.parse((await t.account()).limitedUntil ?? "") - before).toBeLessThanOrEqual(AZURE_RATE_LIMIT_MS + 5_000);
+    await t.fail("Quota exceeded. Check your plan and billing details.");
+    expect(await t.account()).toMatchObject({ signedIn: true, limitKind: "budget" });
+    expect(Date.parse((await t.account()).limitedUntil ?? "") - before).toBeGreaterThanOrEqual(AZURE_QUOTA_MS - 1_000);
   });
 });
 

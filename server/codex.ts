@@ -376,8 +376,11 @@ export class CodexAdapter implements FamilyAdapter {
   /** An OpenAI API-key account's key, reduced to a hint; null for a ChatGPT sign-in, an Azure account or the CLI login. */
   async api(home: string | null): Promise<ApiSummary | null> {
     if (!home || isAzureHome(home)) return null;
-    const auth = (await readJson(join(home, "auth.json")).catch(() => undefined)) as { OPENAI_API_KEY?: unknown } | undefined;
-    const key = typeof auth?.OPENAI_API_KEY === "string" ? auth.OPENAI_API_KEY.trim() : "";
+    const auth = (await readJson(join(home, "auth.json")).catch(() => undefined)) as { auth_mode?: unknown; OPENAI_API_KEY?: unknown; tokens?: unknown } | null | undefined;
+    // A ChatGPT sign-in can keep a key too, one its login exchanged its tokens for: only Codex's
+    // API-key login counts. Codex before `auth_mode` took a key with tokens beside it for a ChatGPT sign-in.
+    if (!auth || (auth.auth_mode == null ? auth.tokens != null : auth.auth_mode !== "apikey")) return null;
+    const key = typeof auth.OPENAI_API_KEY === "string" ? auth.OPENAI_API_KEY.trim() : "";
     if (!key) return null;
     return { keyHint: key.length >= KEY_HINT_MIN_LENGTH ? key.slice(-4) : "", baseUrl: null };
   }
