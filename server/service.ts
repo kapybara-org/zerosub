@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type {
@@ -53,6 +54,7 @@ import {
   type AgentTimelineItem,
   type FamilyAdapter,
   type Identity,
+  type LaunchWrap,
   type LimitHit,
   type LimitKind,
   type LoginHandle,
@@ -60,7 +62,7 @@ import {
   type RedeemReply,
   type UsageRead,
 } from "./adapter";
-import { normalizeAntigravityGatewayUrl } from "./antigravity";
+import { geminiDir, isGatewayHome, normalizeAntigravityGatewayUrl } from "./antigravity";
 import { FamilyResolver, claudeCliFolderEnv, claudeMainDirs, claudeMainEnvs, claudeMainsSupported, claudeMainOf, setAccountHomes, setClaudeMains } from "./families";
 import { sameAccountIdentity, withoutWorkspace } from "./account-identity";
 import { ApiUsageStore, currentMonth, type ApiUsageFile } from "./api-usage";
@@ -103,12 +105,12 @@ import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
-import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
+import { chooseHomesDir, chooseImportedAntigravityHome, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, offersModel, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -535,6 +537,9 @@ function dropNextPick(state: StoredState, account: StoredAccount): void {
   if (state.nextAgent[account.family]?.accountId === account.id) state.nextAgent[account.family] = null;
 }
 
+/** A session open as Paseo 0.18 and later take it: behind a launch wrap (see `FamilyAdapter.launchWrap`). */
+type SessionOpen = PluginSessionOpenRequest & { wrap?: LaunchWrap };
+
 /**
  * Whether a session may take the "next new agent" pick: one of the user's own agents, which always
  * open in a workspace. Paseo's helpers for branch names, commit messages and PR text open in none.
@@ -862,10 +867,10 @@ export class Service {
       if (login.finishedAt && now - login.finishedAt > LOGIN_TTL_MS) this.logins.delete(id);
       else if (!login.finishedAt && now - Date.parse(login.view.startedAt) > LOGIN_TTL_MS) void this.cancelLogin(id);
     }
-    // Keep added Claude and Pi homes in step with main (shared entries, generated settings; a Pi home's
-    // sign-ins too) even when they're only used from a terminal, which ZeroSub never sees start.
+    // Keep added Claude, Pi and Antigravity homes in step with main (shared entries, generated settings;
+    // a Pi home's sign-ins too) even when they're only used from a terminal, which ZeroSub never sees start.
     for (const account of (await this.store.read()).accounts) {
-      if ((account.family === "claude" || account.family === "pi") && account.kind === "managed" && account.home && !this.moving.has(account.id)) {
+      if ((account.family === "claude" || account.family === "pi" || account.family === "antigravity") && account.kind === "managed" && account.home && !this.moving.has(account.id)) {
         await this.adapters[account.family]
           .prepareHome(account.home, this.stillHas(account))
           .catch((error: unknown) => log(`could not refresh the home of ${account.label}`, error));
@@ -1604,7 +1609,7 @@ export class Service {
     request: PluginSessionOpenRequest,
     context: PluginHookContext,
     abandoned?: AbortSignal,
-  ): Promise<PluginSessionOpenRequest | undefined> {
+  ): Promise<SessionOpen | undefined> {
     if (request.purpose !== "interactive") return this.route(request, context);
     const { agentId } = request;
     const opening: Opening = { startedAt: Date.now() };
@@ -1730,7 +1735,7 @@ export class Service {
     context: PluginHookContext,
     opening?: Opening,
     abandoned?: AbortSignal,
-  ): Promise<PluginSessionOpenRequest | undefined> {
+  ): Promise<SessionOpen | undefined> {
     this.attach(context.paseo);
     this.noteAccountHomes(await this.store.read());
     const family = (await this.families.resolve(context.paseo))[request.provider];
@@ -1744,6 +1749,8 @@ export class Service {
       return undefined;
     }
     const adapter = this.adapters[family];
+    // Added accounts start behind a launch wrap (see `FamilyAdapter.launchWrap`).
+    const refused = adapter.launchWrap ? await this.wrapRefused(context.paseo, request) : null;
     // A move a stop cut short is finished first, so no session opens on a folder that has moved.
     if (this.hasRecordedMoves(await this.store.read())) await this.finishRecordedMoves();
     const now = Date.now();
@@ -1802,6 +1809,13 @@ export class Service {
       console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: no account is signed in in ${shownPath(main)}`);
       return undefined;
     }
+    if (refused && first.account.kind === "managed") {
+      // Decided before anything is recorded: the session runs on the CLI login, as for a family that
+      // isn't available, and its binding and the next agent's pick wait for a session Paseo can wrap.
+      if (opening) opening.unavailable = true;
+      console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: ${refused} (${request.reason})`);
+      return undefined;
+    }
     if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent");
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
@@ -1818,6 +1832,12 @@ export class Service {
       }
     };
 
+    // An Antigravity conversation reopens from main's: the account it leaves gives main what it still
+    // holds of its own, now that its agy has closed (see `prepareAntigravityHome`).
+    const leaving = family === "antigravity" ? findAccount(state, state.sessions[request.agentId]?.accountId) : undefined;
+    if (leaving && leaving.id !== first.account.id && leaving.kind === "managed" && leaving.home && !this.moving.has(leaving.id)) {
+      await adapter.prepareHome(leaving.home, this.stillHas(leaving)).catch((error: unknown) => log(`could not refresh the home of ${leaving.label}`, error));
+    }
     await prepare(first.account);
     const seenBinding = state.bindings[request.agentId]?.accountId;
     const bindingChanged = (bind: Binding | null) => bind !== null && seenBinding !== bind.accountId;
@@ -1829,6 +1849,7 @@ export class Service {
         // finds it taken or changed since it decided decides again on what's there now.
         if (decision.nextPick && !samePick(draft.nextAgent[family], decision.nextPick)) {
           decision = chooseAccount(this.scopedState(draft, main), input) ?? { ...first, nextPick: undefined };
+          if (refused && decision.account.kind === "managed") decision = { ...first, nextPick: undefined };
         }
         if (decision.nextPick) draft.nextAgent[family] = null;
         const { bind } = decision;
@@ -1885,7 +1906,32 @@ export class Service {
       const through = await this.cliFolderClearText(request.provider, account, home);
       if (through) throw new Error(`${account.label} sends its key over plain http://, and for ${request.provider} it would go through ${maskProxy(through)}, which could read it.`);
     }
-    return { ...request, env: applyEnv(patch, request.env) };
+    const wrap = home && adapter.launchWrap ? await adapter.launchWrap(home) : undefined;
+    return { ...request, env: applyEnv(patch, request.env), ...(wrap ? { wrap } : {}) };
+  }
+
+  /**
+   * Why Paseo can't start this session behind a launch wrap of ours, if it can't: Paseo before 0.18
+   * drops a wrap it doesn't know, which would start an account's session in the CLI login's folder,
+   * and a `wrap` already on the request is another plugin's, which Paseo won't let a second replace.
+   */
+  private async wrapRefused(paseo: PaseoApi, request: PluginSessionOpenRequest): Promise<string | null> {
+    if ("wrap" in request && request.wrap !== undefined) return "another plugin starts it behind its own launcher";
+    if (!(await this.takesLaunchWrap(paseo, request.provider))) return "starting it in an added account's folder needs Paseo 0.18 or later";
+    return null;
+  }
+
+  /** Providers Paseo has said it starts behind a launch wrap. One that hasn't is asked again next time. */
+  private readonly wrapped = new Set<string>();
+
+  private async takesLaunchWrap(paseo: PaseoApi, provider: string): Promise<boolean> {
+    if (this.wrapped.has(provider)) return true;
+    // A Paseo without the providers API predates launch wraps.
+    const snapshot = await paseo.providers?.snapshot().catch(() => null);
+    const entry = snapshot?.entries.find((candidate) => candidate.provider === provider);
+    if (!entry || !("launchWrap" in entry) || entry.launchWrap !== true) return false;
+    this.wrapped.add(provider);
+    return true;
   }
 
   /**
@@ -4822,6 +4868,7 @@ export class Service {
         pendingAccountId: pending,
         waiting: !pending ? null : this.movesWhen(state, agent, family, pending, accountId, canReopen, now),
         movable: this.adapters[family].portable || !agent.hasHistory,
+        withoutModel: accountsOf(state, family).filter((account) => !offersModel(account, agent.model ?? this.agentModels.get(agent.id))).map((account) => account.id),
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
@@ -4849,7 +4896,8 @@ export class Service {
         }
         if (account.kind === "main" && adapter.mainApi && adapter.api) apis.set(account.id, await adapter.api(null).catch(() => null));
         if (account.kind !== "managed" || !account.home) return;
-        if (adapter.homesInUse && !(await isOwnHome(account.home))) external.add(account.id);
+        // Antigravity's homes don't move, but one added from a folder stays outside `homes/`.
+        if ((adapter.homesInUse || account.family === "antigravity") && !(await isOwnHome(account.home))) external.add(account.id);
         if (adapter.sessionsShared) sessions.set(account.id, await adapter.sessionsShared(account.home).catch(() => false));
         if (account.auth === "api" && adapter.api) apis.set(account.id, await adapter.api(account.home).catch(() => null));
         if (isAzureAccount(account)) {
@@ -5358,6 +5406,10 @@ export class Service {
       );
     }
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
+    // Routing passes over an account whose plan lacks the agent's model: the agent couldn't reopen there.
+    if (!offersModel(target, await this.modelOf(paseo, agentId))) {
+      throw new Error(`${target.label}'s plan doesn't offer this agent's model. Pick another account, or another model first.`);
+    }
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
     // limit couldn't follow: refused rather than ignored.
     if (allowLimited && !adapter.portable) throw new Error(`${FAMILY_LABEL[family]} agents can't be kept on an account past its limit.`);
@@ -6472,6 +6524,55 @@ export class Service {
   }
 
   /**
+   * Adds a folder agy is signed in with already as an Antigravity account, where it is. Removing the
+   * account later only takes it out of ZeroSub, as for any folder outside `homes/`. Refused, saying
+   * why, for a folder `chooseImportedAntigravityHome` turns down, one that isn't signed in, or one
+   * signed in as an account here already. Returns the new account's ID.
+   */
+  async importAntigravityAccount(input: string): Promise<string> {
+    const home = await chooseImportedAntigravityHome(input, (await this.store.read()).accounts);
+    const shown = shownPath(home);
+    if ([...this.logins.values()].some((login) => login.home === home && !login.finishedAt)) throw new Error(`${shown} is being signed in right now.`);
+    // A removed gateway account's home, waiting in `homes/` to be deleted: agy signs in there with its
+    // key, so it would pass for a Google sign-in.
+    if (isGatewayHome(home)) throw new Error(`${shown} is an Antigravity gateway account's folder, not one signed in with Google. Add it again with "Gateway API key" instead.`);
+    const identity = await this.adapters.antigravity.identity(home).catch((error: unknown) => {
+      throw new Error(`ZeroSub couldn't tell whether ${shown} is signed in: ${describe(error)}`);
+    });
+    if (!identity.signedIn) {
+      // The app may run on another machine than the daemon, whose paths these are. The full path: no
+      // shell expands a `~` inside an argument.
+      const dir = `"--gemini_dir=${await geminiDir(home)}"`;
+      const posix = `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy ${dir}`;
+      const commands = process.platform === "win32" ? `PowerShell:  $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy ${dir}\nGit Bash:    ${posix}` : posix;
+      throw new Error(
+        `agy isn't signed in with ${shown}. Sign it in first, in a terminal on ${hostname()}, where Paseo's daemon runs:\n\n${commands}\n\nOr add the account with a Google sign-in instead.`,
+      );
+    }
+    if (!identity.identity) throw new Error(`${shown} is signed in, but its sign-in names no Google account, so ZeroSub can't tell it from the others.`);
+    let account: StoredAccount | undefined;
+    await this.store.update((draft) => {
+      if (draft.accounts.some((entry) => entry.home && resolve(entry.home) === home)) throw new Error(`${shown} is already added.`);
+      const duplicate = managedLoginDuplicate(draft, "antigravity", identity);
+      if (duplicate) throw new Error(`${identity.email ?? shown} is already added as "${duplicate.label}".`);
+      // A folder of ZeroSub's own gets its ID back: a managed account's ID matches its folder's name there.
+      const name = basename(home);
+      const id = inHomesDir(home) && /^antigravity-[0-9a-f]{12}$/.test(name) && !findAccount(draft, name) ? name : `antigravity-${randomBytes(6).toString("hex")}`;
+      account = newAccount({ id, family: "antigravity", kind: "managed", home });
+      draft.accounts.push(account);
+      applyIdentity(account, identity, draft);
+      enforceSubscriptionLoginPair(draft, account, this.adapters.antigravity.portable);
+      // A removed account's folder that's back isn't cleaned up after all.
+      for (const folder of Object.keys(draft.cleanup)) if (resolve(folder) === home) delete draft.cleanup[folder];
+    });
+    const added = account!;
+    this.identityCheckedAt.set(added.id, Date.now());
+    console.log(`[ZeroSub] added ${home}, signed in already, as ${added.label}`);
+    void this.refreshUsage(added.id, true).catch(() => undefined);
+    return added.id;
+  }
+
+  /**
    * Adds back a Pi account from its folder, which ZeroSub set up and kept when the account was
    * removed (outside `homes/`, removing one only unregisters it): its key, base URL and proxy are
    * still in its `zerosub.json`. The folder stays where it is, unless it's in `homes/` or a folder
@@ -7386,6 +7487,7 @@ function applyIdentityFields(account: StoredAccount, identity: Identity, state: 
   account.plan = identity.plan ?? account.plan;
   account.organization = identity.organization ?? account.organization;
   if (!vaguer) account.identity = account.family === "antigravity" ? identity.identity : identity.identity ?? account.identity;
+  if (account.family === "antigravity") account.models = identity.models;
   // An identity without an email (Pi's) has nothing better to call an account that has a name.
   if ((account.autoLabel && (identity.email || !account.label)) || !account.label) {
     account.label = suggestLabel(account, state);

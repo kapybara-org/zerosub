@@ -1,14 +1,15 @@
 import { link, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FamilyAdapter, Identity, LoginHandle } from "./adapter";
 import type { FamilyResolver } from "./families";
 import { claudeHomeHoldsAccount } from "./homes";
-import { chooseHomesDir } from "./placement";
+import { shownPath } from "./paths";
+import { chooseHomesDir, chooseImportedAntigravityHome } from "./placement";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
-import { MAIN_ACCOUNT_ID, StateStore, findAccount, type StoredState } from "./state";
+import { MAIN_ACCOUNT_ID, StateStore, findAccount, type StoredAccount, type StoredState } from "./state";
 import { absentPi } from "./fakes.test-support";
 
 // Added Claude accounts are signed in inside ZeroSub's own homes/, then kept in a folder of the
@@ -895,5 +896,63 @@ describe("adding a folder that's already signed in", () => {
     expect((await store.read()).cleanup).toEqual({});
     expect(await homeOf(store, "claude-aaaaaaaaaaaa")).toBe(join(kept(), "claude-ada"));
     expect([...fake.keychain]).toEqual([[join(kept(), "claude-ada"), "token"]]);
+  });
+});
+
+describe("adding a folder agy uses", () => {
+  const home = () => join(root, "user");
+  const agyFolder = async (path: string) => {
+    await mkdir(join(path, "antigravity-cli"), { recursive: true });
+    return path;
+  };
+  const account = (id: string, folder: string) => ({ id, label: id, home: folder }) as StoredAccount;
+  const refusal = (input: string, accounts: StoredAccount[] = []) =>
+    chooseImportedAntigravityHome(input, accounts).then(() => "added", (error: Error) => error.message);
+
+  beforeEach(() => {
+    vi.stubEnv(process.platform === "win32" ? "USERPROFILE" : "HOME", home());
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("takes one agy was started with, or a home holding .gemini, as it is", async () => {
+    const work = await agyFolder(join(root, "elsewhere", ".gemini.work"));
+    expect(await chooseImportedAntigravityHome(work, [])).toBe(work);
+    const oldHome = join(root, "elsewhere", "old-home");
+    await agyFolder(join(oldHome, ".gemini"));
+    expect(await chooseImportedAntigravityHome(oldHome, [])).toBe(oldHome);
+  });
+
+  it("refuses a folder it can't add, saying why", async () => {
+    const work = await agyFolder(join(root, "elsewhere", ".gemini.work"));
+    await agyFolder(join(home(), ".gemini"));
+    await mkdir(join(root, "elsewhere", "project"), { recursive: true });
+    await writeFile(join(root, "a-file"), "");
+    const added = [account("Work", work)];
+
+    expect(await refusal("relative/folder")).toMatch("Enter a full path");
+    expect(await refusal(home())).toMatch("the CLI login's own folder");
+    expect(await refusal(join(home(), ".gemini"))).toMatch("the CLI login's own folder");
+    expect(await refusal(work, added)).toMatch("is already added, as Work");
+    expect(await refusal(join(work, "antigravity-cli"), added)).toMatch("inside the folder of Work");
+    expect(await refusal(join(root, "elsewhere"), added)).toMatch("holds the folder of Work");
+    expect(await refusal(resolve("/"))).toMatch("isn't an Antigravity folder");
+    expect(await refusal(join(root, "zerosub", "logs"))).toMatch("inside ZeroSub's own folder");
+    expect(await refusal(join(root, "missing"))).toMatch("There's no folder at");
+    expect(await refusal(join(root, "a-file"))).toMatch("is a file, not a folder");
+    expect(await refusal(join(root, "elsewhere", "project"))).toMatch("no antigravity-cli folder in it");
+  });
+
+  it("refuses a link to the CLI login's own folder", async () => {
+    await agyFolder(join(home(), ".gemini"));
+    const alias = join(root, "gemini-alias");
+    await symlink(join(home(), ".gemini"), alias, "junction");
+    expect(await refusal(alias)).toMatch("the CLI login's own folder");
+    // A home whose `.gemini` is the CLI login's: agy would run on that.
+    const oldHome = join(root, "old-home");
+    await mkdir(oldHome);
+    await symlink(join(home(), ".gemini"), join(oldHome, ".gemini"), "junction");
+    expect(await refusal(oldHome)).toMatch(`${shownPath(oldHome)} is the CLI login's own folder`);
   });
 });

@@ -216,6 +216,52 @@ describe("adding a folder that's signed in already", () => {
   });
 });
 
+describe("adding an Antigravity folder", () => {
+  function setUp() {
+    const store = {
+      state: { accounts: [] as Partial<AccountView>[], logins: [], autoSwitch: true, browserSignIn: true },
+      rpc: vi.fn(),
+      refresh: vi.fn(async () => undefined),
+      watchClosely: () => () => undefined,
+    };
+    const draw = mount(AddAccountModal, {
+      theme,
+      layout: { platform: "web", compact: false },
+      host: { label: "This PC" },
+      multiHost: false,
+      store,
+      family: "antigravity",
+      onClose: () => undefined,
+    } as never);
+    const modes = find(draw(), (element) => typeof element.type === "function" && element.type.name === "ModeStep");
+    const shown = [...elements(mount(modes.type as (props: unknown) => ReactNode, modes.props)())];
+    const choices = shown.flatMap((element) => (typeof element.props.title === "string" ? [element.props.title] : []));
+    (modes.props.onImport as () => void)();
+    const step = find(draw(), (element) => typeof element.type === "function" && element.type.name === "ImportStep");
+    const fill = mount(step.type as (props: unknown) => ReactNode, step.props);
+    const type = (text: string) => (find(fill(), (element) => element.type === "TextInput").props.onChangeText as (text: string) => void)(text);
+    const add = () => find(fill(), (element) => element.type === "Button" && element.props.label === "Add account");
+    return { store, draw, fill, type, add, choices };
+  }
+
+  it("offers a signed-in agy folder beside Google sign-in and a gateway", () => {
+    const { choices, fill } = setUp();
+    expect(choices).toEqual(["Google sign-in", "Gateway API key", "A folder that's signed in already"]);
+    expect(find(fill(), (element) => element.type === "TextInput").props.placeholder).toBe("~/.gemini.work");
+    expect(textOf(fill())).toContain("--gemini_dir");
+  });
+
+  it("adds the folder as an Antigravity account, ready as it was signed in", async () => {
+    const { store, draw, type, add } = setUp();
+    type("~/.gemini.work");
+    store.rpc.mockResolvedValue({ accountId: "antigravity-aaaaaaaaaaaa" });
+    store.state.accounts = [{ id: "antigravity-aaaaaaaaaaaa", label: "person", email: "person@example.test", status: "ready" }];
+    (add().props.onPress as () => void)();
+    await vi.waitFor(() => expect(textOf(draw())).toContain("is ready, signed in as it was. New Antigravity agents"));
+    expect(store.rpc).toHaveBeenCalledWith(expect.objectContaining({ name: "zerosub.accounts.antigravity.import" }), { path: "~/.gemini.work" });
+  });
+});
+
 describe("adding a ChatGPT account", () => {
   function setUp() {
     const store = {

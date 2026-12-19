@@ -13,6 +13,9 @@ const CONFIG_DIRS = [
   "GROK_HOME",
   "CURSOR_CONFIG_DIR",
   "XDG_CONFIG_HOME",
+  // agy has no variable for its folder: it's always the home's `.gemini`.
+  "HOME",
+  "USERPROFILE",
 ];
 
 /**

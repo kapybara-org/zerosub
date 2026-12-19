@@ -45,12 +45,69 @@ function usage(percent: number): Usage {
   };
 }
 
+describe("Antigravity accounts whose plans offer different models", () => {
+  const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, models: ["gemini-4-neon", "gemini-helium"] });
+  const pro = account({ id: "pro", family: "antigravity", models: ["gemini-4-neon", "gemini-helium"], limitedUntil: new Date(NOW + 60_000).toISOString(), limitKind: "window" });
+  const free = account({ id: "free", family: "antigravity", models: ["gemini-helium"], priority: 1 });
+  const state = stateWith([cli, pro, free], {
+    defaults: { ...emptyState().defaults, antigravity: cli.id },
+    bindings: { agent: { accountId: pro.id, source: "user", at: new Date(NOW).toISOString() } },
+  });
+  const input = {
+    agentId: "agent", family: "antigravity" as const, reason: "refresh" as const, now: NOW, autoSwitch: true,
+    balanceNewAgents: true, portable: true, usageOf: () => null,
+  };
+
+  it("moves an agent off a limit only to an account that offers its model", () => {
+    expect(chooseAccount(state, { ...input, model: "gemini-4-neon" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...input, model: "gemini-helium" })?.account.id).toBe(free.id);
+  });
+
+  it("opens a new agent only where its model is offered, and anywhere before the plans are known", () => {
+    const fresh = { ...input, agentId: "new", reason: "create" as const };
+    expect(chooseAccount(state, { ...fresh, model: "gemini-4-neon" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...fresh, model: "gemini-helium" })?.account.id).toBe(free.id);
+    const unknown = stateWith([cli, pro, { ...free, models: undefined }], { defaults: state.defaults });
+    expect(chooseAccount(unknown, { ...fresh, model: "gemini-4-neon" })?.account.id).toBe(free.id);
+  });
+
+  it("keeps agents off a default whose plan lacks their model, balanced or not", () => {
+    const onFree = stateWith([cli, free], { defaults: { ...emptyState().defaults, antigravity: free.id } });
+    const open = { ...input, current: cli.id, model: "gemini-4-neon" };
+    expect(chooseAccount(onFree, open)?.account.id).toBe(cli.id);
+    for (const balanceNewAgents of [true, false]) {
+      const decision = chooseAccount(onFree, { ...open, agentId: "new", reason: "create", current: undefined, balanceNewAgents });
+      expect(decision?.account.id).toBe(cli.id);
+    }
+    expect(chooseAccount(onFree, { ...open, model: "gemini-helium" })?.account.id).toBe(free.id);
+  });
+
+  it("moves a bound agent off an account whose plan lacks its model, keeping the binding for later", () => {
+    const bound = stateWith([cli, free], { bindings: { agent: { accountId: free.id, source: "user", at: new Date(NOW).toISOString() } } });
+    const decision = chooseAccount(bound, { ...input, model: "gemini-4-neon" });
+    expect(decision?.account.id).toBe(cli.id);
+    expect(decision?.bind).toBeNull();
+    expect(decision?.skipped).toMatchObject({ account: { id: free.id }, why: "no_model" });
+    expect(chooseAccount(bound, { ...input, model: "gemini-helium" })?.account.id).toBe(free.id);
+  });
+
+  it("passes over a requested or picked account whose plan lacks the agent's model", () => {
+    const until = new Date(NOW + 60_000).toISOString();
+    const picked = stateWith([cli, free], { nextAgent: { ...emptyState().nextAgent, antigravity: { accountId: free.id, until } } });
+    const fresh = { ...input, agentId: "new", reason: "create" as const, balanceNewAgents: false, model: "gemini-4-neon" };
+    for (const decision of [chooseAccount(picked, { ...fresh, allowNextPick: true }), chooseAccount(stateWith([cli, free]), { ...fresh, requested: free.id })]) {
+      expect(decision?.account.id).toBe(cli.id);
+      expect(decision?.skipped).toBeNull();
+    }
+  });
+});
+
 describe("Antigravity with a missing or signed-out CLI login", () => {
   const gateway = account({ id: "antigravity-gateway", family: "antigravity", auth: "api" });
   const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, signedIn: false });
   const input = {
     agentId: "old", family: "antigravity" as const, now: NOW, autoSwitch: true,
-    balanceNewAgents: false, portable: false, usageOf: () => null,
+    balanceNewAgents: false, portable: true, usageOf: () => null,
   };
 
   it("uses the gateway for new agents and leaves an unrouted CLI conversation on its original launch environment", () => {
@@ -68,6 +125,22 @@ describe("Antigravity with a missing or signed-out CLI login", () => {
     expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(cli.id);
     expect(chooseAccount(state, { ...input, reason: "resume" })?.account.id).toBe(gateway.id);
     expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
+  });
+
+  it("keeps an agent that opened on a gateway there once its session record is gone", () => {
+    const defaults = { ...emptyState().defaults, antigravity: gateway.id };
+    const created = chooseAccount(stateWith([cli, gateway], { defaults }), { ...input, agentId: "new", reason: "create" });
+    expect(created?.account.id).toBe(gateway.id);
+    expect(created?.bind).toMatchObject({ accountId: gateway.id, source: "thread" });
+    const closed = stateWith([cli, gateway], { defaults, bindings: { new: { accountId: gateway.id, source: "thread", at: new Date(NOW).toISOString() } } });
+    expect(chooseAccount(closed, { ...input, agentId: "new", reason: "resume" })?.account.id).toBe(gateway.id);
+    // Agents elsewhere stay free to follow the default: on a Google account, or another family's API key.
+    const google = account({ id: "antigravity-google", family: "antigravity" });
+    const onGoogle = stateWith([gateway, google], { defaults: { ...emptyState().defaults, antigravity: google.id } });
+    expect(chooseAccount(onGoogle, { ...input, agentId: "new", reason: "create" })?.bind).toBeNull();
+    const key = account({ id: "claude-key", auth: "api" });
+    const onKey = stateWith([key], { defaults: { ...emptyState().defaults, claude: key.id } });
+    expect(chooseAccount(onKey, { ...input, family: "claude", agentId: "new", reason: "create" })?.bind).toBeNull();
   });
 
   it("opens new agents on a Google account rather than a gateway added before it when the CLI login can't take them", () => {

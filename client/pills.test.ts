@@ -386,6 +386,18 @@ describe("account pills", () => {
     expect(resetPopover).toHaveBeenCalledWith(pill.store, "work", AGENT);
   });
 
+  it("doesn't offer an account whose plan lacks the agent's model, and says why", async () => {
+    const state = view([account("work", { isDefault: true }), account("free"), account("max")]);
+    state.agents = state.agents.map((route) => ({ ...route, withoutModel: ["free"] }));
+    const pill = await harness(state);
+    const entries = pill.items().flatMap((item) => (item.kind === "item" && item.id.startsWith("account-") ? [item] : []));
+    expect(entries.map((item) => [item.title, item.disabled, item.detail ?? null])).toEqual([
+      ["work", true, "5h – · 7d –"],
+      ["free", true, "Its plan doesn't offer this agent's model"],
+      ["max", false, "5h – · 7d –"],
+    ]);
+  });
+
   it("doesn't offer a banked reset on an account that's signed out", async () => {
     // Usage keeps the resets it last read when a signed-out account reports no windows.
     const resets = { available: 1, usableNow: true, blockedReason: null, expiresAt: null, refills: [], label: null };

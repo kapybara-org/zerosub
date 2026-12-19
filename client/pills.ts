@@ -365,11 +365,12 @@ function menuEntries(
   // Grok conversations stay on their account: the others are listed, not offered.
   const stays = !movable && !HAND_OFF[family];
   const now = Date.now();
+  const withoutModel = new Set(route?.withoutModel);
   const items: MenuEntry[] = accounts.map((account, index) => ({
     kind: "item",
     id: `account-${index}`,
     title: account.id === current.id || movable || stays ? accountName(state, account, now) : `Continue on ${account.label}`,
-    detail: usageLine(account, now),
+    detail: withoutModel.has(account.id) ? "Its plan doesn't offer this agent's model" : usageLine(account, now),
     icon: account.id === current.id ? "CircleCheck" : movable || stays ? "Circle" : "ArrowRightLeft",
     // With automatic switching on, an account at its limit would only pass the agent on (the server refuses it too).
     disabled:
@@ -377,6 +378,7 @@ function menuEntries(
       account.status === "signed_out" ||
       isDisabled(account) ||
       (autoSwitch && account.status === "limited") ||
+      withoutModel.has(account.id) ||
       account.id === current.id,
     behavior: { kind: "action", onPress: choose(account.id, account.label) },
   }));

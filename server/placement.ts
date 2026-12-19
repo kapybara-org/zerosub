@@ -2,7 +2,7 @@ import { access, constants, lstat, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { idSuffix, kindName, slug, type LauncherKind } from "./launchers";
-import { dataDir, homesDir, inHomesDir, launcherDir, mainClaudeDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, piLauncherDir, shownPath } from "./paths";
+import { dataDir, homesDir, inHomesDir, launcherDir, mainAntigravityDir, mainClaudeDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, piLauncherDir, shownPath } from "./paths";
 import type { Homes, StoredAccount } from "./state";
 
 /** The families whose added accounts' homes ZeroSub keeps outside its own folder: Claude's and Pi's. */
@@ -116,6 +116,45 @@ export async function chooseImportedPiHome(input: string, accounts: readonly Sto
   if (!(await stat(join(home, "zerosub.json")).catch(() => null))?.isFile()) {
     throw new Error(`${shown} isn't a Pi account's folder: there's no zerosub.json in it. Add a new account with its API key instead.`);
   }
+  return home;
+}
+
+/**
+ * The folder typed in the app to add as an Antigravity account as it is (see
+ * `Service.importAntigravityAccount`), as a full path. Refused, saying why: a path that isn't full, or
+ * isn't a folder; the CLI login's own; one already added, inside an added account's folder or holding
+ * one; anywhere in ZeroSub's own folder but directly in `homes/`, where a removed account's folder is
+ * kept; and one without the `antigravity-cli` folder agy keeps in a folder it's started with as
+ * `--gemini_dir` (or in a home's `.gemini`), so asking agy about a folder typed by mistake (a project,
+ * say) never leaves its files there.
+ */
+export async function chooseImportedAntigravityHome(input: string, accounts: readonly StoredAccount[]): Promise<string> {
+  const home = typedPath(input.trim(), "~/.gemini.work");
+  const shown = shownPath(home);
+  const notAntigravity = `${shown} isn't an Antigravity folder`;
+  const example = "Enter the folder agy was started with as --gemini_dir.";
+  if (home === resolve("/")) throw new Error(`${notAntigravity}. ${example}`);
+  const cliHome = resolve(mainAntigravityDir());
+  const cliFolder = `${shown} is the CLI login's own folder, which ZeroSub has already as the CLI login.`;
+  // Your home too: agy runs on a home's `.gemini` (see `geminiDir`).
+  if (home === cliHome || home === resolve(homedir())) throw new Error(cliFolder);
+  const added = accounts.find((account) => account.home && resolve(account.home) === home);
+  if (added) throw new Error(`${shown} is already added, as ${added.label}.`);
+  const holder = accounts.find((account) => account.home && within(home, account.home));
+  if (holder) throw new Error(`${shown} is inside the folder of ${holder.label}. Enter the account's folder itself.`);
+  const held = accounts.find((account) => account.home && within(account.home, home));
+  if (held) throw new Error(`${shown} holds the folder of ${held.label}. Enter the folder of the account to add itself.`);
+  if (within(home, dataDir()) && dirname(home) !== homesDir()) throw new Error(`${shown} is inside ZeroSub's own folder (${shownPath(dataDir())}).`);
+  const entry = await stat(home).catch(() => null);
+  if (!entry) throw new Error(`There's no folder at ${shown}.`);
+  if (!entry.isDirectory()) throw new Error(`${shown} is a file, not a folder.`);
+  const isFolder = async (path: string) => (await stat(path).catch(() => null))?.isDirectory() === true;
+  const own = await isFolder(join(home, "antigravity-cli"));
+  if (!own && !(await isFolder(join(home, ".gemini", "antigravity-cli")))) throw new Error(`${notAntigravity}: there's no antigravity-cli folder in it. ${example}`);
+  // The folder agy runs on, a home's `.gemini` (see `geminiDir`), may be a link to the CLI login's.
+  const runsOn = own ? entry : await stat(join(home, ".gemini"));
+  const cliEntry = await stat(cliHome).catch(() => null);
+  if (cliEntry && runsOn.dev === cliEntry.dev && runsOn.ino === cliEntry.ino) throw new Error(cliFolder);
   return home;
 }
 
