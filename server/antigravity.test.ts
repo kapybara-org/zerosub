@@ -526,14 +526,14 @@ describe("Antigravity accounts", () => {
       await expect(service.importAntigravityAccount(join(root, ".gemini"))).rejects.toThrow("CLI login");
 
       const work = await agyFolder(".gemini.work");
-      const signIn = process.platform === "win32" ? '$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy' : "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy";
+      // Both shells' forms, with the full path: neither expands a `~` inside an argument.
       await expect(service.importAntigravityAccount(work)).rejects.toThrow(
-        `agy isn't signed in with ${shownPath(work)}. Sign in there first (${signIn} --gemini_dir=${shownPath(work)}), or add the account with a Google sign-in instead.`,
+        `agy isn't signed in with ${shownPath(work)}. Sign in there first: AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy "--gemini_dir=${work}" (in PowerShell, $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy "--gemini_dir=${work}"), or add the account with a Google sign-in instead.`,
       );
       const legacy = join(root, "legacy");
       await mkdir(join(legacy, ".gemini", "antigravity-cli"), { recursive: true });
       // The sign-in command names the folder agy runs on, the `.gemini` in a home.
-      await expect(service.importAntigravityAccount(legacy)).rejects.toThrow(`--gemini_dir=${shownPath(join(legacy, ".gemini"))})`);
+      await expect(service.importAntigravityAccount(legacy)).rejects.toThrow(`agy "--gemini_dir=${join(legacy, ".gemini")}")`);
       identify.mockRejectedValueOnce(new Error("agy crashed"));
       await expect(service.importAntigravityAccount(work)).rejects.toThrow(`ZeroSub couldn't tell whether ${shownPath(work)} is signed in: agy crashed`);
       // A removed gateway account's folder isn't asked who it is: agy would sign in there with its key.

@@ -6498,10 +6498,11 @@ export class Service {
       throw new Error(`ZeroSub couldn't tell whether ${shown} is signed in: ${describe(error)}`);
     });
     if (!identity.signedIn) {
-      const dir = shownPath(await geminiDir(home));
-      const command =
-        process.platform === "win32" ? `$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy --gemini_dir=${dir}` : `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy --gemini_dir=${dir}`;
-      throw new Error(`agy isn't signed in with ${shown}. Sign in there first (${command}), or add the account with a Google sign-in instead.`);
+      // The full path: no shell expands a `~` inside an argument.
+      const dir = `"--gemini_dir=${await geminiDir(home)}"`;
+      throw new Error(
+        `agy isn't signed in with ${shown}. Sign in there first: AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy ${dir} (in PowerShell, $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"; agy ${dir}), or add the account with a Google sign-in instead.`,
+      );
     }
     if (!identity.identity) throw new Error(`${shown} is signed in, but its sign-in names no Google account, so ZeroSub can't tell it from the others.`);
     let account: StoredAccount | undefined;
