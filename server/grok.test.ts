@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,7 +7,7 @@ import type { FamilyAdapter } from "./adapter";
 import { absentPi } from "./fakes.test-support";
 import { familiesFromConfig, grokCommand, type FamilyResolver } from "./families";
 import { GrokAdapter, GrokLogin, grokUsageProblem, parseGrokAuth, readGrokLogin } from "./grok";
-import { grokPrivate, prepareGrokHome } from "./homes";
+import { grokPrivate, prepareGrokHome, removeHome } from "./homes";
 import { isOwnHome } from "./paths";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
@@ -80,7 +80,7 @@ describe("recognising Grok providers", () => {
 });
 
 describe("prepareGrokHome", () => {
-  it("shares sessions, config and skills but keeps the login and what Grok fetched for the account", async () => {
+  it("shares sessions and skills but keeps the login and what Grok fetched for the account", async () => {
     const main = join(root, "grok");
     const home = join(root, "paseo", "zerosub", "homes", "grok-a");
     process.env.GROK_HOME = main;
@@ -95,15 +95,104 @@ describe("prepareGrokHome", () => {
       const entry = await lstat(join(home, name)).catch(() => null);
       return Boolean(entry?.isSymbolicLink()) && (await readlink(join(home, name))) === join(main, name);
     };
-    for (const name of ["config.toml", "sessions", "skills", "agent_id", "worktrees.db"]) expect(await linked(name), name).toBe(true);
+    for (const name of ["sessions", "skills", "agent_id", "worktrees.db"]) expect(await linked(name), name).toBe(true);
     for (const name of [...own, "logs", "staged"]) expect(await lstat(join(home, name)).catch(() => null), name).toBeNull();
     // `sessions` is made in the CLI login's home, so a session written on any account is there for all.
     expect((await lstat(join(main, "sessions"))).isDirectory()).toBe(true);
   });
 
+  it.skipIf(process.platform !== "linux")("copies policy sources and upgrades old links without replacing account settings", async () => {
+    const main = join(root, "grok");
+    const home = join(root, "paseo", "zerosub", "homes", "grok-a");
+    process.env.GROK_HOME = main;
+    await mkdir(join(main, "hooks"), { recursive: true });
+    await mkdir(home, { recursive: true });
+    await writeFile(join(main, "hooks", "run"), "fixture", { mode: 0o700 });
+    await symlink(join(main, "hooks"), join(home, "hooks"));
+    for (const name of ["hooks-paths", "config.toml", "trusted_folders.toml", "sandbox.toml", "bundled", "bundles"]) {
+      await writeFile(join(main, name), name);
+    }
+    await writeFile(join(home, "config.toml"), "account settings");
+
+    await prepareGrokHome(home, true);
+
+    expect((await lstat(join(home, "hooks"))).isDirectory()).toBe(true);
+    expect((await lstat(join(home, "hooks", "run"))).mode & 0o100).toBe(0o100);
+    for (const name of ["hooks-paths", "trusted_folders.toml", "sandbox.toml", "bundled", "bundles"]) {
+      expect((await lstat(join(home, name))).isFile()).toBe(true);
+      expect(await readFile(join(home, name), "utf8")).toBe(name);
+    }
+    expect(await readFile(join(home, "config.toml"), "utf8")).toBe("account settings");
+    expect(await readFile(join(main, "config.toml"), "utf8")).toBe("config.toml");
+    await writeFile(join(main, "sandbox.toml"), "new native settings");
+    await writeFile(join(home, "trusted_folders.toml"), "account-specific trust");
+    await writeFile(join(main, "trusted_folders.toml"), "new native trust");
+    await writeFile(join(main, "hooks", "run"), "changed hook", { mode: 0o700 });
+    await prepareGrokHome(home, true);
+    expect(await readFile(join(home, "sandbox.toml"), "utf8")).toBe("new native settings");
+    expect(await readFile(join(home, "trusted_folders.toml"), "utf8")).toBe("account-specific trust");
+    expect(await readFile(join(home, "hooks", "run"), "utf8")).toBe("changed hook");
+    expect((await lstat(join(home, "hooks", "run"))).mode & 0o100).toBe(0o100);
+  });
+
+  it.skipIf(process.platform !== "linux")("drops a policy copy once its source is gone, unless the account changed it", async () => {
+    const main = join(root, "grok");
+    const home = join(root, "paseo", "zerosub", "homes", "grok-a");
+    process.env.GROK_HOME = main;
+    await mkdir(join(main, "hooks"), { recursive: true });
+    await writeFile(join(main, "hooks", "run"), "hook", { mode: 0o700 });
+    await writeFile(join(main, "sandbox.toml"), "sandbox");
+    await writeFile(join(main, "trusted_folders.toml"), "trust");
+    await prepareGrokHome(home, true);
+    await writeFile(join(home, "trusted_folders.toml"), "account-specific trust");
+
+    for (const name of ["hooks", "sandbox.toml", "trusted_folders.toml"]) await rm(join(main, name), { recursive: true });
+    await prepareGrokHome(home, true);
+    expect(await lstat(join(home, "hooks")).catch(() => null)).toBeNull();
+    expect(await lstat(join(home, "sandbox.toml")).catch(() => null)).toBeNull();
+    expect(await readFile(join(home, "trusted_folders.toml"), "utf8")).toBe("account-specific trust");
+  });
+
+  it.skipIf(process.platform !== "linux")("refreshes, drops and deletes copies of a read-only policy folder", async () => {
+    const main = join(root, "grok");
+    const home = join(root, "paseo", "zerosub", "homes", "grok-a");
+    process.env.GROK_HOME = main;
+    // Read-only as a Nix store folder is: `cp` keeps that mode on the copy.
+    const folders = [join(main, "hooks"), join(main, "hooks", "guard")];
+    const lock = async (mode: number) => {
+      for (const folder of folders) await chmod(folder, mode);
+    };
+    const addHooks = async () => {
+      await mkdir(folders[1]!, { recursive: true });
+      await writeFile(join(folders[1]!, "run"), "hook");
+      await lock(0o555);
+    };
+    await addHooks();
+    try {
+      await prepareGrokHome(home, true);
+      expect((await lstat(join(home, "hooks", "guard"))).mode & 0o777).toBe(0o555);
+      await writeFile(join(folders[1]!, "run"), "changed hook");
+      await prepareGrokHome(home, true);
+      expect(await readFile(join(home, "hooks", "guard", "run"), "utf8")).toBe("changed hook");
+      expect((await readdir(home)).filter((name) => name.includes(".tmp"))).toEqual([]);
+
+      await lock(0o755);
+      await rm(folders[0]!, { recursive: true });
+      await prepareGrokHome(home, true);
+      expect(await lstat(join(home, "hooks")).catch(() => null)).toBeNull();
+
+      await addHooks();
+      await prepareGrokHome(home, true);
+      await removeHome(home);
+      expect(await lstat(home).catch(() => null)).toBeNull();
+    } finally {
+      await lock(0o755).catch(() => undefined);
+    }
+  });
+
   it("keeps anything that looks like a login private, whatever Grok calls it later", () => {
     for (const name of ["auth-v2.json", "oauth_tokens.json", "client_secret", "leader.log", "x.pid", "a.tmp"]) expect(grokPrivate(name), name).toBe(true);
-    for (const name of ["config.toml", "sessions", "memory-v2", "skills", "plugins", "bin"]) expect(grokPrivate(name), name).toBe(false);
+    for (const name of ["sessions", "memory-v2", "skills", "plugins", "bin"]) expect(grokPrivate(name), name).toBe(false);
   });
 
   it("never lets the CLI login's own home be deleted as an account's", async () => {
@@ -273,6 +362,13 @@ describe("Grok sign-in", () => {
     const failed = new GrokLogin(await fakeGrok("echo 'Error: access denied' >&2; exit 1"), ["login", "--oauth"], process.env);
     expect(await failed.finished).toEqual({ ok: false, message: "Error: access denied" });
   });
+  it("shows the sandbox failure that caused Grok to refuse sign-in", async () => {
+    const cause = "error: sandbox profile resolve failed: hook source path contains a symlink component";
+    const command = await fakeGrok(`printf '%s\\n' '${cause}' 'error: this sandbox could not enforce its deny list on Linux' >&2; exit 1`);
+    const login = new GrokLogin(command, ["login", "--device-auth"], process.env);
+    expect(await login.finished).toEqual({ ok: false, message: cause });
+  });
+
 });
 
 // --------------------------------------------------------------------------- the service with Grok
