@@ -584,16 +584,21 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // its encrypted reasoning can't be read. Only a brand-new agent follows the default.
     const session = state.sessions[input.agentId];
     const unrouted = !input.portable && !fresh && !session ? mainAccount(state, input.family) : undefined;
-    if (input.family === "antigravity" && !input.portable && !fresh) {
+    if (input.family === "antigravity" && !fresh) {
       // A CLI conversation may predate ZeroSub and its account row. Leave the
-      // original launch environment in place instead of opening it on a gateway.
-      const previous = session ? findAccount(state, session.accountId) : unrouted;
-      if (previous?.family !== input.family) return null;
-      account = previous;
+      // original launch environment in place instead of opening it on a gateway,
+      // and one that ran on a gateway on it.
+      const previous = session ? findAccount(state, session.accountId) : mainAccount(state, input.family);
+      if (previous?.auth === "api" || preferred?.auth === "api") {
+        if (previous?.family !== input.family) return null;
+        account = previous;
+      }
     }
     account ??= unrouted ?? preferred;
-    // A thread that can't move is pinned to the account it first opened on.
-    if (account && !input.portable) bind = { accountId: account.id, source: "thread", at };
+    // A thread that can't move is pinned to the account it first opened on, and so is an Antigravity
+    // one on a gateway: once its session record is gone, it would read as a CLI conversation above.
+    const pinned = !input.portable || (input.family === "antigravity" && account?.auth === "api");
+    if (account && pinned) bind = { accountId: account.id, source: "thread", at };
   }
   if (!account) return null;
 
