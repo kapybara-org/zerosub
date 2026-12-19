@@ -13,6 +13,10 @@ export interface CardScroll {
   setDragging(active: boolean): void;
 }
 
+/** How long a finger rests on a header, moving at most `HOLD_SLOP` points, before it picks the card up. */
+const HOLD_MS = 300;
+const HOLD_SLOP = 10;
+
 type Point = { pageX: number; pageY: number };
 type Drag = {
   from: number;
@@ -34,6 +38,8 @@ export function useCardDrag(accounts: AccountView[], family: Family, store: Zero
   const slots = useRef(new Map<string, LayoutRectangle>());
   const active = useRef<Drag | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // A finger on a header that hasn't been held long enough yet to pick the card up (see `grab`).
+  const held = useRef<{ point: Point; timer: ReturnType<typeof setTimeout> } | null>(null);
   const saving = useRef(false);
   const [motion, setPreview] = useState<Preview | null>(null);
   const [pending, setPending] = useState<OrderEntry[] | null>(null);
@@ -44,6 +50,8 @@ export function useCardDrag(accounts: AccountView[], family: Family, store: Zero
   const preview = motion && motion.signature === signature ? motion : null;
 
   const stop = () => {
+    if (held.current) clearTimeout(held.current.timer);
+    held.current = null;
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
     if (active.current) scroll.setDragging(false);
@@ -98,7 +106,16 @@ export function useCardDrag(accounts: AccountView[], family: Family, store: Zero
     });
   };
 
+  /** On the web the card is picked up at once. On a phone the finger rests first, so a swipe over the header still scrolls. */
+  const grab = (from: number, point: Point) => {
+    if (Platform.OS === "web") start(from, point);
+    else held.current = { point, timer: setTimeout(() => { held.current = null; start(from, point); }, HOLD_MS) };
+  };
+
   const move = (point: Point) => {
+    const press = held.current;
+    // Moving before the hold ends is a swipe: drop it, and the scroll view can take the touch.
+    if (press && Math.hypot(point.pageX - press.point.pageX, point.pageY - press.point.pageY) > HOLD_SLOP) stop();
     const drag = active.current;
     if (!drag) return;
     const { from, start, slots } = drag;
@@ -149,10 +166,11 @@ export function useCardDrag(accounts: AccountView[], family: Family, store: Zero
       accessibilityActions: [{ name: "increment" }, { name: "decrement" }],
       onAccessibilityAction: ({ nativeEvent }) => shift(from, nativeEvent.actionName === "increment" ? 1 : -1),
       onStartShouldSetResponder: () => !saving.current,
-      onResponderGrant: (event) => start(from, coordinates(event)),
+      onResponderGrant: (event) => grab(from, coordinates(event)),
       onResponderMove: (event) => move(coordinates(event)),
       onResponderRelease: release,
-      onResponderTerminationRequest: () => false,
+      // Until a card is picked up, the touch is the scroll view's whenever it starts scrolling.
+      onResponderTerminationRequest: () => !active.current,
       onResponderTerminate: cancel,
       ...(Platform.OS === "web" ? {
         tabIndex: 0,

@@ -1,5 +1,5 @@
 import type { ReactElement, ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountView, StateView } from "../shared/model";
 import { DEFAULT_CONTINUE_PROMPT, preferences, type Preferences } from "../shared/preferences";
 import { setCodexFastUntil } from "../shared/rpc";
@@ -124,6 +124,7 @@ const theme = { colors: new Proxy({}, { get: () => "#000" }) };
 beforeEach(() => {
   paseo.toast = { show: vi.fn(), error: vi.fn() };
 });
+afterEach(() => vi.useRealTimers());
 
 describe("the preferences screen", () => {
   function setUp(continuePrompt: string) {
@@ -607,6 +608,7 @@ describe("the accounts screen", () => {
   });
 
   it("previews a cross-row drag, cancels cleanly and saves only on release", async () => {
+    vi.useFakeTimers();
     const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c"), account("api", { auth: "api" })] });
     const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
     const render = mount(section.type as (props: unknown) => ReactNode, section.props);
@@ -619,6 +621,8 @@ describe("the accounts screen", () => {
     const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => void>;
     const drag = () => {
       handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 165 } });
+      // On a touch screen the finger rests on the header first.
+      vi.advanceTimersByTime(300);
       handle.onResponderMove!({ nativeEvent: { pageX: 220, pageY: 15 } });
     };
     drag();
@@ -630,6 +634,43 @@ describe("the accounts screen", () => {
     expect(store.rpc).toHaveBeenCalledTimes(1);
     expect(store.rpc).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ orderedIds: ["a", "c", "b"] }));
     await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
+  });
+
+  it("leaves a swipe or a tap on a card's header to the scroll view on a touch screen", () => {
+    vi.useFakeTimers();
+    const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c")] });
+    const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
+    const render = mount(section.type as (props: unknown) => ReactNode, section.props);
+    const cards = () => [...elements(render())].filter((entry) => entry.props.account);
+    [...elements(render())].filter((entry) => entry.props.onLayout).forEach((entry, i) => (entry.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { x: 0, y: i * 150, width: 400, height: 150 } },
+    }));
+    const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => unknown>;
+    const scrolls = () => find(surface(), named("ScrollView")).props.scrollEnabled;
+    const press = () => handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 320 } });
+    // A swipe up from the header: the scroll view may take the touch, and the card stays put.
+    press();
+    expect(scrolls()).toBe(true);
+    expect(handle.onResponderTerminationRequest!()).toBe(true);
+    handle.onResponderMove!({ nativeEvent: { pageX: 20, pageY: 20 } });
+    vi.advanceTimersByTime(1000);
+    handle.onResponderRelease!();
+    expect(scrolls()).toBe(true);
+    expect(cards().map((entry) => entry.props.displayPriority)).toEqual([undefined, undefined, undefined]);
+    // A tap doesn't pick it up either.
+    press();
+    vi.advanceTimersByTime(100);
+    handle.onResponderRelease!();
+    vi.advanceTimersByTime(1000);
+    expect(scrolls()).toBe(true);
+    // Once the finger has rested, it's a drag: the page holds still and keeps the touch.
+    press();
+    vi.advanceTimersByTime(300);
+    expect(scrolls()).toBe(false);
+    expect(handle.onResponderTerminationRequest!()).toBe(false);
+    handle.onResponderTerminate!();
+    expect(scrolls()).toBe(true);
+    expect(store.rpc).not.toHaveBeenCalled();
   });
 
   it("opens one labeled menu with leading icons and closes it before showing a dialog", () => {

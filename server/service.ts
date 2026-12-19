@@ -5466,9 +5466,7 @@ export class Service {
       // The view can omit an unused, signed-out CLI login. Never omit a numbered account.
       const accounts = inOrder(accountsOf(draft, family).filter((entry) => {
         if (entry.auth === "api") return false;
-        if (entry.family === "antigravity" && entry.kind === "main" && !entry.signedIn && !entry.priority) {
-          return expected.some((item) => item.id === entry.id);
-        }
+        if (hiddenLogin(entry)) return expected.some((item) => item.id === entry.id);
         return true;
       }));
       if (!isDeepStrictEqual(orderSnapshot(accounts), expected)) {
@@ -7528,9 +7526,15 @@ export function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The signed-out Antigravity CLI login, which Accounts leaves out until it has a number or agents. */
+function hiddenLogin(entry: StoredAccount): boolean {
+  return entry.family === "antigravity" && entry.kind === "main" && !entry.signedIn && entry.priority === undefined;
+}
+
 /** Insert in the same order the cards show. Only the numbered prefix participates in routing. */
 function moveAccount(family: StoredAccount[], account: StoredAccount, position: number | null): void {
-  const others = inOrder(family.filter((entry) => entry !== account && entry.auth !== "api"));
+  // Skip the hidden login: numbering it would take the place of a card shown ahead of the chosen one.
+  const others = inOrder(family.filter((entry) => entry !== account && entry.auth !== "api" && !hiddenLogin(entry)));
   const numbered = others.filter((entry) => entry.priority !== undefined).length;
   if (position !== null) {
     if (position > others.length + 1) throw new Error("That position no longer exists. Refresh Accounts and try again.");

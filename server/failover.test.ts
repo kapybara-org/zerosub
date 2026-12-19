@@ -3169,6 +3169,24 @@ describe("moving accounts to a position", () => {
     expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([undefined, 2, 1]);
   });
 
+  it("sets an order without numbering the hidden, signed-out Antigravity CLI login", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account("cli", "Antigravity (CLI login)", "main"), family: "antigravity", signedIn: false },
+        { ...account("bob", "bob@example.com", "managed"), family: "antigravity" },
+        { ...account("work", "work@example.com", "managed"), family: "antigravity" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    // The cards show bob, then work: Order 2 keeps bob ahead of it.
+    await service.setPriority("work", 2);
+    expect(await ranks()).toEqual([undefined, 1, 2]);
+    // Once it's the account being moved, the login takes its place like any other.
+    await service.setPriority("cli", 1);
+    expect(await ranks()).toEqual([1, 2, 3]);
+  });
+
   it("writes a drag atomically and rejects a stale undo or foreign account", async () => {
     const { service, store } = await setUp(
       { accounts: [
