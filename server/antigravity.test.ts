@@ -106,7 +106,8 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
 
   it.each([
     ["explicitly selects file storage", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }],
-    ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
+    ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" }],
+    ["runs on an SSH terminal", { SSH_TTY: "/dev/pts/0", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "", DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" }],
     // Not "could not check": that would list a CLI login that was never signed in ahead of a gateway.
     ["has no D-Bus session bus", { DBUS_SESSION_BUS_ADDRESS: "", SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
   ])("uses only the token file when the CLI login %s", async (_label, storage) => {
@@ -599,6 +600,35 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("is available with an agy that signs in on the terminal", async () => {
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockResolvedValue({ code: 0, stdout: "Usage: agy acp [--login]", stderr: "", timedOut: false });
+    await expect(new AntigravityAdapter().available()).resolves.toEqual({ ok: true, detail: null });
+    vi.mocked(run).mockResolvedValue({ code: 0, stdout: "Usage: agy acp", stderr: "", timedOut: false });
+    await expect(new AntigravityAdapter().available()).resolves.toMatchObject({ ok: false, detail: expect.stringContaining("1.5 or later") });
+  });
+
+  it.skipIf(process.platform !== "linux" && process.platform !== "win32")("names an added account by the email in its folder's sign-in once agy accepts it", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-email-"));
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    try {
+      await mkdir(join(folder, "antigravity-cli"), { recursive: true });
+      await writeFile(join(folder, "antigravity-cli", "antigravity-oauth-token"), '{"auth_method":"consumer","id_token_email":"person@example.test"}');
+      vi.mocked(run).mockClear().mockResolvedValue({ code: 0, stdout: "gemini-4-neon-high", stderr: "", timedOut: false });
+      await expect(new AntigravityAdapter().identity(folder)).resolves.toMatchObject({
+        signedIn: true, email: "person@example.test", identity: "antigravity|person@example.test",
+      });
+      expect(run).toHaveBeenCalledWith("agy", [`--gemini_dir=${folder}`, "models"], expect.anything());
+      // Refused by Google while online: the file is stale, and names no one.
+      googleAnswers(true);
+      vi.mocked(run).mockResolvedValue({ code: 1, stdout: "", stderr: 'oauth2: "invalid_grant"', timedOut: false });
+      await expect(new AntigravityAdapter().identity(folder)).resolves.toMatchObject({ signedIn: false, email: null, identity: null });
+    } finally {
+      googleAnswers(false);
+      await rm(folder, { recursive: true });
+    }
+  });
+
   it.skipIf(process.platform !== "linux" && process.platform !== "win32")("signs out an account's folder by removing only its token file", async () => {
     const folder = await mkdtemp(join(tmpdir(), "zerosub-agy-logout-"));
     const token = join(folder, "antigravity-cli", "antigravity-oauth-token");
@@ -609,6 +639,8 @@ describe("Antigravity accounts", () => {
       await new AntigravityAdapter().logout(folder);
       await expect(stat(token)).rejects.toThrow();
       expect((await stat(join(folder, "antigravity-cli", "settings.json"))).isFile()).toBe(true);
+      // Signed out already, it stays so.
+      await expect(new AntigravityAdapter().logout(folder)).resolves.toBeUndefined();
     } finally {
       await rm(folder, { recursive: true });
     }
@@ -621,7 +653,7 @@ describe("Antigravity accounts", () => {
     const report = JSON.stringify({ response: "Gemini Models\tWeekly Limit Remaining\t25%\t2026-11-30T19:58:00Z" });
     vi.mocked(run).mockClear().mockResolvedValue({ code: 0, stdout: report, stderr: "", timedOut: false });
     try {
-      await expect(adapter.usage(home)).resolves.toMatchObject({ windows: [], error: "Sign in to this Antigravity account to read its usage." });
+      await expect(adapter.usage(home)).resolves.toMatchObject({ windows: [], cached: false, error: "Sign in to this Antigravity account to read its usage." });
       expect(run).not.toHaveBeenCalled();
       const directory = join(home, ".gemini", "antigravity-cli");
       await mkdir(directory, { recursive: true });
