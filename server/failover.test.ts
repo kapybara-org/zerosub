@@ -5233,7 +5233,7 @@ describe("answering before Paseo gives up", () => {
     const answer = service.remove(paseo as never, HELLO);
     await reloading;
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(await answer).toEqual({ affected: 1, moves: { reopened: [], deferred: [], failed: [], pending: [AGENT], continuedIn: null } });
+    expect(await answer).toEqual({ affected: 1, moves: { reopened: [], deferred: [], failed: [], pending: [AGENT], continuedIn: null }, archived: 0 });
 
     release();
     await vi.waitFor(async () => expect((await store.read()).sessions[AGENT]?.accountId).toBe(MAIN));

@@ -214,6 +214,13 @@ const PACING_MOVE_MAX_IDLE_MS = 24 * 60 * 60_000;
  * gives up on an RPC after 30 s. The work carries on, and timeline notes and the state say how it went.
  */
 const REPLY_WAIT_MS = 20_000;
+/**
+ * How long removing an account goes on archiving the conversations it was asked to before it stops
+ * starting more, so the answer still comes in time. Ones left keep the account, for another try.
+ */
+const ARCHIVE_WAIT_MS = 12_000;
+/** Conversations archived at once while removing an account. */
+const ARCHIVE_BATCH = 8;
 /** How long a usage refresh asked for by hand waits for readings; renewing a sign-in can take a minute. */
 const USAGE_REPLY_MS = 15_000;
 /**
@@ -286,6 +293,10 @@ interface AgentInfo {
   title: string | null;
   /** The agent this one carries on from, when ZeroSub started it as a continuation. */
   continuedFrom: string | null;
+  /** The agent that started this one, for a sub-agent (Paseo's `PARENT_AGENT_ID_LABEL`); Paseo archives it with that one. */
+  parentId: string | null;
+  /** It's waiting for the user to allow or deny something. */
+  asking: boolean;
   /** When the user last sent it a message (ms), or 0. */
   lastMessageAt: number;
   /** When Paseo last changed the agent (ms), or 0. */
@@ -337,6 +348,31 @@ const agentLine = (agent: Pick<AgentInfo, "id" | "title">): string => {
   const title = agent.title?.replace(/\s+/g, " ").trim();
   return `• ${title ? `“${title}”` : "Untitled agent"} (${agent.id})`;
 };
+/** Why a conversation that keeps an account is left alone rather than archived: archiving would stop what it's doing. */
+function atWork(agent: AgentInfo): string | null {
+  if (busy(agent)) return "it's working right now";
+  if (agent.asking) return "it's waiting for your permission";
+  if (hasBackgroundWork(agent)) return "it has background work still running";
+  return null;
+}
+const SUBAGENTS_OPEN = "its sub-agents are still open, and Paseo would archive them with it";
+/**
+ * Why `account` can't be removed: `held`, the conversations that still keep it, each named, with why
+ * it was left alone (`leftAlone`) when it was asked to be archived. `archived`: how many were, just now.
+ */
+function heldRefusal(account: StoredAccount, held: readonly AgentInfo[], archived = 0, leftAlone: ReadonlyMap<string, string> = new Map()): string {
+  const one = held.length === 1;
+  const done = archived > 0 ? `Archived ${archived} conversation${archived === 1 ? "" : "s"}. ` : "";
+  // Each one named, so the user can tell which conversations to deal with first.
+  const listed = held.map((agent) => `${agentLine(agent)}${leftAlone.has(agent.id) ? `: ${leftAlone.get(agent.id)}` : ""}`).join("\n");
+  // Continuing one elsewhere leaves its old tab here, which still holds the account.
+  const elsewhere = HAND_OFF[account.family]
+    ? ` To keep working on ${one ? "it" : "one"}, pick another account from its account button first: it carries on in a new tab there, and its old tab still needs archiving.`
+    : "";
+  return `${done}${held.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account:\n${listed}\nArchive ${
+    one ? "it" : "them"
+  } (the work stays in your files), then remove ${account.label}.${elsewhere}`;
+}
 const MOVED_REFUSAL = "The existing OpenCode continuation moved, is working or is waiting for permission. Check that chat before retrying.";
 const MODE_REFUSAL =
   "This agent's mode changed since the OpenCode continuation was set up. Nothing was sent; check both chats before retrying.";
@@ -5719,39 +5755,140 @@ export class Service {
     await this.refreshLaunchers().catch((error: unknown) => log("could not write the shell launchers", error));
   }
 
-  /** Removes an account. Moving its agents can outlast the RPC: see `answerBy`. */
-  async remove(paseo: PaseoApi, accountId: string, signOut = false): Promise<{ affected: number; moves: ReopenSummary }> {
-    const replyBy = Date.now() + REPLY_WAIT_MS;
+  /**
+   * The conversations that keep `account` from being removed: started ones (a ChatGPT thread then
+   * holds the account's encrypted reasoning) of a provider whose conversations can't move to another
+   * account, running on it. Removing it would strand them. None for Claude and Pi: theirs move with their agents.
+   */
+  private async heldOn(paseo: PaseoApi, state: StoredState, account: StoredAccount, listed?: readonly AgentInfo[]): Promise<AgentInfo[]> {
+    if (this.adapters[account.family].portable) return [];
+    const families = await this.families.resolve(paseo);
+    const agents = listed ?? (await listAgents(paseo, false)).agents;
+    return agents.filter(
+      (agent) =>
+        !agent.archived &&
+        families[agent.provider] === account.family &&
+        agent.hasHistory &&
+        (state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId) === account.id,
+    );
+  }
+
+  /** The conversations that keep an account from being removed (see `heldOn`), for the Remove dialog to offer archiving them. */
+  async heldConversations(paseo: PaseoApi, accountId: string): Promise<Array<{ agentId: string; title: string | null }>> {
     this.attach(paseo);
     const state = await this.store.read();
+    const account = findAccount(state, accountId);
+    if (!account) throw new Error("That account no longer exists.");
+    return (await this.heldOn(paseo, state, account)).map((agent) => ({ agentId: agent.id, title: agent.title }));
+  }
+
+  /**
+   * Archives the conversations among `wanted` that keep `account` from being removed, and returns the
+   * ones it archived; `leftAlone` gets why it left any of the others. Their work stays in the user's files
+   * and their history in Paseo. Archiving stops what an agent is doing, so one at work (see `atWork`)
+   * is left alone, looked at once more right before. So is one with a sub-agent still open that isn't
+   * being archived too, since Paseo archives sub-agents with it; sub-agents go first. It stops
+   * starting more after `ARCHIVE_WAIT_MS`: the ones left still keep the account, for another try.
+   */
+  private async archiveHeld(paseo: PaseoApi, account: StoredAccount, wanted: ReadonlySet<string>, leftAlone: Map<string, string>): Promise<string[]> {
+    const until = Date.now() + ARCHIVE_WAIT_MS;
+    const { agents } = await listAgents(paseo, false);
+    const remaining = new Map((await this.heldOn(paseo, await this.store.read(), account, agents)).filter((agent) => wanted.has(agent.id)).map((agent) => [agent.id, agent]));
+    const children = new Map<string, string[]>();
+    for (const agent of agents) {
+      if (agent.parentId && agent.parentId !== agent.id) children.set(agent.parentId, [...(children.get(agent.parentId) ?? []), agent.id]);
+    }
+    const archived: string[] = [];
+    const gone = new Set<string>();
+    const open = (agentId: string) => (children.get(agentId) ?? []).filter((child) => !gone.has(child));
+    const archive = async (agentId: string): Promise<void> => {
+      remaining.delete(agentId);
+      try {
+        const latest = await findAgent(paseo, agentId);
+        if (latest === undefined) {
+          leftAlone.set(agentId, "Paseo couldn't say what it's doing just now");
+          return;
+        }
+        // Archived or gone meanwhile, it no longer keeps the account.
+        if (latest === null || latest.archived) {
+          gone.add(agentId);
+          return;
+        }
+        const why = atWork(latest);
+        if (why) {
+          leftAlone.set(agentId, why);
+          return;
+        }
+        await paseo.agents.ref(agentId).archive();
+        archived.push(agentId);
+        gone.add(agentId);
+      } catch (error) {
+        leftAlone.set(agentId, `it couldn't be archived (${describe(error).replace(/\.$/, "")})`);
+      }
+    };
+    for (const agent of remaining.values()) {
+      const why = atWork(agent);
+      if (why) {
+        leftAlone.set(agent.id, why);
+        remaining.delete(agent.id);
+      }
+    }
+    let late = false;
+    while (remaining.size > 0 && !late) {
+      // A sub-agent that stays open (not being archived, or left alone) keeps its parent too.
+      const blocked = [...remaining.keys()].filter((agentId) => open(agentId).some((child) => !remaining.has(child)));
+      for (const agentId of blocked) {
+        leftAlone.set(agentId, SUBAGENTS_OPEN);
+        remaining.delete(agentId);
+      }
+      if (blocked.length > 0) continue;
+      const ready = [...remaining.keys()].filter((agentId) => open(agentId).length === 0);
+      if (ready.length === 0) {
+        // Parents of each other, which Paseo shouldn't allow: neither can go first.
+        for (const agentId of remaining.keys()) leftAlone.set(agentId, SUBAGENTS_OPEN);
+        break;
+      }
+      for (let start = 0; start < ready.length && !late; start += ARCHIVE_BATCH) {
+        late = Date.now() >= until;
+        if (!late) await Promise.all(ready.slice(start, start + ARCHIVE_BATCH).map(archive));
+      }
+    }
+    if (archived.length > 0) console.log(`[ZeroSub] archived ${archived.length} conversation(s) that kept ${account.label} from being removed`);
+    return archived;
+  }
+
+  /**
+   * Removes an account. Moving its agents can outlast the RPC: see `answerBy`. `archive`: conversations
+   * that keep it from being removed (see `heldConversations`) to archive first (see `archiveHeld`); one
+   * not named there is never archived, and it still keeps the account.
+   */
+  async remove(
+    paseo: PaseoApi,
+    accountId: string,
+    signOut = false,
+    archive: readonly string[] = [],
+  ): Promise<{ affected: number; moves: ReopenSummary; archived: number }> {
+    const replyBy = Date.now() + REPLY_WAIT_MS;
+    this.attach(paseo);
+    let state = await this.store.read();
     const account = findAccount(state, accountId);
     if (!account) throw new Error("That account no longer exists.");
     if (account.kind === "main") {
       throw new Error("Your CLI login can't be removed here. Sign out with `claude auth logout`, `codex logout`, `grok logout`, `cursor-agent logout`, Antigravity's /logout, or Pi's /logout instead.");
     }
+    let archived: string[] = [];
     if (!this.adapters[account.family].portable) {
-      // These conversations can't move to another ChatGPT account, so removing theirs would strand them.
-      const families = await this.families.resolve(paseo);
-      const stranded = (await listAgents(paseo, false)).agents.filter(
-        (agent) =>
-          families[agent.provider] === account.family &&
-          agent.hasHistory &&
-          (state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId) === accountId,
-      );
-      if (stranded.length > 0) {
-        const one = stranded.length === 1;
-        const elsewhere = !HAND_OFF[account.family] ? "" : ` or continue ${one ? "it" : "them"} on another account from the account button`;
-        // Each one named, so the user can tell which conversations to deal with first.
-        const listed = stranded.map(agentLine).join("\n");
-        throw new Error(
-          `${stranded.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account:\n${listed}\nArchive ${
-            one ? "it" : "them"
-          } (the work stays in your files)${elsewhere}, then remove ${account.label}.`,
-        );
+      // These conversations can't move to another account, so removing theirs would strand them.
+      const leftAlone = new Map<string, string>();
+      if (archive.length > 0) {
+        archived = await this.archiveHeld(paseo, account, new Set(archive), leftAlone);
+        state = await this.store.read();
       }
+      const held = await this.heldOn(paseo, state, account);
+      if (held.length > 0) throw new Error(heldRefusal(account, held, archived.length, leftAlone));
     }
     const affected = Object.entries(state.sessions)
-      .filter(([, session]) => session.accountId === accountId)
+      .filter(([agentId, session]) => session.accountId === accountId && !archived.includes(agentId))
       .map(([agentId]) => agentId);
     // A home kept outside ZeroSub's own `homes/` (where added Claude and Pi accounts are kept) is the
     // user's: removing its account only takes it out of ZeroSub, and its folder, sign-in or key and
@@ -5798,7 +5935,7 @@ export class Service {
     const summary = emptySummary();
     const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
     void this.cleanUpHomes(paseo).catch((error: unknown) => log("cleanup failed", error));
-    return { affected: affected.length, moves };
+    return { affected: affected.length, moves, archived: archived.length };
   }
 
   // ------------------------------------------------------------------ Azure OpenAI accounts
@@ -7444,6 +7581,8 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
     hasHistory: Boolean(agent.lastUserMessageAt),
     title: agent.title ?? null,
     continuedFrom: agent.labels?.[CONTINUED_FROM_LABEL] ?? null,
+    parentId: agent.labels?.[PARENT_LABEL]?.trim() || null,
+    asking: (agent.pendingPermissions?.length ?? 0) > 0,
     lastMessageAt: Date.parse(agent.lastUserMessageAt ?? "") || 0,
     updatedAt: Date.parse(agent.updatedAt) || 0,
     backgroundWork: (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0,

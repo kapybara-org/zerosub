@@ -36,8 +36,11 @@ export function cardActions(
   return keys;
 }
 
-/** Whether removing an account moves its agents' conversations to the default account (see the server's `remove`). */
-function conversationsMove(family: AccountView["family"]): boolean {
+/**
+ * Whether removing an account moves its agents' conversations to the default account (see the server's
+ * `remove`). Where they don't, started ones keep the account from being removed until they're archived.
+ */
+export function conversationsMove(family: AccountView["family"]): boolean {
   return family === "claude" || family === "pi";
 }
 

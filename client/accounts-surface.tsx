@@ -11,6 +11,7 @@ import { FAMILY_LABEL, HAND_OFF, shownFamilies, type AccountView, type Family, t
 import { preferences } from "../shared/preferences";
 import {
   clearAccountLimit,
+  heldConversations,
   removeAccount,
   renameAccount,
   setQuotaCeiling,
@@ -32,9 +33,11 @@ import { PaceSection } from "./pace";
 import { ResetConfirm, redeemToast, resetBadge } from "./reset-confirm";
 import { describe, stoppedWaiting, useStore, VISIBLE_POLL_MS, type ZeroSubStore } from "./store";
 import { Badge, Button, Card, IconButton, UsageBar, useText } from "./ui";
-import { cardActions, claudeCardDetails, offersSignOut, openAiCardDetails, removeText, type CardActionKey } from "./card-actions";
+import { cardActions, claudeCardDetails, conversationsMove, offersSignOut, openAiCardDetails, removeText, type CardActionKey } from "./card-actions";
 
 type Theme = PluginSurfaceProps["theme"];
+/** A conversation that keeps an account from being removed (see `heldConversations`). */
+type HeldConversation = { agentId: string; title: string | null };
 
 export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStore }) {
   const { theme, layout, host, store } = props;
@@ -392,7 +395,7 @@ function AccountCard({
 }) {
   const text = useText(theme);
   const toast = useToast();
-  const [busy, setBusy] = useState<"default" | "remove" | "clear" | "toggle" | "usage" | "next" | "sessions" | "priority" | null>(null);
+  const [busy, setBusy] = useState<"default" | "remove" | "archive" | "clear" | "toggle" | "usage" | "next" | "sessions" | "priority" | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [editingApi, setEditingApi] = useState(false);
   const [editingProxy, setEditingProxy] = useState(false);
@@ -411,6 +414,8 @@ function AccountCard({
   const [confirmRemove, setConfirmRemove] = useState(false);
   // Why the server refused to remove it, shown in the Remove dialog; cleared each time it opens.
   const [removeError, setRemoveError] = useState<string | null>(null);
+  // The conversations that kept it, when that was why: the Remove dialog offers to archive them first.
+  const [held, setHeld] = useState<HeldConversation[] | null>(null);
   const [menu, setMenu] = useState<"actions" | "order" | null>(null);
   const trigger = useRef<View>(null);
   const [anchor, setAnchor] = useState<{ right: number; top: number } | null>(null);
@@ -536,38 +541,48 @@ function AccountCard({
     }
   }, [account, store, toast]);
 
-  const remove = useCallback(async () => {
-    setBusy("remove");
+  // `archive`: the conversations that keep it, archived first (see `held`).
+  const remove = useCallback(async (archive?: string[]) => {
+    setBusy(archive ? "archive" : "remove");
     setRemoveError(null);
     let refusal: string | null = null;
+    let holding: HeldConversation[] | null = null;
     try {
       const signingOut = signOut && offersSignOut(account);
-      const result = await store.rpc(removeAccount, { accountId: account.id, ...(signingOut ? { signOut: true } : {}) });
+      const result = await store.rpc(removeAccount, { accountId: account.id, ...(signingOut ? { signOut: true } : {}), ...(archive ? { archive } : {}) });
       const removed = !account.externalHome
         ? `Removed ${account.label}`
         : signingOut
           ? `Removed ${account.label} from ZeroSub; it's signed out once no agent runs on it, and its files are kept`
           : `Removed ${account.label} from ZeroSub; its sign-in and files are kept`;
+      const archived = result.archived ? `${removed} (${result.archived} conversation${result.archived === 1 ? "" : "s"} archived)` : removed;
       // An older server only says how many agents ran on it, not how moving them went.
       const message = result.moves
-        ? describeReopen(removed, result.moves)
+        ? describeReopen(archived, result.moves)
         : result.movedAgents > 0
-          ? `${removed}; ${result.movedAgents} agent(s) move off it`
-          : removed;
+          ? `${archived}; ${result.movedAgents} agent(s) move off it`
+          : archived;
       toast.show(message, { variant: result.moves?.failed.length ? "warning" : "success" });
       await store.refresh();
     } catch (error) {
       if (stoppedWaiting(error)) {
-        toast.show(`Still removing ${account.label} and moving its agents off it. Their timelines say when each has switched.`, {
-          variant: "info",
-          durationMs: 5_000,
-        });
+        toast.show(
+          archive
+            ? `Still archiving the conversations that keep ${account.label} and removing it. Open its Remove dialog again to see what's left.`
+            : `Still removing ${account.label} and moving its agents off it. Their timelines say when each has switched.`,
+          { variant: "info", durationMs: 5_000 },
+        );
         void store.refresh();
       } else {
         refusal = describe(error);
+        // Which conversations keep it, if that's why, for the dialog to offer archiving them. An older server can't say.
+        if (!conversationsMove(account.family)) {
+          holding = await store.rpc(heldConversations, { accountId: account.id }).then((answer) => answer.conversations ?? null, () => null);
+        }
       }
     } finally {
       setBusy(null);
+      setHeld(holding);
       // A refusal stays in the dialog, where it can be read: which conversations still hold the account, say.
       if (refusal === null) setConfirmRemove(false);
       else setRemoveError(refusal);
@@ -671,6 +686,7 @@ function AccountCard({
       onPress: () => {
         setSignOut(false);
         setRemoveError(null);
+        setHeld(null);
         setConfirmRemove(true);
       },
     },
@@ -1083,7 +1099,7 @@ function AccountCard({
                 label="Also sign it out"
                 hint="Off, it stays signed in, so its terminal script still works and it can be added back. On, it's signed out on this machine once no agent runs on it. Its folder stays either way."
                 value={signOut}
-                disabled={busy === "remove"}
+                disabled={busy === "remove" || busy === "archive"}
                 onValueChange={setSignOut}
               />
             </SettingsCard>
@@ -1095,16 +1111,30 @@ function AccountCard({
           ) : null}
           <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
             <Button theme={theme} label="Cancel" tooltip="Keep this account" tooltipAlign="end" onPress={() => setConfirmRemove(false)} />
-            <Button
-              theme={theme}
-              tone="danger"
-              icon="Trash2"
-              label="Remove"
-              tooltip={removeText(account, signOut).tooltip}
-              tooltipAlign="end"
-              busy={busy === "remove"}
-              onPress={() => void remove()}
-            />
+            {held && held.length > 0 ? (
+              // Archives only the conversations the server named; one started on the account since still keeps it.
+              <Button
+                theme={theme}
+                tone="danger"
+                icon="Archive"
+                label={held.length === 1 ? "Archive it and remove" : `Archive all ${held.length} and remove`}
+                tooltip={`Archive ${held.length === 1 ? "the conversation" : `the ${held.length} conversations`} listed above, then remove ${account.label}. One that's working is left as it is.`}
+                tooltipAlign="end"
+                busy={busy === "archive"}
+                onPress={() => void remove(held.map((conversation) => conversation.agentId))}
+              />
+            ) : (
+              <Button
+                theme={theme}
+                tone="danger"
+                icon="Trash2"
+                label="Remove"
+                tooltip={removeText(account, signOut).tooltip}
+                tooltipAlign="end"
+                busy={busy === "remove"}
+                onPress={() => void remove()}
+              />
+            )}
           </View>
         </Modal.Content>
       </Modal>
