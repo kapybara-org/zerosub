@@ -59,6 +59,8 @@ const agent = (id: string, title: string | null, history = true, more: Record<st
   archivedAt: null as string | null,
   lastUserMessageAt: history ? "2026-11-30T18:00:00.000Z" : null,
   updatedAt: "2026-11-30T18:00:00.000Z",
+  /** Hidden from the UI (Paseo's `create_agent` with `background: true`). */
+  background: false,
   ...more,
 });
 type Agent = ReturnType<typeof agent>;
@@ -86,8 +88,11 @@ async function setUp(
   const archived: string[] = [];
   const paseo = {
     agents: {
-      // As Paseo lists agents unless asked for archived ones too.
-      list: async () => ({ entries: agents.filter((entry) => !entry.archivedAt).map((entry) => ({ agent: entry })), pageInfo: { hasMore: false, nextCursor: null } }),
+      // As Paseo lists agents unless asked for archived ones too, and background ones only when asked.
+      list: async (request?: { filter?: { includeBackground?: boolean } }) => ({
+        entries: agents.filter((entry) => !entry.archivedAt && (!entry.background || request?.filter?.includeBackground)).map((entry) => ({ agent: entry })),
+        pageInfo: { hasMore: false, nextCursor: null },
+      }),
       ref: (id: string) => ({
         refresh: async () => ({ agent: options.refresh?.(id) ?? agents.find((entry) => entry.id === id) ?? null }),
         archive: async () => {
@@ -227,6 +232,8 @@ describe("archiving the conversations that keep a ChatGPT account, then removing
     ["starting a turn", { status: "initializing" }, "it's working right now"],
     ["waiting for permission", { pendingPermissions: [{ id: "permission-1" }] }, "it's waiting for your permission"],
     ["running background work", { backgroundWork: { count: 1 } }, "it has background work still running"],
+    // Following an agent it started or subscribed to: archiving drops that, so it would never be woken.
+    ["waiting on agents it started or follows", { waitingOn: 1 }, "it's waiting on agents it started or follows"],
   ])("leaves one that's %s as it is, since archiving would stop that, and says so", async (_, doing, why) => {
     const { refusal, archived, store } = await setUp(onWork(NAMED, UNTITLED), [agent(NAMED, "Fix the build"), agent(UNTITLED, null, true, doing)]);
     expect(await refusal([NAMED, UNTITLED])).toBe(
@@ -260,6 +267,7 @@ describe("archiving the conversations that keep a ChatGPT account, then removing
   it.each([
     ["isn't one of them", agent(ELSEWHERE, "Release notes", true, { labels: { [PARENT]: NAMED } }), [NAMED]],
     ["is one of them, but working", agent(UNTITLED, null, true, { status: "running", labels: { [PARENT]: NAMED } }), [NAMED, UNTITLED]],
+    ["is a background one, which Paseo lists only when asked", agent(ELSEWHERE, "Check the logs", true, { background: true, status: "running", labels: { [PARENT]: NAMED } }), [NAMED]],
   ])("keeps one whose sub-agent stays open, as Paseo would archive that too: the sub-agent %s", async (_, child, asked) => {
     const state = onWork(NAMED, UNTITLED);
     state.bindings![ELSEWHERE] = { accountId: "codex-main", source: "user", at: "2026-11-30T18:00:00Z" };

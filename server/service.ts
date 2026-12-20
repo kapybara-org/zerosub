@@ -303,6 +303,11 @@ interface AgentInfo {
   updatedAt: number;
   /** Shells and monitors it left running after its turn (Paseo 0.16+; 0 before). A reload cancels them. */
   backgroundWork: number;
+  /**
+   * What it still waits to hear back from: its background work and the agents it started or follows
+   * (Paseo's `waitingOn`; 0 before). Archiving it drops those subscriptions, so it's never woken.
+   */
+  waitingOn: number;
   /** Its permission mode now, as Paseo names it (Claude's `auto`, say), or null when Paseo gives none. */
   modeId: string | null;
   /** Its metadata holds its own ID (see `AGENT_METADATA_KEY`). Null when Paseo sends no metadata (before 0.16). */
@@ -353,6 +358,7 @@ function atWork(agent: AgentInfo): string | null {
   if (busy(agent)) return "it's working right now";
   if (agent.asking) return "it's waiting for your permission";
   if (hasBackgroundWork(agent)) return "it has background work still running";
+  if (agent.waitingOn > 0) return "it's waiting on agents it started or follows";
   return null;
 }
 const SUBAGENTS_OPEN = "its sub-agents are still open, and Paseo would archive them with it";
@@ -5792,7 +5798,8 @@ export class Service {
    */
   private async archiveHeld(paseo: PaseoApi, account: StoredAccount, wanted: ReadonlySet<string>, leftAlone: Map<string, string>): Promise<string[]> {
     const until = Date.now() + ARCHIVE_WAIT_MS;
-    const { agents } = await listAgents(paseo, false);
+    // Background ones too, which Paseo lists only when asked: it archives a background sub-agent with its parent all the same.
+    const { agents } = await listAgents(paseo, false, true);
     const remaining = new Map((await this.heldOn(paseo, await this.store.read(), account, agents)).filter((agent) => wanted.has(agent.id)).map((agent) => [agent.id, agent]));
     const children = new Map<string, string[]>();
     for (const agent of agents) {
@@ -7586,6 +7593,7 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
     lastMessageAt: Date.parse(agent.lastUserMessageAt ?? "") || 0,
     updatedAt: Date.parse(agent.updatedAt) || 0,
     backgroundWork: (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0,
+    waitingOn: (agent as { waitingOn?: number | null }).waitingOn ?? 0,
     modeId: agent.currentModeId ?? null,
     named: metadata ? metadata[AGENT_METADATA_KEY] === agent.id : null,
     model: agent.model ?? agent.runtimeInfo?.model ?? null,
