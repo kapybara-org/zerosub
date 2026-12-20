@@ -5,6 +5,7 @@ import { CodexAdapter } from "./server/codex";
 import { CursorAdapter } from "./server/cursor";
 import { GrokAdapter } from "./server/grok";
 import { PiAdapter } from "./server/pi";
+import { CodexModelUnavailable } from "./server/routing";
 import { Service, describe } from "./server/service";
 import { preferences } from "./shared/preferences";
 import {
@@ -54,7 +55,7 @@ export default function contribute(server: PluginServerContext) {
 
   void service.start().catch((error: unknown) => console.error("[ZeroSub] startup failed; trying again in 30 s", describe(error)));
 
-  // Never let routing break or stall an agent: on any error, or if it takes too long (Paseo fails
+  // Except for a catalog-confirmed model rejection, if routing fails or takes too long (Paseo fails
   // a hook after 30s), the session simply opens on its usual login. Routing is told it was given
   // up on, so it doesn't record an account the session never opened on.
   server.before("agent.session_open", async ({ request }, context) => {
@@ -70,6 +71,7 @@ export default function contribute(server: PluginServerContext) {
     try {
       return await Promise.race([service.onSessionOpen(request, context, late.signal), deadline]);
     } catch (error) {
+      if (error instanceof CodexModelUnavailable) throw error;
       console.error(`[ZeroSub] could not route ${request.agentId}; using the default login`, describe(error));
       return undefined;
     } finally {

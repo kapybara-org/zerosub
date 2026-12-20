@@ -114,6 +114,8 @@ export interface FamilyAdapter {
    * the folder it runs in.
    */
   env(home: string | null, session?: { cwd: string }): Promise<EnvPatch>;
+  /** Account-specific model IDs, or null when the catalog could not be read. */
+  models?(home: string | null): Promise<ReadonlySet<string> | null>;
   identity(home: string | null, options?: { livePlan?: boolean }): Promise<Identity>;
   /**
    * Usage windows and banked resets. `renewLogin` lets the adapter have the CLI refresh an expired

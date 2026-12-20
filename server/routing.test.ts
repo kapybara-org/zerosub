@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, weeklyRoomScore, withBankedReset } from "./routing";
+import { canStandIn, chooseAccount, chooseCodexAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, weeklyRoomScore, withBankedReset } from "./routing";
 import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -1411,5 +1411,42 @@ describe("ChatGPT API-key accounts with paid API fallback", () => {
     expect(isPaidStandIn({ ...key, identity: "api|anthropic|0123456789abcdef" }, true)).toBe(false);
     // And an OpenAI identity doesn't make a Claude key one.
     expect(isPaidStandIn({ ...key, family: "claude" }, true)).toBe(false);
+  });
+});
+
+
+describe("Codex routing with account model catalogs", () => {
+  const main = account({ id: "codex-main", family: "codex", kind: "main", home: null, quotaCeilings: { five_hour: 31 } });
+  const go = account({ id: "codex-go", family: "codex" });
+  const catalogs = new Map([
+    [main.id, new Set(["gpt-6.2-sol", "gpt-6-luna"])],
+    [go.id, new Set(["gpt-6-luna"])],
+  ]);
+  const input = {
+    agentId: "new", family: "codex" as const, reason: "create" as const, now: NOW,
+    autoSwitch: true, balanceNewAgents: true, portable: false, model: "gpt-6.2-sol",
+    usageOf: (id: string) => usage(id === main.id ? 50 : 0),
+  };
+
+  it("rejects Sol at the ceiling but can still route Luna to Go", () => {
+    const state = stateWith([main, go]);
+    expect(chooseAccount(state, input)?.account.id).toBe(go.id);
+    expect(() => chooseCodexAccount(state, input, catalogs))
+      .toThrow('Codex model "gpt-6.2-sol" is unavailable on "codex-go"');
+    expect(chooseCodexAccount(state, { ...input, model: "gpt-6-luna" }, catalogs)?.account.id).toBe(go.id);
+  });
+
+  it("chooses a compatible account with room but respects an explicit account pick", () => {
+    const state = stateWith([main, go]);
+    const belowCeiling = { ...input, usageOf: (id: string) => usage(id === main.id ? 20 : 0) };
+    expect(chooseAccount(state, belowCeiling)?.account.id).toBe(go.id);
+    expect(chooseCodexAccount(state, belowCeiling, catalogs)?.account.id).toBe(main.id);
+    expect(() => chooseCodexAccount(state, { ...belowCeiling, requested: go.id }, catalogs)).toThrow("unavailable");
+  });
+
+  it("keeps the existing route if the catalog or requested model is unknown", () => {
+    const state = stateWith([main, go]);
+    expect(chooseCodexAccount(state, input, new Map())?.account.id).toBe(go.id);
+    expect(chooseCodexAccount(state, { ...input, model: null }, catalogs)?.account.id).toBe(go.id);
   });
 });

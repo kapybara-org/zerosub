@@ -109,7 +109,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -604,6 +604,7 @@ function takesAgentMetadata(paseo: PaseoApi): boolean {
  * yet, and Bedrock can't run Claude's Auto mode (see `paidFor`). Only read when that session opens.
  */
 const CREATED_MODE_METADATA_KEY = "zerosub.created-mode";
+const CREATED_MODEL_METADATA_KEY = "zerosub.created-model";
 
 type AgentCreateRequest = PluginBeforeRequests["agent.create"];
 
@@ -1628,6 +1629,14 @@ export class Service {
       const { [HANDOFF_ACCOUNT_METADATA_KEY]: _removed, ...rest } = sent;
       request = { ...original, metadata: rest } as AgentCreateRequest;
     }
+    const model = request.config.model;
+    if (request.config.provider === "codex" && sent && !handoffAccount && model && model !== "default") {
+      const { metadata } = request as { metadata?: Record<string, unknown> | null };
+      request = {
+        ...request,
+        metadata: { ...metadata, [CREATED_MODEL_METADATA_KEY]: model },
+      } as AgentCreateRequest;
+    }
     const unchanged = request === original ? undefined : request;
 
     const codex = await this.codexFastOnCreate(request, context.paseo, handoffAccount).catch((error: unknown) => {
@@ -1672,6 +1681,7 @@ export class Service {
         return result;
       }
     } catch (error) {
+      if (error instanceof CodexModelUnavailable) throw error;
       this.unrouted.add(agentId);
       await this.openedUnrouted(context.paseo, request, opening).catch((undo: unknown) => log(`could not undo routing ${agentId}`, undo));
       throw error;
@@ -1804,9 +1814,11 @@ export class Service {
     } else {
       this.agentMains.delete(request.agentId);
     }
-    const state = this.scopedState(await this.store.read(), main);
-    // Paseo's session_open says nothing of the model, so ask once; `routeFor` reads the same value.
-    await withTimeout(this.modelOf(context.paseo, request.agentId), 3_000);
+    let state = this.scopedState(await this.store.read(), main);
+    const { metadata: openingMetadata } = request as { metadata?: Readonly<Record<string, unknown>> | null };
+    const createdModel = request.reason === "create" ? openingMetadata?.[CREATED_MODEL_METADATA_KEY] : undefined;
+    // A session-open request omits the model. Newly created agents carry it in their metadata.
+    if (typeof createdModel !== "string") await withTimeout(this.modelOf(context.paseo, request.agentId), 3_000);
     const input: RouteInput = {
       agentId: request.agentId,
       family,
@@ -1824,9 +1836,23 @@ export class Service {
       requested: request.reason === "create" ? requestedAccount(request) : undefined,
       allowNextPick: takesNextPick(request),
       pendingOf: (id) => this.pendingOn(id, now),
-      model: this.agentModels.get(request.agentId) ?? null,
+      model: typeof createdModel === "string" ? createdModel : this.agentModels.get(request.agentId) ?? null,
     };
-    let first = chooseAccount(state, input);
+    const catalogs = new Map<string, ReadonlySet<string>>();
+    if (request.provider === "codex" && request.reason === "create" && interactive && input.model && input.model !== "default" && adapter.models) {
+      const readModels = adapter.models.bind(adapter);
+      const candidates = accountsOf(state, "codex").filter((account) =>
+        account.signedIn && !account.disabled && account.auth !== "api" && !onCodexApiKey(account));
+      await Promise.all(candidates.map(async (account) => {
+        const models = await readModels(this.homeNow(account));
+        if (models) catalogs.set(account.id, models);
+      }));
+      abandoned?.throwIfAborted();
+      state = this.scopedState(await this.store.read(), main);
+      input.now = Date.now();
+    }
+    const selectAccount = (current: StoredState) => chooseCodexAccount(current, input, catalogs);
+    let first = selectAccount(state);
     // Paid fallback would put a Claude agent on Bedrock by itself: not one in Auto mode, which Bedrock
     // can't run (see `paidFor`). Its mode is asked for only then.
     if (first && family === "claude" && input.paidFallback && isBedrockAccount(first.account)) {
@@ -1871,7 +1897,7 @@ export class Service {
         // The pick is claimed here, with the binding it brings, so only one session gets it: one that
         // finds it taken or changed since it decided decides again on what's there now.
         if (decision.nextPick && !samePick(draft.nextAgent[family], decision.nextPick)) {
-          decision = chooseAccount(this.scopedState(draft, main), input) ?? { ...first, nextPick: undefined };
+          decision = selectAccount(this.scopedState(draft, main)) ?? { ...first, nextPick: undefined };
         }
         if (decision.nextPick) draft.nextAgent[family] = null;
         const { bind } = decision;
