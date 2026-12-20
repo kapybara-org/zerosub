@@ -260,12 +260,34 @@ export const ReopenSummarySchema = z.object({
 });
 export type ReopenSummary = z.infer<typeof ReopenSummarySchema>;
 
-/** `movedAgents`: how many agents ran on the account. `moves`: how moving them went (older servers don't say). */
+/**
+ * `movedAgents`: how many agents ran on the account. `moves`: how moving them went (older servers don't say).
+ * `archived`: how many of the conversations named in `archive` were archived first (older servers leave it out).
+ */
 export const removeAccount = defineRpc({
   name: "zerosub.accounts.remove",
-  /** `signOut`: also sign out an account whose folder stays (one kept outside ZeroSub's own); an older server ignores it. */
-  input: z.object({ accountId: z.string(), signOut: z.boolean().optional() }),
-  output: z.object({ ok: z.literal(true), movedAgents: z.number(), moves: ReopenSummarySchema.optional() }),
+  input: z.object({
+    accountId: z.string(),
+    /** Also sign out an account whose folder stays (one kept outside ZeroSub's own); an older server ignores it. */
+    signOut: z.boolean().optional(),
+    /**
+     * Conversations that keep the account from being removed (see `heldConversations`) to archive first,
+     * so it can go. Only ones that still keep it are archived, and none that's working; an older server
+     * ignores it and refuses as before.
+     */
+    archive: z.array(z.string().min(1).max(200)).max(20_000).optional(),
+  }),
+  output: z.object({ ok: z.literal(true), movedAgents: z.number(), moves: ReopenSummarySchema.optional(), archived: z.number().optional() }),
+});
+
+/**
+ * The conversations that keep an account from being removed: started ones of a provider whose
+ * conversations can't move to another account (ChatGPT, Grok, Cursor, Antigravity) that run on it.
+ */
+export const heldConversations = defineRpc({
+  name: "zerosub.accounts.held_conversations",
+  input: z.object({ accountId: z.string() }),
+  output: z.object({ conversations: z.array(z.object({ agentId: z.string(), title: z.string().nullable() })) }),
 });
 
 export const clearAccountLimit = defineRpc({

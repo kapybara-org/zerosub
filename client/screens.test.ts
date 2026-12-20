@@ -2,7 +2,7 @@ import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountView, StateView } from "../shared/model";
 import { DEFAULT_CONTINUE_PROMPT, preferences, type Preferences } from "../shared/preferences";
-import { setCodexFastUntil } from "../shared/rpc";
+import { heldConversations, removeAccount, setCodexFastUntil } from "../shared/rpc";
 import { accountMenu, type MenuEntry } from "./account-menu";
 import { AccountsSurface } from "./accounts-surface";
 import { PreferencesScreen } from "./settings-screen";
@@ -753,7 +753,7 @@ describe("the accounts screen", () => {
       "2 ChatGPT conversations still run on chatgpt and can't move to another account:",
       "• “Fix the build” (3f9c2a4e-1b7d-4c55-9a0e-2d8f6b1c7e90)",
       "• Untitled agent (b81e7d0c-55a2-4f3e-8c19-6a7d2e4f0b13)",
-      "Archive them (the work stays in your files) or continue them on another account from the account button, then remove chatgpt.",
+      "Archive them (the work stays in your files), then remove chatgpt.",
     ].join("\n");
     store.rpc.mockRejectedValue(new Error(`Request failed: ${refusal} requestType=plugin.rpc.invoke.request code=handler_error`));
     const render = card("chatgpt");
@@ -779,6 +779,97 @@ describe("the accounts screen", () => {
     (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
     await vi.waitFor(() => expect(dialog().props.open).toBe(false));
     expect(paseo.toast.show).toHaveBeenCalledWith("Removed chatgpt", expect.objectContaining({ variant: "success" }));
+  });
+
+  describe("archiving the conversations that keep a ChatGPT account", () => {
+    const NAMED = "3f9c2a4e-1b7d-4c55-9a0e-2d8f6b1c7e90";
+    const UNTITLED = "b81e7d0c-55a2-4f3e-8c19-6a7d2e4f0b13";
+    const refused = (message: string) => new Error(`Request failed: ${message} requestType=plugin.rpc.invoke.request code=handler_error`);
+
+    /** The Remove dialog of a `family` account called chatgpt, opened from its card. */
+    function open(family: AccountView["family"] = "codex") {
+      const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("chatgpt", { family })] });
+      const render = card("chatgpt");
+      const dialog = () => find(render(), (element) => element.props.title === "Remove chatgpt?");
+      const button = (label: string) => [...elements(dialog())].find(named("Button", label));
+      const offered = () => [...elements(dialog())].some((element) => element.type === "Button" && String(element.props.label).startsWith("Archive"));
+      const said = () => textOf([...elements(dialog())].find((element) => element.type === "Text" && element.props.selectable === true));
+      const reopen = () => (cardButton(render, "Remove account…")!.props.onPress as () => void)();
+      reopen();
+      return { store, dialog, button, offered, said, reopen };
+    }
+
+    it("offers to archive the ones the refusal named and then remove it, which nothing else does", async () => {
+      const { store, dialog, button, said } = open();
+      const refusal = [
+        "2 ChatGPT conversations still run on chatgpt and can't move to another account:",
+        `• “Fix the build” (${NAMED})`,
+        `• Untitled agent (${UNTITLED})`,
+        "Archive them (the work stays in your files), then remove chatgpt.",
+      ].join("\n");
+      store.rpc.mockImplementation(async (rpc: unknown, input: { archive?: string[] }) => {
+        if (rpc === heldConversations) return { conversations: [{ agentId: NAMED, title: "Fix the build" }, { agentId: UNTITLED, title: null }] };
+        if (rpc === removeAccount && input.archive) return { ok: true, movedAgents: 0, archived: 2 };
+        throw refused(refusal);
+      });
+      // Pressing Remove alone archives nothing: it's refused, and the dialog then offers archiving them.
+      (button("Remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(button("Archive all 2 and remove")).toBeDefined());
+      expect(store.rpc).toHaveBeenNthCalledWith(1, removeAccount, { accountId: "chatgpt" });
+      expect(store.rpc).toHaveBeenNthCalledWith(2, heldConversations, { accountId: "chatgpt" });
+      expect(said()).toBe(refusal);
+      expect(button("Remove")).toBeUndefined();
+      expect(button("Archive all 2 and remove")!.props.tone).toBe("danger");
+      (button("Archive all 2 and remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(dialog().props.open).toBe(false));
+      expect(store.rpc).toHaveBeenLastCalledWith(removeAccount, { accountId: "chatgpt", archive: [NAMED, UNTITLED] });
+      expect(paseo.toast.show).toHaveBeenCalledWith("Removed chatgpt (2 conversations archived)", expect.objectContaining({ variant: "success" }));
+      expect(paseo.toast.error).not.toHaveBeenCalled();
+    });
+
+    it("offers again what's left when one was working, and starts without the offer when it opens again", async () => {
+      const { store, dialog, button, offered, said, reopen } = open();
+      const left = [
+        "Archived 1 conversation. 1 ChatGPT conversation still runs on chatgpt and can't move to another account:",
+        `• Untitled agent (${UNTITLED}): it's working right now`,
+        "Archive it (the work stays in your files), then remove chatgpt.",
+      ].join("\n");
+      let held = [{ agentId: NAMED, title: "Fix the build" }, { agentId: UNTITLED, title: null }];
+      store.rpc.mockImplementation(async (rpc: unknown, input: { archive?: string[] }) => {
+        if (rpc === heldConversations) return { conversations: held };
+        if (input.archive) held = held.filter((entry) => entry.agentId === UNTITLED);
+        throw refused(input.archive ? left : "2 ChatGPT conversations still run on chatgpt");
+      });
+      (button("Remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(button("Archive all 2 and remove")).toBeDefined());
+      (button("Archive all 2 and remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(button("Archive it and remove")).toBeDefined());
+      expect(said()).toBe(left);
+      expect(dialog().props.open).toBe(true);
+      (button("Cancel")!.props.onPress as () => void)();
+      expect(dialog().props.open).toBe(false);
+      reopen();
+      expect(dialog().props.open).toBe(true);
+      expect(offered()).toBe(false);
+      expect(button("Remove")).toBeDefined();
+    });
+
+    it.each([
+      ["a Claude account, whose conversations move with it", "claude" as const, false],
+      ["a server that can't say which conversations keep it", "codex" as const, true],
+    ])("offers nothing to archive for %s", async (_, family, asks) => {
+      const { store, button, offered, said } = open(family);
+      store.rpc.mockImplementation(async (rpc: unknown) => {
+        if (rpc === heldConversations) throw new Error("Unknown plugin RPC: zerosub.accounts.held_conversations");
+        throw refused("That account no longer exists.");
+      });
+      (button("Remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(said()).toBe("That account no longer exists."));
+      expect(store.rpc.mock.calls.some(([rpc]) => rpc === heldConversations)).toBe(asks);
+      expect(offered()).toBe(false);
+      expect(button("Remove")).toBeDefined();
+      expect(paseo.toast.error).not.toHaveBeenCalled();
+    });
   });
 
   it("says a removal Paseo stopped waiting for goes on, rather than that it failed", async () => {

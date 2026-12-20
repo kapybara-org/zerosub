@@ -14,6 +14,7 @@ import {
   cancelLogin,
   clearAccountLimit,
   getState,
+  heldConversations,
   redeemReset,
   removeAccount,
   renameAccount,
@@ -139,10 +140,11 @@ export default function contribute(server: PluginServerContext) {
     await service.rename(accountId, label);
     return { ok: true as const };
   });
-  server.handle(removeAccount, async ({ accountId, signOut }, { paseo }) => {
-    const { affected, moves } = await service.remove(paseo, accountId, signOut === true);
-    return { ok: true as const, movedAgents: affected, moves };
+  server.handle(removeAccount, async ({ accountId, signOut, archive }, { paseo }) => {
+    const { affected, moves, archived } = await service.remove(paseo, accountId, signOut === true, archive ?? []);
+    return { ok: true as const, movedAgents: affected, moves, archived };
   });
+  server.handle(heldConversations, async ({ accountId }, { paseo }) => ({ conversations: await service.heldConversations(paseo, accountId) }));
   server.handle(setNextAgentAccount, ({ accountId, enabled }) => service.setNextAgent(accountId, enabled));
   server.handle(setDefaultAccount, ({ accountId }, { paseo }) => service.setDefault(paseo, accountId));
   server.handle(clearAccountLimit, async ({ accountId }) => {
