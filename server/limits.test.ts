@@ -205,8 +205,19 @@ describe("detectClaudeLimit", () => {
     }
   });
 
+  it("recognises the API's spend-limit refusal on an account signed in with a token or key", () => {
+    const refusal = "Request rejected (429) · This request would exceed your account's monthly spend limit. Please try again later.";
+    for (const message of [`API Error: ${refusal}`, `[System Error] API Error: ${refusal}`]) {
+      const hit = detectClaudeLimit({ outcome: failed(message), timeline: turn() }, NOW);
+      expect(hit).toEqual({ message: refusal, kind: "budget", resetsAt: null, scope: null });
+    }
+    const asRow = detectClaudeLimit({ outcome: completed, timeline: turn(`[System Error] API Error: ${refusal}`) }, NOW);
+    expect(asRow?.kind).toBe("budget");
+  });
+
   it("does not mistake ordinary replies for limits", () => {
     const replies = [
+      "This request would exceed your account's monthly spend limit, so I batched the calls instead.",
       "You've hit your GitHub API rate limit. Wait an hour and try again.",
       "You've reached your free tier limit on Vercel. Upgrade to deploy more.",
       "You've hit your session limit is what users will see after this change.",

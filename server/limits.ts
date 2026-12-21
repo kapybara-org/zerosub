@@ -26,6 +26,13 @@ const CLAUDE_LIMITS: ReadonlyArray<{ pattern: RegExp; kind: LimitKind }> = [
   },
   { pattern: new RegExp(`^You${APOSTROPHE}re out of (?:usage credits|extra usage)${END}`, "i"), kind: "budget" },
   { pattern: /^Your org is out of usage\s*·/i, kind: "budget" },
+  // The API's own refusal, which Claude Code passes through as-is for an account signed in with a
+  // token or key once its monthly spend limit is used up. Only with the 429 it came in on, so a reply
+  // that merely quotes the sentence isn't taken for a limit.
+  {
+    pattern: new RegExp(`^Request rejected \\(429\\)\\s*·\\s*This request would exceed your account${APOSTROPHE}s monthly spend limit${END}`, "i"),
+    kind: "budget",
+  },
   { pattern: new RegExp(`^Your seat type doesn${APOSTROPHE}t include (?:usage credits|extra usage|usage)\\b`, "i"), kind: "budget" },
   { pattern: /^Your usage allocation has been disabled by your admin/i, kind: "budget" },
   { pattern: new RegExp(`^Your group${APOSTROPHE}s usage limit is set to \\$0`, "i"), kind: "budget" },
