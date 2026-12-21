@@ -1846,8 +1846,11 @@ export class Service {
     }
     let state = this.scopedState(await this.store.read(), main);
     const { metadata: openingMetadata } = request as { metadata?: Readonly<Record<string, unknown>> | null };
-    const createdModel = request.reason === "create" ? openingMetadata?.[CREATED_MODEL_METADATA_KEY] : undefined;
-    // A session-open request omits the model. Newly created agents carry it in their metadata.
+    // A session-open request omits the model. A new agent's own create puts it in its metadata, but Paseo
+    // also opens an existing chat switched to another provider as "create", with the chat's metadata and
+    // no agent.create hook: only an agent not seen before (no known model, not named in its metadata) is new.
+    const firstOpen = request.reason === "create" && !this.agentModels.has(request.agentId) && openingMetadata?.[AGENT_METADATA_KEY] !== request.agentId;
+    const createdModel = firstOpen ? openingMetadata?.[CREATED_MODEL_METADATA_KEY] : undefined;
     if (typeof createdModel !== "string") await withTimeout(this.modelOf(context.paseo, request.agentId), 3_000);
     const input: RouteInput = {
       agentId: request.agentId,
@@ -1868,7 +1871,8 @@ export class Service {
       pendingOf: (id) => this.pendingOn(id, now),
       model: typeof createdModel === "string" ? createdModel : this.agentModels.get(request.agentId) ?? null,
     };
-    const catalogs = request.reason === "create" && interactive ? await this.codexCatalogs(state, request.provider, input.model) : null;
+    // Only the model a new agent was created with is checked: one known for a switched chat is its old provider's.
+    const catalogs = typeof createdModel === "string" && interactive ? await this.codexCatalogs(state, request.provider, createdModel) : null;
     if (catalogs) {
       abandoned?.throwIfAborted();
       state = this.scopedState(await this.store.read(), main);
