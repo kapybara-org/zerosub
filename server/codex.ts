@@ -75,7 +75,7 @@ class AppServer {
     try {
       await server.request(
         "initialize",
-        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.44.1" }, capabilities: { experimentalApi: false } },
+        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.44.2" }, capabilities: { experimentalApi: false } },
         60_000,
       );
       server.send({ method: "initialized" });
