@@ -54,7 +54,7 @@ function live(id: string, speed: CodexSpeedState = {}) {
   };
 }
 
-async function setUp(agents: ReturnType<typeof live>[] = []) {
+async function setUp(agents: ReturnType<typeof live>[] = [], models?: FamilyAdapter["models"]) {
   const account = (id: string, kind: "main" | "managed") => StoredAccountSchema.parse({
     id,
     family: "codex",
@@ -97,7 +97,9 @@ async function setUp(agents: ReturnType<typeof live>[] = []) {
     fetchedAt: new Date(Date.now()).toISOString(), error: null, cached: false, resets: null, credits: null,
     windows: [{ id: "secondary", label: "Weekly", minutes: WEEK_MINUTES, usedPercent: 20, resetsAt: new Date(CUTOFF + 60_000).toISOString() }],
   };
-  const codex = { family: "codex", usage: async () => usage, usageSpacingMs: 0 } as unknown as FamilyAdapter;
+  const codex = {
+    family: "codex", usage: async () => usage, usageSpacingMs: 0, models, prepareHome: async () => undefined, env: async () => ({}),
+  } as unknown as FamilyAdapter;
   const service = new Service({ claude: codex, codex }, store);
   services.push(service);
   await service.refreshUsage(MAIN);
@@ -192,6 +194,26 @@ describe("temporary Fast mode for one ChatGPT account", () => {
       delete draft.accounts[0]!.codexFastUntil;
     });
     await expect(service.onAgentCreate(handoff(OTHER), context)).resolves.toEqual({ ...request, metadata: { other: "kept" } });
+  });
+
+  it("decides by the login a model check moves a new agent to", async () => {
+    // The CLI login doesn't offer the model, so the new agent opens on the other login.
+    const { service, context, request, store } = await setUp([], async (home) => new Set([home ? "codex-test-model" : "codex-other-model"]));
+    const create = { ...request, metadata: {} };
+    const created = await service.onAgentCreate(create, context) as { metadata?: Record<string, unknown> } | undefined;
+    expect(created).not.toHaveProperty("config.providerOptions.service_tier");
+    await service.onSessionOpen({
+      agentId: "new", provider: "codex", cwd: "/repo", workspaceId: "workspace", reason: "create", purpose: "interactive", env: {}, metadata: created?.metadata,
+    } as never, context);
+    expect((await store.read()).sessions.new?.accountId).toBe(OTHER);
+
+    await store.update((draft) => { draft.accounts[1]!.codexFastUntil = UNTIL; });
+    await expect(service.onAgentCreate(create, context)).resolves.toMatchObject({
+      config: { providerOptions: { service_tier: "fast" } },
+    });
+    // No login offers it: the open refuses the agent, so no speed is set.
+    const missing = { ...create, config: { ...create.config, model: "codex-missing-model" } };
+    await expect(service.onAgentCreate(missing, context)).resolves.not.toHaveProperty("config.providerOptions.service_tier");
   });
 
   it("validates the date and clears only the specified account", async () => {

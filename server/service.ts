@@ -1461,11 +1461,22 @@ export class Service {
         usageOf: (id) => this.usage.get(id),
         pendingOf: (id) => this.pendingOn(id, now),
       };
-      const route = chooseAccount(state, input);
+      // It may also go to a login whose catalog has its model: the open reads the same catalogs, kept a minute.
+      const catalogs = await this.codexCatalogs(state, config.provider, config.model) ?? new Map<string, ReadonlySet<string>>();
+      let route: RouteDecision | null;
+      let next: RouteDecision | null;
+      try {
+        route = chooseCodexAccount(state, input, catalogs);
+        next = chooseCodexAccount(state, { ...input, allowNextPick: true }, catalogs);
+      } catch (error) {
+        // Its open will refuse the model (see `onSessionOpen`), so there's no speed to set.
+        if (error instanceof CodexModelUnavailable) return undefined;
+        throw error;
+      }
       if (this.prefs.balanceNewAgents && route?.bind?.source !== "user" && accountsOf(state, "codex").some(
         (account) => account.signedIn && !account.disabled && !canUse(account),
       )) return undefined;
-      accounts = [route?.account, chooseAccount(state, { ...input, allowNextPick: true })?.account];
+      accounts = [route?.account, next?.account];
     }
     // The session can fall back to the CLI login if routing fails.
     const main = mainAccount(state, "codex");
@@ -1778,6 +1789,25 @@ export class Service {
     });
   }
 
+  /**
+   * The model catalog of each Codex login a new agent of `provider` asking for `model` could open on,
+   * for `chooseCodexAccount`; null when its model isn't checked. Each login's is kept a minute, so the
+   * create hook's speed check and the session open that follows share one read.
+   */
+  private async codexCatalogs(state: StoredState, provider: string, model: string | null | undefined): Promise<Map<string, ReadonlySet<string>> | null> {
+    const adapter = this.adapters.codex;
+    if (provider !== "codex" || !model || model === "default" || !adapter.models) return null;
+    const readModels = adapter.models.bind(adapter);
+    const catalogs = new Map<string, ReadonlySet<string>>();
+    const candidates = accountsOf(state, "codex").filter((account) =>
+      account.signedIn && !account.disabled && account.auth !== "api" && !onCodexApiKey(account));
+    await Promise.all(candidates.map(async (account) => {
+      const models = await readModels(this.homeNow(account));
+      if (models) catalogs.set(account.id, models);
+    }));
+    return catalogs;
+  }
+
   private async route(
     request: PluginSessionOpenRequest,
     context: PluginHookContext,
@@ -1838,20 +1868,13 @@ export class Service {
       pendingOf: (id) => this.pendingOn(id, now),
       model: typeof createdModel === "string" ? createdModel : this.agentModels.get(request.agentId) ?? null,
     };
-    const catalogs = new Map<string, ReadonlySet<string>>();
-    if (request.provider === "codex" && request.reason === "create" && interactive && input.model && input.model !== "default" && adapter.models) {
-      const readModels = adapter.models.bind(adapter);
-      const candidates = accountsOf(state, "codex").filter((account) =>
-        account.signedIn && !account.disabled && account.auth !== "api" && !onCodexApiKey(account));
-      await Promise.all(candidates.map(async (account) => {
-        const models = await readModels(this.homeNow(account));
-        if (models) catalogs.set(account.id, models);
-      }));
+    const catalogs = request.reason === "create" && interactive ? await this.codexCatalogs(state, request.provider, input.model) : null;
+    if (catalogs) {
       abandoned?.throwIfAborted();
       state = this.scopedState(await this.store.read(), main);
       input.now = Date.now();
     }
-    const selectAccount = (current: StoredState) => chooseCodexAccount(current, input, catalogs);
+    const selectAccount = (current: StoredState) => chooseCodexAccount(current, input, catalogs ?? new Map());
     let first = selectAccount(state);
     // Paid fallback would put a Claude agent on Bedrock by itself: not one in Auto mode, which Bedrock
     // can't run (see `paidFor`). Its mode is asked for only then.
