@@ -69,6 +69,8 @@ async function setup(options: {
   autoContinue?: boolean;
   speed?: "managed" | "manual";
   speedWriteFails?: boolean;
+  /** A third member of the workspace, C, whose home links `sessions/` too. */
+  accountC?: boolean;
 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "zerosub-same-conversation-"));
   dirs.push(dir);
@@ -76,17 +78,23 @@ async function setup(options: {
   process.env.PASEO_HOME = dir;
   const main = join(dir, "codex");
   const homeB = join(dir, "b");
+  const homeC = join(dir, "c");
   await mkdir(join(main, "sessions"), { recursive: true });
   await mkdir(homeB, { recursive: true });
   if (options.linkSessions === false) await mkdir(join(homeB, "sessions"), { recursive: true });
   else await symlink(join(main, "sessions"), join(homeB, "sessions"));
+  if (options.accountC) {
+    await mkdir(homeC, { recursive: true });
+    await symlink(join(main, "sessions"), join(homeC, "sessions"));
+  }
 
   const a = account("a", options.identityA ?? "chatgpt|ws|a@example.com", null, "main");
   const b = account("b", options.identityB ?? "chatgpt|ws|b@example.com", homeB, "managed");
+  const c = account("c", "chatgpt|ws|c@example.com", homeC, "managed");
   if (options.speed) a.codexFastUntil = "2099-12-31";
   const store = new StateStore(join(dir, "state.json"));
   await store.update((draft) => {
-    draft.accounts = [a, b];
+    draft.accounts = options.accountC ? [a, b, c] : [a, b];
     draft.defaults.codex = "a";
     draft.bindings.root = { accountId: "a", source: "thread", at: "2026-10-01T00:00:00.000Z" };
     draft.sessions.root = { accountId: "a", family: "codex", openedAt: "2026-10-01T00:00:00.000Z" };
@@ -237,9 +245,10 @@ async function setup(options: {
 }
 
 describe("Codex same-conversation failover", () => {
-  it("keeps today's new tab when the option is off", async () => {
+  it.each(["limit", "manual"] as const)("keeps the new tab for a %s switch when the option is off", async (reason) => {
     const t = await setup();
-    await t.endTurn(LIMIT);
+    if (reason === "limit") await t.endTurn(LIMIT);
+    else await t.service.setAgentAccount(t.paseo, "root", "b");
     expect(t.reopened).toEqual([]);
     expect(t.created).toHaveLength(1);
     const state = await t.store.read();
@@ -265,6 +274,52 @@ describe("Codex same-conversation failover", () => {
     });
     expect(Object.keys(state.continuations.root?.members ?? {})).toEqual(["root"]);
     expect(t.notes.at(-1)).toMatchObject({ outcome: "switched", sameConversation: true, to: "B", continued: true });
+  });
+
+  it("keeps a manual switch in this tab and waits for the next message", async () => {
+    const t = await setup({ sameConversation: true });
+    expect(await t.service.setAgentAccount(t.paseo, "root", "b")).toMatchObject({ reopened: ["root"], continuedIn: null });
+    expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+    expect(t.notes.at(-1)).toMatchObject({ reason: "manual", sameConversation: true, continued: false });
+    expect(t.sent).toEqual([]);
+    expect(t.created).toEqual([]);
+  });
+
+  it("falls back after a manual switch when the first turn cannot resume", async () => {
+    const t = await setup({ sameConversation: true, autoContinue: false });
+    await t.service.setAgentAccount(t.paseo, "root", "b");
+    await t.endTurn(DECRYPT);
+    expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+    expect(t.created).toHaveLength(1);
+    expect(t.notes.at(-1)).toMatchObject({ reason: "manual", outcome: "continued", resetsAt: null });
+  });
+
+  it.each(["manual", "limit"] as const)("goes back to A when a %s switch to B is followed by picking C before any turn", async (first) => {
+    const t = await setup({ sameConversation: true, autoContinue: false, accountC: true });
+    // An agent never handed off has no continuation record yet: picking C makes one while it's on B.
+    await t.store.update((draft) => { delete draft.continuations.root; });
+    if (first === "limit") await t.endTurn(LIMIT);
+    else await t.service.setAgentAccount(t.paseo, "root", "b");
+    await t.service.setAgentAccount(t.paseo, "root", "c");
+    expect(t.reopened).toEqual(["root", "root"]);
+    expect((await t.store.read()).sessions.root?.accountId).toBe("c");
+    await t.endTurn(DECRYPT);
+    const state = await t.store.read();
+    expect(state.sessions.root?.accountId).toBe("a");
+    expect(state.bindings.root).toMatchObject({ accountId: "a", source: "thread" });
+    expect(state.continuations.root?.members.root).toMatchObject({ accountId: "a", email: "a@example.com" });
+    expect(t.created).toHaveLength(1);
+    expect(t.notes.at(-1)).toMatchObject({ reason: "manual", from: "A", to: "C", outcome: "continued" });
+  });
+
+  it("has no way back to keep once a manual switch returns to the account it left", async () => {
+    const t = await setup({ sameConversation: true, autoContinue: false });
+    await t.service.setAgentAccount(t.paseo, "root", "b");
+    await t.service.setAgentAccount(t.paseo, "root", "a");
+    await t.endTurn(DECRYPT);
+    expect(t.reopened).toEqual(["root", "root"]);
+    expect(t.created).toEqual([]);
+    expect((await t.store.read()).sessions.root?.accountId).toBe("a");
   });
 
   it("uses Standard before carrying on after a spend-cap switch to an account not opted into Fast", async () => {
