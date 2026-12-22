@@ -1,8 +1,8 @@
 import type { ReactElement, ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountView, StateView } from "../shared/model";
 import { DEFAULT_CONTINUE_PROMPT, preferences, type Preferences } from "../shared/preferences";
-import { setCodexFastUntil } from "../shared/rpc";
+import { heldConversations, removeAccount, setCodexFastUntil } from "../shared/rpc";
 import { accountMenu, type MenuEntry } from "./account-menu";
 import { AccountsSurface } from "./accounts-surface";
 import { PreferencesScreen } from "./settings-screen";
@@ -44,12 +44,13 @@ const paseo = vi.hoisted(() => ({
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useState: hooks.useState,
+  useRef: (initial: unknown) => hooks.useState({ current: initial })[0],
   useCallback: (callback: unknown) => callback,
   useMemo: (make: () => unknown) => make(),
   useEffect: () => undefined,
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
 }));
-vi.mock("react-native", () => ({ ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator" }));
+vi.mock("react-native", () => ({ Modal: "Overlay", Platform: { OS: "ios" }, useWindowDimensions: () => ({ width: 375, height: 800 }), ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", ActivityIndicator: "ActivityIndicator" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [{ serverId: "host", status: "online" }], useSettings: () => paseo.settings }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   SettingsAction: "SettingsAction",
@@ -100,15 +101,13 @@ function find(tree: ReactNode, match: (element: Element) => boolean): Element {
   return found;
 }
 
-/** A card's button; one a wide card keeps under "…" is found once "…" is opened. */
 function cardButton(render: () => ReactNode, label: string): Element | undefined {
-  const look = () => [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === label);
-  const shown = look();
-  if (shown) return shown;
-  const more = [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === "More actions");
-  if (!more) return undefined;
-  (more.props.onPress as () => void)();
-  return look();
+  const tree = [...elements(render())];
+  if (!tree.some((element) => element.type === "ModalContent" && element.props.contentContainerStyle)) {
+    const trigger = tree.find((element) => element.type === "IconButton" && element.props.icon === "Ellipsis");
+    (trigger!.props.onPress as () => void)();
+  }
+  return [...elements(render())].find((element) => element.type === "Pressable" && element.props.accessibilityLabel === label);
 }
 
 function textOf(node: ReactNode): string {
@@ -125,6 +124,7 @@ const theme = { colors: new Proxy({}, { get: () => "#000" }) };
 beforeEach(() => {
   paseo.toast = { show: vi.fn(), error: vi.fn() };
 });
+afterEach(() => vi.useRealTimers());
 
 describe("the preferences screen", () => {
   function setUp(continuePrompt: string) {
@@ -142,7 +142,8 @@ describe("the preferences screen", () => {
       reset: vi.fn(async () => false),
     };
     paseo.settings = settings;
-    const draw = mount(PreferencesScreen, { theme, host: { label: "This Mac" }, onOpenAccounts: () => undefined } as never);
+    const store = { subscribe: () => () => undefined, getSnapshot: () => ({ state: null }) };
+    const draw = mount(PreferencesScreen, { theme, host: { label: "This Mac" }, store, onOpenAccounts: () => undefined } as never);
     // The box is uncontrolled, as Paseo's is: it shows the text it was mounted with, then what's typed.
     // A new key from one render to the next makes a new box, even a key it had before, and so does a
     // render without the box.
@@ -362,7 +363,7 @@ describe("the accounts screen", () => {
     function open(proxy: string | null, overrides: Partial<AccountView> = {}) {
       const { card } = setUp({ accounts: [account("work", { isDefault: true }), account("home", { proxy, proxyEditable: true, ...overrides })] });
       const render = card("home");
-      (cardButton(render, "Proxy")!.props.onPress as () => void)();
+      (cardButton(render, "Proxy settings")!.props.onPress as () => void)();
       const modal = find(render(), (element) => typeof element.type === "function" && element.type.name === "ProxyModal");
       const draw = mount(modal.type as (props: unknown) => ReactNode, modal.props);
       const input = (tree: Element) => find(tree, named("TextInput"));
@@ -578,32 +579,129 @@ describe("the accounts screen", () => {
     });
   });
 
+  it("signs a signed-out account in again from its card, for no config folder of a provider's own", () => {
+    const { surface, card } = setUp({ accounts: [account("work", { isDefault: true }), account("home", { status: "signed_out" })] });
+    const signIn = find(card("home")(), (element) => element.type === "Button" && element.props.label === "Sign in");
+    // React Native hands `onPress` the press event.
+    (signIn.props.onPress as (event: unknown) => void)({ nativeEvent: { pageX: 0, pageY: 0 } });
+    const modal = find(surface(), named("AddAccountModal"));
+    expect(modal.props).toMatchObject({ family: "claude", accountId: "home" });
+    expect(modal.props.scope).toBeUndefined();
+  });
+
+  it("signs an account in for a provider's config folder from its card", () => {
+    const { surface, card } = setUp({
+      accounts: [account("work", { isDefault: true, scopeHomes: [{ folder: "/srv/claude-a", signedIn: false }] }), account("home")],
+    });
+    const signIn = find(card("work")(), (element) => element.type === "Button" && element.props.label === "Sign in for this folder");
+    (signIn.props.onPress as (event: unknown) => void)({ nativeEvent: { pageX: 0, pageY: 0 } });
+    expect(find(surface(), named("AddAccountModal")).props).toMatchObject({ family: "claude", accountId: "work", scope: "/srv/claude-a" });
+  });
+
   it("refreshes one Claude subscription account's usage from its card", () => {
     const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("home"), account("metered", { auth: "api" })] });
-    const button = (render: () => Element) =>
-      [...elements(render())].find((element) => element.type === "IconButton" && element.props.label === "Refresh usage");
+    const button = (render: () => Element) => cardButton(render, "Refresh usage");
     (button(card("home"))!.props.onPress as () => void)();
     expect(store.refresh).toHaveBeenCalledWith({ refreshUsage: true, accountId: "home" });
     // An API account has no usage to read.
     expect(button(card("metered"))).toBeUndefined();
   });
 
-  it("keeps a few of a wide card's buttons beside the name, and opens the rest from \"…\" under it", () => {
-    const { card } = setUp({
-      accounts: [account("work", { isDefault: true }), account("home", { status: "limited", proxyEditable: true })],
-    });
+  it("previews a cross-row drag, cancels cleanly and saves only on release", async () => {
+    vi.useFakeTimers();
+    const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c"), account("api", { auth: "api" })] });
+    const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
+    const render = mount(section.type as (props: unknown) => ReactNode, section.props);
+    const cards = () => [...elements(render())].filter((entry) => entry.props.account);
+    const layout = [...elements(render())].filter((entry) => entry.props.onLayout);
+    layout.forEach((entry, i) => (entry.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { x: (i % 2) * 200, y: Math.floor(i / 2) * 150, width: 200, height: 150 } },
+    }));
+    expect(cards()[3]?.props.dragHandle).toBeUndefined();
+    const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => void>;
+    const drag = () => {
+      handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 165 } });
+      // On a touch screen the finger rests on the header first.
+      vi.advanceTimersByTime(300);
+      handle.onResponderMove!({ nativeEvent: { pageX: 220, pageY: 15 } });
+    };
+    drag();
+    expect(cards().map((entry) => entry.props.displayPriority)).toEqual([1, 3, 2, undefined]);
+    handle.onResponderTerminate!();
+    expect(store.rpc).not.toHaveBeenCalled();
+    drag();
+    handle.onResponderRelease!();
+    expect(store.rpc).toHaveBeenCalledTimes(1);
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ orderedIds: ["a", "c", "b"] }));
+    await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
+  });
+
+  it("leaves a swipe or a tap on a card's header to the scroll view on a touch screen", () => {
+    vi.useFakeTimers();
+    const { surface, store } = setUp({ accounts: [account("a"), account("b"), account("c")] });
+    const section = find(surface(), (entry) => typeof entry.type === "function" && entry.type.name === "FamilySection");
+    const render = mount(section.type as (props: unknown) => ReactNode, section.props);
+    const cards = () => [...elements(render())].filter((entry) => entry.props.account);
+    [...elements(render())].filter((entry) => entry.props.onLayout).forEach((entry, i) => (entry.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { x: 0, y: i * 150, width: 400, height: 150 } },
+    }));
+    const handle = cards()[2]!.props.dragHandle as Record<string, (event?: unknown) => unknown>;
+    const scrolls = () => find(surface(), named("ScrollView")).props.scrollEnabled;
+    const press = () => handle.onResponderGrant!({ nativeEvent: { pageX: 20, pageY: 320 } });
+    // A swipe up from the header: the scroll view may take the touch, and the card stays put.
+    press();
+    expect(scrolls()).toBe(true);
+    expect(handle.onResponderTerminationRequest!()).toBe(true);
+    handle.onResponderMove!({ nativeEvent: { pageX: 20, pageY: 20 } });
+    vi.advanceTimersByTime(1000);
+    handle.onResponderRelease!();
+    expect(scrolls()).toBe(true);
+    expect(cards().map((entry) => entry.props.displayPriority)).toEqual([undefined, undefined, undefined]);
+    // A tap doesn't pick it up either.
+    press();
+    vi.advanceTimersByTime(100);
+    handle.onResponderRelease!();
+    vi.advanceTimersByTime(1000);
+    expect(scrolls()).toBe(true);
+    // Once the finger has rested, it's a drag: the page holds still and keeps the touch.
+    press();
+    vi.advanceTimersByTime(300);
+    expect(scrolls()).toBe(false);
+    expect(handle.onResponderTerminationRequest!()).toBe(false);
+    handle.onResponderTerminate!();
+    expect(scrolls()).toBe(true);
+    expect(store.rpc).not.toHaveBeenCalled();
+  });
+
+  it("opens one labeled menu with leading icons and closes it before showing a dialog", () => {
+    const { card } = setUp({ accounts: [account("home", { proxyEditable: true })] });
     const render = card("home");
-    const labels = (tree: Element) => [...elements(tree)].filter((element) => element.type === "IconButton").map((element) => element.props.label);
-    const closed = labels(render());
-    expect(closed).toContain("More actions");
-    expect(closed).not.toContain("Remove");
-    expect(closed).toHaveLength(4);
-    (find(render(), named("IconButton", "More actions")).props.onPress as () => void)();
-    const opened = labels(render());
-    expect(opened).toContain("Fewer actions");
-    expect(opened).toEqual(expect.arrayContaining(["Proxy", "Rename", "Remove"]));
-    (find(render(), named("IconButton", "Fewer actions")).props.onPress as () => void)();
-    expect(labels(render())).toEqual(closed);
+    const triggers = [...elements(render())].filter((element) => element.type === "IconButton");
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]?.props).toMatchObject({ icon: "Ellipsis", label: "Account actions for home" });
+    expect(textOf(render())).not.toContain("Proxy settings");
+    const proxy = cardButton(render, "Proxy settings")!;
+    expect(textOf(proxy)).toBe("Proxy settings");
+    expect([...elements(proxy.props.children)][0]?.props.name).toBe("Globe");
+    (proxy.props.onPress as () => void)();
+    expect(textOf(render())).not.toContain("Rename account");
+  });
+
+  it("shows the current order, goes back without a write, and sets or clears a number directly", async () => {
+    const { card, store } = setUp({ accounts: [account("home", { priority: 2 }), account("work"), account("team")] });
+    const render = card("home");
+    const press = (label: string) => (cardButton(render, label)!.props.onPress as () => void)();
+    press("Set order");
+    expect(cardButton(render, "Order 2")!.props.accessibilityState).toEqual({ checked: true });
+    press("Account actions");
+    expect(store.rpc).not.toHaveBeenCalled();
+    press("Set order");
+    press("Order 1");
+    expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "home", priority: 1 });
+    await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
+    press("Set order");
+    press("No priority");
+    expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", priority: null });
   });
 
   it("shares an added Claude account's sessions from its card, or gives it its own again, once confirmed", async () => {
@@ -615,7 +713,7 @@ describe("the accounts screen", () => {
     const confirm = (render: () => Element, label: string) => find(render(), (element) => element.type === "Button" && element.props.label === label);
     const home = card("home");
     // The card's button only asks.
-    (button(home, "Use the default sessions folder")!.props.onPress as () => void)();
+    (button(home, "Share sessions with CLI")!.props.onPress as () => void)();
     expect(store.rpc).not.toHaveBeenCalled();
     await (confirm(home, "Use the default folder").props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", shared: true });
@@ -624,7 +722,7 @@ describe("the accounts screen", () => {
     await (confirm(shared, "Use its own folder").props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "shared", shared: false });
     // Where the server doesn't offer it (the CLI login, another provider, an older server), there's none.
-    expect(button(card("work"), "Use the default sessions folder")).toBeUndefined();
+    expect(button(card("work"), "Share sessions with CLI")).toBeUndefined();
   });
 
   it("asks whether to sign out an account whose folder stays, off each time the dialog opens", async () => {
@@ -633,14 +731,14 @@ describe("the accounts screen", () => {
     const signOutSwitch = (render: () => Element) => [...elements(render())].find((element) => element.type === "SettingsSwitch" && element.props.label === "Also sign it out");
     const removeButton = (render: () => Element) => find(render(), (element) => element.type === "Button" && element.props.label === "Remove");
     const render = card("home");
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(signOutSwitch(render)!.props.value).toBe(false);
     (signOutSwitch(render)!.props.onValueChange as (value: boolean) => void)(true);
     expect(removeButton(render).props.tooltip).toContain("sign it out");
     await (removeButton(render).props.onPress as () => Promise<void>)();
     expect(store.rpc).toHaveBeenLastCalledWith(expect.anything(), { accountId: "home", signOut: true });
     // Opened again, it starts off.
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(signOutSwitch(render)!.props.value).toBe(false);
     // A folder ZeroSub deletes is always signed out: nothing to ask.
     const own = card("own");
@@ -655,14 +753,14 @@ describe("the accounts screen", () => {
       "2 ChatGPT conversations still run on chatgpt and can't move to another account:",
       "• “Fix the build” (3f9c2a4e-1b7d-4c55-9a0e-2d8f6b1c7e90)",
       "• Untitled agent (b81e7d0c-55a2-4f3e-8c19-6a7d2e4f0b13)",
-      "Archive them (the work stays in your files) or continue them on another account from the account button, then remove chatgpt.",
+      "Archive them (the work stays in your files), then remove chatgpt.",
     ].join("\n");
     store.rpc.mockRejectedValue(new Error(`Request failed: ${refusal} requestType=plugin.rpc.invoke.request code=handler_error`));
     const render = card("chatgpt");
     const dialog = () => find(render(), (element) => element.props.title === "Remove chatgpt?");
     // Selectable, so an agent's ID can be copied.
     const said = () => [...elements(dialog())].find((element) => element.type === "Text" && element.props.selectable === true);
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(said()).toBeUndefined();
     (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
     expect(store.rpc).toHaveBeenCalledWith(expect.anything(), { accountId: "chatgpt" });
@@ -673,7 +771,7 @@ describe("the accounts screen", () => {
     // Closed and opened again, it starts without it.
     (find(dialog(), named("Button", "Cancel")).props.onPress as () => void)();
     expect(dialog().props.open).toBe(false);
-    (cardButton(render, "Remove")!.props.onPress as () => void)();
+    (cardButton(render, "Remove account…")!.props.onPress as () => void)();
     expect(dialog().props.open).toBe(true);
     expect(said()).toBeUndefined();
     // Once nothing holds the account, removing it closes the dialog as before.
@@ -681,6 +779,97 @@ describe("the accounts screen", () => {
     (find(dialog(), named("Button", "Remove")).props.onPress as () => void)();
     await vi.waitFor(() => expect(dialog().props.open).toBe(false));
     expect(paseo.toast.show).toHaveBeenCalledWith("Removed chatgpt", expect.objectContaining({ variant: "success" }));
+  });
+
+  describe("archiving the conversations that keep a ChatGPT account", () => {
+    const NAMED = "3f9c2a4e-1b7d-4c55-9a0e-2d8f6b1c7e90";
+    const UNTITLED = "b81e7d0c-55a2-4f3e-8c19-6a7d2e4f0b13";
+    const refused = (message: string) => new Error(`Request failed: ${message} requestType=plugin.rpc.invoke.request code=handler_error`);
+
+    /** The Remove dialog of a `family` account called chatgpt, opened from its card. */
+    function open(family: AccountView["family"] = "codex") {
+      const { card, store } = setUp({ accounts: [account("work", { isDefault: true }), account("chatgpt", { family })] });
+      const render = card("chatgpt");
+      const dialog = () => find(render(), (element) => element.props.title === "Remove chatgpt?");
+      const button = (label: string) => [...elements(dialog())].find(named("Button", label));
+      const offered = () => [...elements(dialog())].some((element) => element.type === "Button" && String(element.props.label).startsWith("Archive"));
+      const said = () => textOf([...elements(dialog())].find((element) => element.type === "Text" && element.props.selectable === true));
+      const reopen = () => (cardButton(render, "Remove account…")!.props.onPress as () => void)();
+      reopen();
+      return { store, dialog, button, offered, said, reopen };
+    }
+
+    it("offers to archive the ones the refusal named and then remove it, which nothing else does", async () => {
+      const { store, dialog, button, said } = open();
+      const refusal = [
+        "2 ChatGPT conversations still run on chatgpt and can't move to another account:",
+        `• “Fix the build” (${NAMED})`,
+        `• Untitled agent (${UNTITLED})`,
+        "Archive them (the work stays in your files), then remove chatgpt.",
+      ].join("\n");
+      store.rpc.mockImplementation(async (rpc: unknown, input: { archive?: string[] }) => {
+        if (rpc === heldConversations) return { conversations: [{ agentId: NAMED, title: "Fix the build" }, { agentId: UNTITLED, title: null }] };
+        if (rpc === removeAccount && input.archive) return { ok: true, movedAgents: 0, archived: 2 };
+        throw refused(refusal);
+      });
+      // Pressing Remove alone archives nothing: it's refused, and the dialog then offers archiving them.
+      (button("Remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(button("Archive all 2 and remove")).toBeDefined());
+      expect(store.rpc).toHaveBeenNthCalledWith(1, removeAccount, { accountId: "chatgpt" });
+      expect(store.rpc).toHaveBeenNthCalledWith(2, heldConversations, { accountId: "chatgpt" });
+      expect(said()).toBe(refusal);
+      expect(button("Remove")).toBeUndefined();
+      expect(button("Archive all 2 and remove")!.props.tone).toBe("danger");
+      (button("Archive all 2 and remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(dialog().props.open).toBe(false));
+      expect(store.rpc).toHaveBeenLastCalledWith(removeAccount, { accountId: "chatgpt", archive: [NAMED, UNTITLED] });
+      expect(paseo.toast.show).toHaveBeenCalledWith("Removed chatgpt (2 conversations archived)", expect.objectContaining({ variant: "success" }));
+      expect(paseo.toast.error).not.toHaveBeenCalled();
+    });
+
+    it("offers again what's left when one was working, and starts without the offer when it opens again", async () => {
+      const { store, dialog, button, offered, said, reopen } = open();
+      const left = [
+        "Archived 1 conversation. 1 ChatGPT conversation still runs on chatgpt and can't move to another account:",
+        `• Untitled agent (${UNTITLED}): it's working right now`,
+        "Archive it (the work stays in your files), then remove chatgpt.",
+      ].join("\n");
+      let held = [{ agentId: NAMED, title: "Fix the build" }, { agentId: UNTITLED, title: null }];
+      store.rpc.mockImplementation(async (rpc: unknown, input: { archive?: string[] }) => {
+        if (rpc === heldConversations) return { conversations: held };
+        if (input.archive) held = held.filter((entry) => entry.agentId === UNTITLED);
+        throw refused(input.archive ? left : "2 ChatGPT conversations still run on chatgpt");
+      });
+      (button("Remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(button("Archive all 2 and remove")).toBeDefined());
+      (button("Archive all 2 and remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(button("Archive it and remove")).toBeDefined());
+      expect(said()).toBe(left);
+      expect(dialog().props.open).toBe(true);
+      (button("Cancel")!.props.onPress as () => void)();
+      expect(dialog().props.open).toBe(false);
+      reopen();
+      expect(dialog().props.open).toBe(true);
+      expect(offered()).toBe(false);
+      expect(button("Remove")).toBeDefined();
+    });
+
+    it.each([
+      ["a Claude account, whose conversations move with it", "claude" as const, false],
+      ["a server that can't say which conversations keep it", "codex" as const, true],
+    ])("offers nothing to archive for %s", async (_, family, asks) => {
+      const { store, button, offered, said } = open(family);
+      store.rpc.mockImplementation(async (rpc: unknown) => {
+        if (rpc === heldConversations) throw new Error("Unknown plugin RPC: zerosub.accounts.held_conversations");
+        throw refused("That account no longer exists.");
+      });
+      (button("Remove")!.props.onPress as () => void)();
+      await vi.waitFor(() => expect(said()).toBe("That account no longer exists."));
+      expect(store.rpc.mock.calls.some(([rpc]) => rpc === heldConversations)).toBe(asks);
+      expect(offered()).toBe(false);
+      expect(button("Remove")).toBeDefined();
+      expect(paseo.toast.error).not.toHaveBeenCalled();
+    });
   });
 
   it("says a removal Paseo stopped waiting for goes on, rather than that it failed", async () => {
@@ -692,6 +881,25 @@ describe("the accounts screen", () => {
     await vi.waitFor(() => expect(paseo.toast.show).toHaveBeenCalled());
     expect(paseo.toast.error).not.toHaveBeenCalled();
     expect(paseo.toast.show).toHaveBeenCalledWith(expect.stringMatching(/^Still removing home/), expect.objectContaining({ variant: "info" }));
+  });
+
+  it("opens an OpenAI API key's settings, and its Fix key, in the API account form, and a Pi key's in Pi's", () => {
+    const api = { keyKind: "api_key", keyHint: "2222", baseUrl: null, disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false } as const;
+    /** The form the card of an API account called `key` opens with `open`. */
+    const opened = (overrides: Partial<AccountView>, open: (render: () => Element) => void) => {
+      const { card } = setUp({ accounts: [account("work", { isDefault: true }), account("key", { auth: "api", api, ...overrides })] });
+      const render = card("key");
+      open(render);
+      const modal = [...elements(render())].find(
+        (element) => element.type === "ApiAccountModal" || (typeof element.type === "function" && element.type.name === "ApiKeyModal"),
+      );
+      return modal && (typeof modal.type === "function" ? modal.type.name : modal.type);
+    };
+    const settings = (render: () => Element) => (cardButton(render, "API settings")!.props.onPress as () => void)();
+    const fixKey = (render: () => Element) => (find(render(), named("Button", "Fix key")).props.onPress as () => void)();
+    expect(opened({ family: "codex" }, settings)).toBe("ApiAccountModal");
+    expect(opened({ family: "codex", status: "signed_out" }, fixKey)).toBe("ApiAccountModal");
+    expect(opened({ family: "pi" }, settings)).toBe("ApiKeyModal");
   });
 });
 

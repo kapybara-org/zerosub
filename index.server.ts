@@ -5,6 +5,7 @@ import { CodexAdapter } from "./server/codex";
 import { CursorAdapter } from "./server/cursor";
 import { GrokAdapter } from "./server/grok";
 import { PiAdapter } from "./server/pi";
+import { CodexModelUnavailable } from "./server/routing";
 import { Service, describe } from "./server/service";
 import { preferences } from "./shared/preferences";
 import {
@@ -14,12 +15,14 @@ import {
   cancelLogin,
   clearAccountLimit,
   getState,
+  heldConversations,
   redeemReset,
   removeAccount,
   renameAccount,
   setCodexFastUntil,
   setQuotaCeiling,
   setAccountPriority,
+  reorderAccounts,
   setAgentAccount,
   moveBeforeLimit,
   setDefaultAccount,
@@ -52,7 +55,7 @@ export default function contribute(server: PluginServerContext) {
 
   void service.start().catch((error: unknown) => console.error("[ZeroSub] startup failed; trying again in 30 s", describe(error)));
 
-  // Never let routing break or stall an agent: on any error, or if it takes too long (Paseo fails
+  // Except for a catalog-confirmed model rejection, if routing fails or takes too long (Paseo fails
   // a hook after 30s), the session simply opens on its usual login. Routing is told it was given
   // up on, so it doesn't record an account the session never opened on.
   server.before("agent.session_open", async ({ request }, context) => {
@@ -68,6 +71,7 @@ export default function contribute(server: PluginServerContext) {
     try {
       return await Promise.race([service.onSessionOpen(request, context, late.signal), deadline]);
     } catch (error) {
+      if (error instanceof CodexModelUnavailable) throw error;
       console.error(`[ZeroSub] could not route ${request.agentId}; using the default login`, describe(error));
       return undefined;
     } finally {
@@ -115,11 +119,15 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(getState, ({ refreshUsage, accountId }, { paseo }) => service.view(paseo, refreshUsage, accountId));
-  server.handle(startLogin, ({ family, method, accountId, proxy, shareSessions }) => service.startLogin(family, method, accountId, proxy, shareSessions));
+  server.handle(startLogin, ({ family, method, accountId, proxy, shareSessions, scope }) => service.startLogin(family, method, accountId, proxy, shareSessions, scope));
   server.handle(submitLoginCode, ({ loginId, code }) => service.submitCode(loginId, code));
   server.handle(cancelLogin, ({ loginId }) => service.cancelLogin(loginId));
   server.handle(setQuotaCeiling, async ({ accountId, windowId, percent }) => {
     await service.setQuotaCeiling(accountId, windowId, percent);
+    return { ok: true as const };
+  });
+  server.handle(reorderAccounts, async ({ family, expected, orderedIds }) => {
+    await service.reorderAccounts(family, expected, orderedIds);
     return { ok: true as const };
   });
   server.handle(setAccountPriority, async ({ accountId, priority }) => {
@@ -134,10 +142,11 @@ export default function contribute(server: PluginServerContext) {
     await service.rename(accountId, label);
     return { ok: true as const };
   });
-  server.handle(removeAccount, async ({ accountId, signOut }, { paseo }) => {
-    const { affected, moves } = await service.remove(paseo, accountId, signOut === true);
-    return { ok: true as const, movedAgents: affected, moves };
+  server.handle(removeAccount, async ({ accountId, signOut, archive }, { paseo }) => {
+    const { affected, moves, archived } = await service.remove(paseo, accountId, signOut === true, archive ?? []);
+    return { ok: true as const, movedAgents: affected, moves, archived };
   });
+  server.handle(heldConversations, async ({ accountId }, { paseo }) => ({ conversations: await service.heldConversations(paseo, accountId) }));
   server.handle(setNextAgentAccount, ({ accountId, enabled }) => service.setNextAgent(accountId, enabled));
   server.handle(setDefaultAccount, ({ accountId }, { paseo }) => service.setDefault(paseo, accountId));
   server.handle(clearAccountLimit, async ({ accountId }) => {

@@ -1,5 +1,5 @@
 import { accountPeak, capsAccount, windowScope } from "../shared/format";
-import { isAzureAccount, isBedrockAccount, onAnthropicApi, onCodexApiKey, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
+import { isAzureAccount, isBedrockAccount, onAnthropicApi, onCodexApiKey, OPENAI_API_IDENTITY, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
 import { FIVE_HOUR_MINUTES, WEEK_MINUTES } from "./codex";
 import {
   accountsOf,
@@ -126,7 +126,8 @@ export function isLastResort(account: StoredAccount): boolean {
  * An account `paidApiFallback` lets routing move work onto by itself once no subscription account of
  * the family can stand in: a marked stand-in (`isLastResort`), whatever `paidApi` (the preference)
  * says, as on main; and, only with it on, a Claude account on an API key or token that goes to
- * Anthropic's own API (`keyOnAnthropicApi`). Like the marked ones, it's billed per use, it's left
+ * Anthropic's own API (`keyOnAnthropicApi`), or a ChatGPT account on an OpenAI API key
+ * (`keyOnOpenAiApi`). Like the marked ones, it's billed per use, it's left
  * again once a subscription account has room, and it can always be picked by hand, or made the
  * default. With the preference off, a Claude key is an account like any other the user chose, and a
  * key on another endpoint (a gateway or a third-party service) always is: whole conversations don't
@@ -134,7 +135,17 @@ export function isLastResort(account: StoredAccount): boolean {
  * own settings form, error and token counts (see `isLastResort`).
  */
 export function isPaidStandIn(account: StoredAccount, paidApi: boolean): boolean {
-  return isLastResort(account) || (paidApi && account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account));
+  if (isLastResort(account)) return true;
+  if (!paidApi || account.auth !== "api") return false;
+  return account.family === "claude" ? keyOnAnthropicApi(account) : account.family === "codex" && keyOnOpenAiApi(account);
+}
+
+/**
+ * Whether a ChatGPT API-key account's key goes to OpenAI's own API, as its identity records it
+ * (`api|openai|<hash>`, written when it's added). An account without one counts as elsewhere.
+ */
+export function keyOnOpenAiApi(account: StoredAccount): boolean {
+  return account.identity?.startsWith(`${OPENAI_API_IDENTITY}|`) === true;
 }
 
 /**
@@ -632,6 +643,34 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     }
   }
   return { account, bind, skipped, nextPick };
+}
+
+/** Recheck a fresh Codex route with the catalogs read under its candidate logins. */
+export function chooseCodexAccount(
+  state: StoredState,
+  input: RouteInput,
+  catalogs: ReadonlyMap<string, ReadonlySet<string>>,
+): RouteDecision | null {
+  const route = chooseAccount(state, input);
+  const model = input.model;
+  if (!route || !model || catalogs.get(route.account.id)?.has(model) !== false) return route;
+
+  // A deliberate account choice must report the mismatch instead of moving the new conversation.
+  if (route.bind?.source === "user" || state.bindings[input.agentId]?.accountId === route.account.id) {
+    throw new CodexModelUnavailable(model, route.account.label);
+  }
+  const accounts = state.accounts.filter((account) => catalogs.get(account.id)?.has(model));
+  const alternate = chooseAccount({ ...state, accounts }, input);
+  if (alternate && canStandIn(alternate.account, input.now, model, input.usageOf(alternate.account.id))) {
+    return alternate;
+  }
+  throw new CodexModelUnavailable(model, route.account.label);
+}
+
+export class CodexModelUnavailable extends Error {
+  constructor(model: string, account: string) {
+    super(`Codex model "${model}" is unavailable on "${account}". Choose a model that account offers, or select an eligible account that offers "${model}".`);
+  }
 }
 
 /** The account an agent is routed to right now, without side effects (for display). */

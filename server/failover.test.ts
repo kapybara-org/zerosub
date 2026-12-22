@@ -3155,6 +3155,98 @@ describe("forking to the other provider", () => {
   });
 });
 
+describe("moving accounts to a position", () => {
+  it("accepts a drag when the signed-out Antigravity CLI login is hidden", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account("cli", "CLI", "main"), family: "antigravity", signedIn: false },
+        { ...account("a", "A", "managed"), family: "antigravity" },
+        { ...account("b", "B", "managed"), family: "antigravity" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    await service.reorderAccounts("antigravity", [{ id: "a", priority: null }, { id: "b", priority: null }], ["b", "a"]);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([undefined, 2, 1]);
+  });
+
+  it("sets an order without numbering the hidden, signed-out Antigravity CLI login", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account("cli", "Antigravity (CLI login)", "main"), family: "antigravity", signedIn: false },
+        { ...account("bob", "bob@example.com", "managed"), family: "antigravity" },
+        { ...account("work", "work@example.com", "managed"), family: "antigravity" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    // The cards show bob, then work: Order 2 keeps bob ahead of it.
+    await service.setPriority("work", 2);
+    expect(await ranks()).toEqual([undefined, 1, 2]);
+    // Once it's the account being moved, the login takes its place like any other.
+    await service.setPriority("cli", 1);
+    expect(await ranks()).toEqual([1, 2, 3]);
+  });
+
+  it("writes a drag atomically and rejects a stale undo or foreign account", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account(MAIN, "A", "main"), priority: 1 },
+        { ...account("b", "B", "managed"), disabled: true },
+        account("c", "C", "managed"),
+        { ...account("other", "Other", "managed"), family: "codex", priority: 1 },
+        { ...account("api", "API", "managed"), auth: "api" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const before = [{ id: MAIN, priority: 1 }, { id: "b", priority: null }, { id: "c", priority: null }];
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    for (const ids of [["other"], ["api"], ["b", "b"]]) {
+      await expect(service.reorderAccounts("claude", before, ids)).rejects.toThrow("Invalid account order");
+    }
+    await service.reorderAccounts("claude", before, ["c", MAIN, "b"]);
+    expect(await ranks()).toEqual([2, 3, 1, 1, undefined]);
+    const after = [{ id: "c", priority: 1 }, { id: MAIN, priority: 2 }, { id: "b", priority: 3 }];
+    await service.reorderAccounts("claude", after, [MAIN]);
+    expect(await ranks()).toEqual([1, undefined, undefined, 1, undefined]);
+    await service.setPriority("b", 1);
+    await expect(service.reorderAccounts("claude", before, ["c", MAIN, "b"])).rejects.toThrow("accounts changed");
+    expect(await ranks()).toEqual([2, 1, undefined, 1, undefined]);
+  });
+
+  it("repairs duplicate numbers, shifts occupied positions and closes gaps within one provider", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account(MAIN, "Personal", "main"), disabled: true, priority: 3 },
+        { ...account("one", "Team 1", "managed"), priority: 1 },
+        { ...account("two", "Team 2", "managed"), priority: 4 },
+        { ...account("three", "Team 3", "managed"), priority: 4 },
+        { ...account("other", "Other", "managed"), family: "codex", priority: 1 },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    await service.setPriority(MAIN, 4);
+    expect(await ranks()).toEqual([4, 1, 2, 3, 1]);
+    await service.setPriority("three", 1);
+    expect(await ranks()).toEqual([4, 2, 3, 1, 1]);
+    await service.setPriority("one", null);
+    expect(await ranks()).toEqual([3, undefined, 2, 1, 1]);
+    await expect(service.setPriority("two", 5)).rejects.toThrow("position");
+    expect(await ranks()).toEqual([3, undefined, 2, 1, 1]);
+  });
+
+  it("fills only the requested prefix and serializes simultaneous moves", async () => {
+    const { service, store } = await setUp(
+      { accounts: [account(MAIN, "A", "main"), account("b", "B", "managed"), account("c", "C", "managed")] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    await service.setPriority("c", 2);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([1, undefined, 2]);
+    await Promise.all([service.setPriority("b", 1), service.setPriority("c", 1)]);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([3, 2, 1]);
+  });
+});
+
 describe("disabling an account", () => {
   it("moves its agents off and back, and won't disable the last usable account", async () => {
     const { service, store, reopened } = await setUp(
@@ -5141,7 +5233,7 @@ describe("answering before Paseo gives up", () => {
     const answer = service.remove(paseo as never, HELLO);
     await reloading;
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(await answer).toEqual({ affected: 1, moves: { reopened: [], deferred: [], failed: [], pending: [AGENT], continuedIn: null } });
+    expect(await answer).toEqual({ affected: 1, moves: { reopened: [], deferred: [], failed: [], pending: [AGENT], continuedIn: null }, archived: 0 });
 
     release();
     await vi.waitFor(async () => expect((await store.read()).sessions[AGENT]?.accountId).toBe(MAIN));

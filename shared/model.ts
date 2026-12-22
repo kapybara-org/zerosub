@@ -175,10 +175,11 @@ export const CODEX_API_KEY_PLAN = "API key";
 /**
  * A ChatGPT (Codex) login signed in with an OpenAI API key rather than a ChatGPT plan, as Codex's own
  * CLI login can be. It's billed per use, though nothing marks it as an `api` account, so ZeroSub never
- * moves work onto it by itself, with paid API fallback or without; it's used only when chosen.
+ * moves work onto it by itself, with paid API fallback or without; it's used only when chosen. An
+ * added OpenAI API-key account reads as the same plan but is an `api` account, so it isn't one of these.
  */
-export function onCodexApiKey(account: { family: Family; plan: string | null }): boolean {
-  return account.family === "codex" && account.plan === CODEX_API_KEY_PLAN;
+export function onCodexApiKey(account: { family: Family; plan: string | null; auth: AuthKind }): boolean {
+  return account.family === "codex" && account.auth !== "api" && account.plan === CODEX_API_KEY_PLAN;
 }
 
 export const ApiKeyKindSchema = z.enum([
@@ -202,6 +203,9 @@ export type TrafficSwitches = z.infer<typeof TrafficSwitchesSchema>;
 
 /** Anthropic's own API, where a Claude API key goes when its base URL is left empty. */
 export const ANTHROPIC_API = "https://api.anthropic.com";
+
+/** How a ChatGPT (Codex) API-key account's identity starts: `api|openai|<hash>`. Its key always goes to OpenAI's API. */
+export const OPENAI_API_IDENTITY = "api|openai";
 
 /**
  * Whether a Claude API key with this base URL goes to Anthropic's own API: no base URL, or
@@ -435,6 +439,13 @@ export const AccountViewSchema = z.object({
   usage: UsageSchema.nullable(),
   agentCount: z.number(),
   home: z.string().nullable(),
+  /**
+   * A Claude account's homes in the config folders of Claude providers ZeroSub routes that have one
+   * of their own (`routeClaudeConfigDirs`, Linux only): `folder` is the provider's `CLAUDE_CONFIG_DIR`.
+   * A subscription account signs in in each once (`zerosub.login.start` with `scope`); until then
+   * those providers' agents don't use it. Missing for other accounts and from older servers.
+   */
+  scopeHomes: z.array(z.object({ folder: z.string(), signedIn: z.boolean() })).optional(),
   auth: AuthKindSchema.default("subscription"),
   /** An added Pi account's key (reduced to a hint) and base URL, and Pi's own login's while it keeps an Anthropic key. */
   api: ApiSummarySchema.nullable().default(null),
@@ -554,6 +565,8 @@ export const LoginViewSchema = z.object({
   method: LoginMethodSchema,
   /** Set once the account exists (immediately when signing an existing account back in). */
   accountId: z.string().nullable(),
+  /** Signing a Claude account in for this config folder of a provider's own (see `AccountView.scopeHomes`). */
+  scope: z.string().optional(),
   step: LoginStepSchema,
   /** Link that completes by itself (browser callback) or the device-code page. */
   url: z.string().nullable(),
@@ -606,6 +619,8 @@ export const StateViewSchema = z.object({
    * and daemons started over SSH, where only the code sign-in works.
    */
   browserSignIn: z.boolean().default(true),
+  /** Claude providers with a config folder of their own can be routed here (`routeClaudeConfigDirs`): Linux only. */
+  claudeConfigDirs: z.boolean().optional(),
   /** Directory with a `claude-<account>.sh` script per added Claude account, to put on `PATH`. */
   launchers: z.string().nullable().default(null),
   /** Directory with a `pi-<account>.sh` script per added Pi account, to put on `PATH`. */

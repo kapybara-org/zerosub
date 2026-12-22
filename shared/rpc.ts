@@ -24,6 +24,11 @@ export const startLogin = defineRpc({
     proxy: z.string().trim().max(2048).optional(),
     /** A new Claude account starts on the default sessions folder, `~/.claude/sessions` (see `setAccountSessionsShared`). */
     shareSessions: z.boolean().optional(),
+    /**
+     * With `accountId`, sign that Claude account in in its home in this config folder of a provider's
+     * own (an entry of `scopeHomes` in `zerosub.state`), as the same account.
+     */
+    scope: z.string().min(1).max(4096).optional(),
   }),
   output: LoginViewSchema,
 });
@@ -43,6 +48,14 @@ export const cancelLogin = defineRpc({
 export const setQuotaCeiling = defineRpc({
   name: "zerosub.accounts.quota-ceiling",
   input: z.object({ accountId: z.string(), windowId: z.string().min(1).max(128), percent: z.number().int().min(1).max(100) }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+const orderEntry = z.object({ id: z.string(), priority: z.number().int().min(1).max(9).nullable() });
+
+export const reorderAccounts = defineRpc({
+  name: "zerosub.accounts.reorder",
+  input: z.object({ family: FamilySchema, expected: z.array(orderEntry), orderedIds: z.array(z.string()).max(9) }),
   output: z.object({ ok: z.literal(true) }),
 });
 
@@ -74,14 +87,16 @@ const ApiFieldsSchema = TrafficSwitchesSchema.extend({
 });
 
 /**
- * Adds a Claude, Pi, or Antigravity account using an API credential and an optional proxy.
- * Antigravity requires a Gemini-compatible gateway base URL.
+ * Adds an account that uses an API key or token instead of a subscription: a Claude one, or a Pi one
+ * (an Anthropic API key Pi agents on it use), with an optional base URL and proxy; an Antigravity one,
+ * which requires a Gemini-compatible gateway base URL; or a ChatGPT one (an OpenAI API key, sent with
+ * `family: "codex"`, no base URL or proxy).
  */
 export const addApiAccount = defineRpc({
   name: "zerosub.accounts.api.add",
   input: ApiFieldsSchema.extend({
     /** Left out, it's a Claude one when `keyKind` is given and a Pi one otherwise. */
-    family: z.enum(["claude", "pi", "antigravity"]).optional(),
+    family: z.enum(["claude", "codex", "pi", "antigravity"]).optional(),
     label: z.string().trim().min(1).max(40),
     key: z.string().trim().min(1).max(4096),
     proxy: z.string().trim().max(2048).optional(),
@@ -245,12 +260,34 @@ export const ReopenSummarySchema = z.object({
 });
 export type ReopenSummary = z.infer<typeof ReopenSummarySchema>;
 
-/** `movedAgents`: how many agents ran on the account. `moves`: how moving them went (older servers don't say). */
+/**
+ * `movedAgents`: how many agents ran on the account. `moves`: how moving them went (older servers don't say).
+ * `archived`: how many of the conversations named in `archive` were archived first (older servers leave it out).
+ */
 export const removeAccount = defineRpc({
   name: "zerosub.accounts.remove",
-  /** `signOut`: also sign out an account whose folder stays (one kept outside ZeroSub's own); an older server ignores it. */
-  input: z.object({ accountId: z.string(), signOut: z.boolean().optional() }),
-  output: z.object({ ok: z.literal(true), movedAgents: z.number(), moves: ReopenSummarySchema.optional() }),
+  input: z.object({
+    accountId: z.string(),
+    /** Also sign out an account whose folder stays (one kept outside ZeroSub's own); an older server ignores it. */
+    signOut: z.boolean().optional(),
+    /**
+     * Conversations that keep the account from being removed (see `heldConversations`) to archive first,
+     * so it can go. Only ones that still keep it are archived, and none that's working; an older server
+     * ignores it and refuses as before.
+     */
+    archive: z.array(z.string().min(1).max(200)).max(20_000).optional(),
+  }),
+  output: z.object({ ok: z.literal(true), movedAgents: z.number(), moves: ReopenSummarySchema.optional(), archived: z.number().optional() }),
+});
+
+/**
+ * The conversations that keep an account from being removed: started ones of a provider whose
+ * conversations can't move to another account (ChatGPT, Grok, Cursor, Antigravity) that run on it.
+ */
+export const heldConversations = defineRpc({
+  name: "zerosub.accounts.held_conversations",
+  input: z.object({ accountId: z.string() }),
+  output: z.object({ conversations: z.array(z.object({ agentId: z.string(), title: z.string().nullable() })) }),
 });
 
 export const clearAccountLimit = defineRpc({

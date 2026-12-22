@@ -114,6 +114,8 @@ export interface FamilyAdapter {
    * the folder it runs in.
    */
   env(home: string | null, session?: { cwd: string }): Promise<EnvPatch>;
+  /** Account-specific model IDs, or null when the catalog could not be read. */
+  models?(home: string | null): Promise<ReadonlySet<string> | null>;
   identity(home: string | null, options?: { livePlan?: boolean }): Promise<Identity>;
   /**
    * Usage windows and banked resets. `renewLogin` lets the adapter have the CLI refresh an expired
@@ -144,10 +146,11 @@ export interface FamilyAdapter {
   setApi?(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void>;
   /**
    * The proxy an added account's requests to `baseUrl` would cross as plain http:// (`through`: as
-   * if it were that one), which could read its key; null when none would. For providers whose API
+   * if it were that one), which could read its key; null when none would. `entryEnv`: the env of the
+   * provider entry the home would start for, under the home's own settings. For providers whose API
    * accounts keep their key in the home's settings (Claude's; Pi checks its own when it writes).
    */
-  clearTextProxy?(home: string, baseUrl: string | null, through?: string): Promise<string | null>;
+  clearTextProxy?(home: string, baseUrl: string | null, through?: string, entryEnv?: Readonly<Record<string, string>>): Promise<string | null>;
   /**
    * Where an account's CLI (`home === null`: the CLI's own login) gets its proxy, for providers that
    * let ZeroSub set one per account (Claude's and Pi's).
