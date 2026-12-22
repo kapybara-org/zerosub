@@ -307,10 +307,10 @@ describe("Muse turns", () => {
 });
 
 describe("the service with Muse", () => {
-  function paseoWith(agents: Array<{ id: string; history: boolean }> = []) {
+  function paseoWith(agents: Array<{ id: string; history: boolean }> = [], providers: Record<string, unknown> = { muse: { enabled: true } }) {
     const list = agents.map(({ id, history }) => ({ id, provider: "muse", status: "idle", lastUserMessageAt: history ? new Date().toISOString() : null, labels: {} }));
     return {
-      config: { get: async () => ({ config: { agents: { providers: { muse: { enabled: true } } } } }) },
+      config: { get: async () => ({ config: { providers } }) },
       agents: {
         list: async () => ({ entries: list.map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }),
         ref: (id: string) => ({ get: async () => list.find((agent) => agent.id === id) ?? null, refresh: async () => ({ agent: list.find((agent) => agent.id === id) }) }),
@@ -372,6 +372,28 @@ describe("the service with Muse", () => {
 
       // A conversation with history stays on the account it started on.
       await expect(service.setAgentAccount(paseoWith([{ id: "agent-new", history: true }]), "agent-new", "muse-main")).rejects.toThrow(/stay on the account they started on/);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("leaves Muse out while Paseo's muse provider is disabled, though `muse` is on PATH", async () => {
+    const calls = await fakeMuse();
+    await mainFolders();
+    const providers = { muse: { enabled: false } };
+    await mkdir(join(root, "paseo"), { recursive: true });
+    await writeFile(join(root, "paseo", "config.json"), JSON.stringify({ agents: { providers } }));
+    const store = new StateStore(join(root, "paseo", "zerosub", "state.json"));
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), muse: new MuseAdapter("linux") }, store);
+    try {
+      await service.start();
+      await (service as unknown as { tick(): Promise<void> }).tick();
+      // Its CLI login isn't registered, so the Accounts screen has no Muse section, and no sign-in starts.
+      expect((await store.read()).accounts.some((account) => account.family === "muse")).toBe(false);
+      expect(shownFamilies((await service.view(paseoWith([], providers))).accounts)).not.toContain("muse");
+      await expect(service.startLogin("muse", "code")).rejects.toThrow(/Muse Code isn't installed/);
+      // Nor is `muse` ever run: not for its version, nor to read usage.
+      expect(await missing(calls)).toBe(true);
     } finally {
       await service.stop();
     }

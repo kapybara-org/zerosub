@@ -14,7 +14,7 @@ import {
   type TurnEvent,
   type UsageRead,
 } from "./adapter";
-import { browserCaptureScript, providerCommand } from "./binaries";
+import { browserCaptureScript, museRouted, providerCommand } from "./binaries";
 import { prepareMuseHome } from "./homes";
 import { mainConfigHome } from "./paths";
 import { firstUrl, run, stripAnsi } from "./process";
@@ -184,8 +184,10 @@ export class MuseAdapter implements FamilyAdapter {
     return { ...spawnEnv(await this.env(home), this.family), MUSE_LOGIN: "0" };
   }
 
+  /** Linux only; there, once a Paseo provider runs Muse Code (see `museRouted`) and its `muse` is 1.3 or later. */
   async available(): Promise<{ ok: boolean; detail: string | null }> {
     if (this.platform !== "linux") return { ok: false, detail: UNSUPPORTED };
+    if (!(await museRouted())) return { ok: false, detail: "no Paseo provider runs `muse`" };
     const { command, prefix } = await museCommand();
     const result = await run(command, [...prefix, "--version"], { env: await this.commandEnv(null), timeoutMs: 30_000 });
     if (result.code !== 0) return { ok: false, detail: (result.stderr || result.stdout).trim().split("\n")[0] || `${command} not found` };
