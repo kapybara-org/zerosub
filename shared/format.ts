@@ -289,12 +289,12 @@ export function isDisabled(account: Pick<AccountView, "status" | "disabled">): b
 }
 
 /**
- * The provider reports usage windows (5-hour, weekly) for this account: a Claude or ChatGPT
+ * The provider reports usage windows (5-hour, weekly) for this account: a Claude, ChatGPT or Muse
  * subscription account's. Not an API account, billed per use, nor a Grok or Cursor account, whose
  * providers never send windows, nor any Pi account, whose CLI reports none.
  */
 export function reportsUsage(account: Pick<AccountView, "auth" | "family">): boolean {
-  return account.auth !== "api" && (account.family === "claude" || account.family === "codex");
+  return account.auth !== "api" && (account.family === "claude" || account.family === "codex" || account.family === "muse");
 }
 
 /**

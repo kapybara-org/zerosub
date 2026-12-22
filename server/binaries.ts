@@ -76,6 +76,18 @@ export async function antigravityBinary(): Promise<string> {
   return "agy";
 }
 
+/**
+ * Whether a Paseo provider runs Muse Code, as `familiesFromConfig` routes them: the built-in `muse`
+ * provider unless it's disabled, or a profile that extends it. With the config unreadable, the
+ * built-in one does, as `FamilyResolver` falls back to Paseo's built-in providers.
+ */
+export async function museRouted(): Promise<boolean> {
+  const config = (await readJson(join(paseoHome(), "config.json")).catch(() => undefined)) as
+    | { agents?: { providers?: Record<string, unknown> } }
+    | undefined;
+  return Object.values(familiesFromConfig(config?.agents?.providers)).includes("muse");
+}
+
 function acpBinaryFrom(
   providers: Record<string, unknown> | undefined,
   routed: Readonly<Record<string, Family>>,
