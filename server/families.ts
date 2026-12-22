@@ -65,13 +65,16 @@ const OWN_AUTH_KEYS: Record<Family, readonly string[]> = {
     "XDG_CONFIG_HOME",
     "CURSOR_CONFIG_DIR",
   ],
+  // An API key (`muse` takes it over the stored login) or a config folder of the entry's own, where
+  // `muse` keeps its login (`muse/auth.json`): either means it isn't the usual Muse login.
+  muse: ["META_API_KEY", "XDG_CONFIG_HOME"],
 };
 
 /**
  * Families Paseo has a provider of its own for. Grok and Cursor only run as custom ACP providers (see
- * `ACP_COMMANDS`).
+ * `ACP_COMMANDS`). Muse Code is Paseo's built-in `muse` provider (`muse serve`, not ACP).
  */
-const BUILT_IN: readonly Family[] = ["claude", "codex", "pi", "antigravity"];
+const BUILT_IN: readonly Family[] = ["claude", "codex", "pi", "antigravity", "muse"];
 
 /**
  * Agents Paseo runs as custom ACP providers (and custom ACP profiles for built-in providers such as
@@ -266,8 +269,8 @@ function runsInSandbox(entry: Record<string, unknown> | undefined): boolean {
 }
 
 /**
- * Maps Paseo provider IDs to the family they run on: the built-in `claude`, `codex`, `pi` and
- * `antigravity` providers, custom profiles that extend them without their own credentials and don't
+ * Maps Paseo provider IDs to the family they run on: the built-in `claude`, `codex`, `pi`,
+ * `antigravity` and `muse` providers, custom profiles that extend them without their own credentials and don't
  * run in a sandbox (see `runsInSandbox`), and custom ACP providers that run Grok Build, Cursor's agent
  * or Antigravity (see `ACP_COMMANDS`) without their own credentials.
  */
@@ -277,6 +280,7 @@ export function familiesFromConfig(providers: Record<string, unknown> | undefine
   for (const family of BUILT_IN) {
     const entry = asRecord(entries[family]);
     if (family === "antigravity" && (entry?.enabled === false || hasOwnAntigravityCommand(entry))) continue;
+    if (family === "muse" && entry?.enabled === false) continue;
     if (!entry || !leftAlone(family, entry, options)) result[family] = family;
   }
   for (const [id, value] of Object.entries(entries)) {

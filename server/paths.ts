@@ -81,6 +81,15 @@ export function mainConfigHome(): string {
   return resolve(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"));
 }
 
+/**
+ * Where Muse Code keeps its login (`auth.json`), `settings.json` and `trust.json`: `muse/` in the
+ * daemon's XDG config folder (`mainConfigHome`). Its sessions and caches are in `$XDG_DATA_HOME/muse`,
+ * which an added account's `XDG_CONFIG_HOME` doesn't move.
+ */
+export function mainMuseConfigDir(): string {
+  return join(mainConfigHome(), "muse");
+}
+
 /** Pi's agent directory: `PI_CODING_AGENT_DIR` (a leading `~` is the home folder, as Pi reads it), else `~/.pi/agent`. */
 export function mainPiDir(): string {
   const configured = process.env.PI_CODING_AGENT_DIR?.trim();

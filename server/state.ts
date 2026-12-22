@@ -243,6 +243,7 @@ export const StoredStateSchema = z.object({
       grok: z.string().nullable().optional(),
       cursor: z.string().nullable().optional(),
       antigravity: z.string().nullable().optional(),
+      muse: z.string().nullable().optional(),
     })
     .default({ claude: null, codex: null, pi: null }),
   /** Per-agent overrides of the default account. */
@@ -266,6 +267,7 @@ export const StoredStateSchema = z.object({
       grok: NextAgentPickSchema.nullable().optional(),
       cursor: NextAgentPickSchema.nullable().optional(),
       antigravity: NextAgentPickSchema.nullable().optional(),
+      muse: NextAgentPickSchema.nullable().optional(),
     })
     .default({ claude: null, codex: null, pi: null }),
   /** Where added Pi accounts' homes are kept: `dir` (null: `~/.pi-config`), and folders picked before whose accounts still move to it. */
@@ -277,7 +279,7 @@ export const StoredStateSchema = z.object({
 });
 export type StoredState = z.infer<typeof StoredStateSchema>;
 
-export const MAIN_ACCOUNT_ID: Record<Family, string> = { claude: "claude-main", codex: "codex-main", pi: "pi-main", grok: "grok-main", cursor: "cursor-main", antigravity: "antigravity-main" };
+export const MAIN_ACCOUNT_ID: Record<Family, string> = { claude: "claude-main", codex: "codex-main", pi: "pi-main", grok: "grok-main", cursor: "cursor-main", antigravity: "antigravity-main", muse: "muse-main" };
 
 export function emptyState(): StoredState {
   return StoredStateSchema.parse({});

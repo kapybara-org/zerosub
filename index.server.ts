@@ -4,6 +4,7 @@ import { ClaudeAdapter } from "./server/claude";
 import { CodexAdapter } from "./server/codex";
 import { CursorAdapter } from "./server/cursor";
 import { GrokAdapter } from "./server/grok";
+import { MuseAdapter } from "./server/muse";
 import { PiAdapter } from "./server/pi";
 import { CodexModelUnavailable } from "./server/routing";
 import { Service, describe } from "./server/service";
@@ -44,7 +45,7 @@ import {
 } from "./shared/rpc";
 
 export default function contribute(server: PluginServerContext) {
-  const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter(), pi: new PiAdapter(), grok: new GrokAdapter(), cursor: new CursorAdapter(), antigravity: new AntigravityAdapter() });
+  const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter(), pi: new PiAdapter(), grok: new GrokAdapter(), cursor: new CursorAdapter(), antigravity: new AntigravityAdapter(), muse: new MuseAdapter() });
 
   const settings = server.registerSettings(preferences);
   const applySettings = (state: PluginSettingsState<typeof preferences.schema>) => {

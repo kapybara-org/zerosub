@@ -100,7 +100,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
             ) : null}
           </View>
           <Text style={text.muted}>
-            Keep several Claude, ChatGPT, Grok and Cursor accounts signed in, and run Pi on several Anthropic API keys. Each agent uses one;{" "}
+            Keep several Claude, ChatGPT, Grok, Cursor and Muse accounts signed in, and run Pi on several Anthropic API keys. Each agent uses one;{" "}
             {state?.autoSwitch
               ? state.autoContinue
                 ? "when a Claude or ChatGPT account hits its limit, agents move to another and keep going."
@@ -247,7 +247,7 @@ function HostScope({ theme, label }: { theme: Theme; label: string }) {
   );
 }
 
-const SECTION_TITLE: Record<Family, string> = { claude: "Claude", codex: "ChatGPT (Codex)", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity" };
+const SECTION_TITLE: Record<Family, string> = { claude: "Claude", codex: "ChatGPT (Codex)", pi: "Pi", grok: "Grok", cursor: "Cursor", antigravity: "Antigravity", muse: "Muse Code" };
 
 function FamilySection({
   scroll,

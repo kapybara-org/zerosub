@@ -7,7 +7,7 @@ import { BEDROCK_FILE, bedrockSettings, isBedrockHome, readBedrockAccount } from
 import { Mutex, readJson } from "./json-file";
 import { NO_PROXY_KEYS, PROXY_KEYS, REQUIRED_NO_PROXY, bypassesProxy, maskProxy, noProxyFromEnv, proxyFromEnv, withClaudeNoProxy, withRequiredNoProxy, withoutClaudeDomains, withoutDomains } from "./proxy";
 import { providerEnv } from "./provider-env";
-import { homesDir, isOwnHome, isOwnMainHome, mainClaudeDir, mainClaudeGlobalConfig, mainClaudeStorageDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainPiDir, mainsDir } from "./paths";
+import { homesDir, isOwnHome, isOwnMainHome, mainClaudeDir, mainClaudeGlobalConfig, mainClaudeStorageDir, mainCodexHome, mainConfigHome, mainCursorConfigDir, mainGrokHome, mainMuseConfigDir, mainPiDir, mainsDir } from "./paths";
 
 /**
  * A managed account home is a real directory holding that account's own credentials and account
@@ -1477,6 +1477,30 @@ export async function prepareCursorHome(home: string, force = false): Promise<vo
   const settings = join(home, "cursor");
   await syncOverlay(settings, { main: mainCursorConfigDir(), shareDirs: ["acp-sessions", "chats"], isPrivate: (name) => CURSOR_PRIVATE.has(name) || isTemporary(name) });
   await seedCursorSettings(settings);
+  lastSync.set(home, Date.now());
+}
+
+// --------------------------------------------------------------------------- Muse
+
+/**
+ * Per-account entries in Muse Code's config folder: the login (`auth.json`, which also names who is
+ * signed in) and the lock `muse` takes while it writes it. Everything else there (`settings.json`,
+ * `trust.json` and their locks) is the user's, shared by every account.
+ */
+const MUSE_PRIVATE = new Set(["auth.json", ".auth.json.lock"]);
+
+/**
+ * Creates or refreshes an added Muse account's home, which is its agents' `XDG_CONFIG_HOME`. As for
+ * Cursor (see `prepareCursorHome`), their tools get that variable too, so it mirrors the daemon's own
+ * (`mainConfigHome`): every entry links back except `muse/`, where `muse` keeps its login. `muse/` in
+ * turn mirrors Muse's config folder (`mainMuseConfigDir`), keeping only `MUSE_PRIVATE` per account.
+ * Sessions, memory and caches are in `$XDG_DATA_HOME/muse`, which stays shared.
+ */
+export async function prepareMuseHome(home: string, force = false): Promise<void> {
+  const last = lastSync.get(home);
+  if (!force && last && Date.now() - last < SYNC_TTL_MS) return;
+  await syncOverlay(home, { main: mainConfigHome(), shareDirs: [], isPrivate: (name) => name === "muse" || isTemporary(name) });
+  await syncOverlay(join(home, "muse"), { main: mainMuseConfigDir(), shareDirs: [], isPrivate: (name) => MUSE_PRIVATE.has(name) || isTemporary(name) });
   lastSync.set(home, Date.now());
 }
 

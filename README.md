@@ -1,6 +1,6 @@
 # ZeroSub
 
-Use several Claude, ChatGPT (Codex), Grok and Cursor subscriptions side by side in [Paseo](https://paseo.sh), without logging in and out of the CLI, and run Paseo's Pi agents on several Anthropic API keys, each with its own proxy.
+Use several Claude, ChatGPT (Codex), Grok, Cursor and Muse subscriptions side by side in [Paseo](https://paseo.sh), without logging in and out of the CLI, and run Paseo's Pi agents on several Anthropic API keys, each with its own proxy.
 
 ![ZeroSub accounts dashboard showing Claude and ChatGPT (Codex) accounts, usage bars, and Automatic switching toggles](https://raw.githubusercontent.com/kapybara-org/zerosub/main/images/dashboard.png)
 
@@ -388,6 +388,24 @@ How it works:
 - ZeroSub reads who is signed in (email, user and team) from `cursor-agent status --format json`, run with the account's home; it never reads the login file.
 
 Built against cursor-agent 2026.11.13 and Paseo 0.15.4 on Linux. Sign-in up to the printed link, signed-out status and the folder layout were checked against the real CLI, and a separate daemon verified signing in to completion (from a phone) and two accounts running at once. Resuming a conversation on a second account and reaching a plan limit haven't been verified yet.
+
+## Muse accounts
+
+Muse is optional too, and Linux only for now. Nothing about it shows until Paseo's built-in Muse Code provider (`muse`) is enabled and `muse` 1.3 or later runs where the daemon runs, or until you've added a Muse account. Its first card is `muse`'s own login (`~/.config/muse/auth.json`), and agents on it run as Paseo would run them.
+
+- **Add account** under Muse runs `muse login` for a new account. Open the device page ZeroSub shows on any device, check that it shows the same code, and approve it. Use a private window: the page approves whichever Meta account the browser is signed in to.
+- **Each conversation stays on its account**, as Cursor and Grok conversations do: pick an account for a new Muse agent from its account button, with `/account` or the next-new-agent pick, or make it the default. To use another account for a conversation, start a new agent. Changing the default doesn't move existing conversations.
+- **Usage** comes from `muse usage --json`, run with the account's folder: Muse's 5-hour block and its week. New agents skip an account whose usage is full, and a turn that stops at Muse's usage limit marks the account limited, so new agents go elsewhere; the agent itself stays where it is.
+- An account that still has Muse conversations on it can't be removed until you archive them.
+
+How it works:
+
+- `muse` keeps its login in `muse/auth.json` under `XDG_CONFIG_HOME` (`~/.config`). Each added account has a home in `$PASEO_HOME/zerosub/homes/muse-<id>` that its agents get as that variable. As for Cursor, the agent's tools get it too, so the home mirrors your real `$XDG_CONFIG_HOME` (or `~/.config`): every entry is linked into it. Only `muse/` is the account's, and in it only `auth.json` (and its lock): `settings.json` and `trust.json` link back to yours.
+- Muse's sessions, memory and caches are in `$XDG_DATA_HOME/muse` (`~/.local/share/muse`), which no account moves, so every account's sessions are in the same place.
+- A Paseo provider entry that brings its own `META_API_KEY` or `XDG_CONFIG_HOME` in its `env` is left exactly as configured. A `META_API_KEY` in the daemon's environment is blanked for added accounts, and ZeroSub warns that your CLI login uses it.
+- ZeroSub reads who is signed in from the display fields of the home's `auth.json` (`user_email`), never its keys, and whether the login works from `muse usage`.
+
+Built against Muse Code 1.5.1 and Paseo 0.22.2 on Linux. The account folder layout (login kept apart, settings read through the links) was checked against the real CLI, and a second real account was signed in from the Accounts screen next to the CLI login, each reading its own usage. Resuming a conversation on another account, and the exact wording of a usage-limit turn as Paseo reports it, haven't been verified, which is why conversations stay on their account.
 
 ## Several hosts
 

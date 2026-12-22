@@ -260,6 +260,7 @@ describe("accountTitle", () => {
       grok: "Grok account",
       cursor: "Cursor account",
       antigravity: "Antigravity account",
+      muse: "Muse account",
     });
   });
 });
