@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType }
 import { View } from "react-native";
 import { accountPeak, accountTitle, formatCredits, formatPercent, isDisabled, paceVerdict, pillText, selectionNote } from "../shared/format";
 import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY, HAND_OFF, type AccountView, type StateView } from "../shared/model";
+import { routeOf } from "./agent-routes";
 import { AccountPillButton } from "./account-pill-button";
 import { watchControl } from "./control-visibility";
 import { accountName, agentMenu, pillLabel, pillTitle, usageLine } from "./pills";
@@ -121,7 +122,7 @@ export function accountChoices(state: StateView, provider: string | null, chosen
  */
 export function agentChoices(state: StateView, agentId: string): AccountChoices | null {
   if (!state.showComposerPill) return null;
-  const route = state.agents.find((entry) => entry.agentId === agentId);
+  const route = routeOf(state, agentId);
   if (!route || route.inComposer === false) return null;
   const accounts = state.accounts.filter((account) => account.family === route.family);
   const current = accounts.find((account) => account.id === route.accountId);
@@ -164,7 +165,7 @@ export function agentFace(
   now = Date.now(),
 ): { icon: string; value: { id: string; label: string }; tooltip: string; entries: ComboboxEntry[]; choices: AccountChoices } | null {
   const choices = agentChoices(state, agentId);
-  const route = state.agents.find((entry) => entry.agentId === agentId);
+  const route = routeOf(state, agentId);
   const current = state.accounts.find((account) => account.id === choices?.value);
   if (!choices || !route || !current) return null;
   const entries = choices.options.map((option): ComboboxEntry => {
@@ -225,7 +226,7 @@ export function contributeComposerItem(client: PluginClientContext, store: ZeroS
     if (value === MANAGE) return client.openSurface("accounts");
     if (value === choices.value) return;
     const accountId = value === FOLLOW ? null : value;
-    const family = state.agents.find((entry) => entry.agentId === agentId)?.family;
+    const family = routeOf(state, agentId)?.family;
     const to = state.accounts.find((account) => (accountId ? account.id === accountId : account.family === family && account.isDefault));
     return moveAgent(store, agentId, accountId, to?.label ?? "the default account");
   };

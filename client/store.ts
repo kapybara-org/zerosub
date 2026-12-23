@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import { moveProblem } from "../shared/format";
+import { withEveryAgent } from "./agent-routes";
 import type { StateView } from "../shared/model";
 import { getState, setAgentAccount } from "../shared/rpc";
 
@@ -137,11 +138,13 @@ export function createZeroSubStore(client: PluginClientContext): ZeroSubStore {
   function query(withUsage: boolean, accountId?: string): Promise<boolean> {
     const sequence = ++issued;
     return client
-      .rpc(getState, { refreshUsage: withUsage ? true : undefined, accountId })
+      .rpc(getState, { refreshUsage: withUsage ? true : undefined, accountId, agentsSince: snapshot.state?.agentsSince })
       .then((state) => {
         if (sequence < published) return false;
         published = sequence;
-        publish({ state, error: null, updatedAt: Date.now() });
+        // An answer can hold only the agents changed since the state it was asked with. What's shown now
+        // is that state or a newer one, so the rows go over it either way.
+        publish({ state: withEveryAgent(snapshot.state, state), error: null, updatedAt: Date.now() });
         return true;
       })
       .catch((error: unknown) => {
