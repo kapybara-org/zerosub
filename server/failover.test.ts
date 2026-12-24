@@ -3389,6 +3389,20 @@ describe("usage readings", () => {
     expect((await store.read()).accounts.find((a) => a.id === MAIN)?.modelLimits.fable?.source).toBe("reading");
   });
 
+  it("clears a spend limit reached past a full week once the week has room", async () => {
+    const notice = "You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets Dec 26, 8am (UTC)";
+    const { service, store, limitTurn } = await setUp(
+      state(),
+      () => detectClaudeLimit({ outcome: { kind: "completed" }, timeline: [{ type: "assistant_message", text: notice }] } as never)!,
+      { usage: fableFull },
+    );
+    await limitTurn();
+    expect(await limitedUntil(store)).not.toBeNull();
+    await settle(store);
+    await service.refreshUsage(MAIN, true);
+    expect(await limitedUntil(store)).toBeNull();
+  });
+
   it("limits a model by its own full window, and lifts it once the window has room", async () => {
     let reading = fableFull;
     const { service, store, paseo } = await setUp(state(), unused, { usage: () => reading() });

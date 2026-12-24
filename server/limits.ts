@@ -118,13 +118,23 @@ function firstLine(text: string): string {
 /** The model a Claude limit notice names ("hit your Fable limit", "reached your Fable 5.2 limit"), lowercase. */
 const CLAUDE_SCOPE = new RegExp(`^You${APOSTROPHE}ve (?:hit|reached) your (Opus|Sonnet|Fable|Haiku)\\b`, "i");
 
+/**
+ * What a personal spend limit's notice ends with when it stopped a plan that had run out: "You've hit
+ * your monthly spend limit · raise it at … · your weekly limit resets Dec 26, 8am (UTC)".
+ * Extra usage only pays for work past a full window, so the account is out for as long as that window
+ * is, which usage readings do show. A budget would keep it out until the reset the notice names, even
+ * after the window empties sooner (an upgrade, a banked reset).
+ */
+const PLAN_WINDOW_FULL = /·\s*your (?:5-hour|session|weekly) limit resets\b/i;
+
 export function detectClaudeLimit(event: TurnEvent, now: Date = new Date()): LimitHit | null {
   for (const text of notices(event, true)) {
     const line = firstLine(text);
     const match = CLAUDE_LIMITS.find(({ pattern }) => pattern.test(line));
     if (match) {
       const scope = match.kind === "window" ? (line.match(CLAUDE_SCOPE)?.[1]?.toLowerCase() ?? null) : null;
-      return { message: line, kind: match.kind, resetsAt: parseClaudeReset(line, now), scope };
+      const kind = PLAN_WINDOW_FULL.test(line) ? "window" : match.kind;
+      return { message: line, kind, resetsAt: parseClaudeReset(line, now), scope };
     }
   }
   return null;
