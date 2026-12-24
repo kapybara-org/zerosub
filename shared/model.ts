@@ -538,6 +538,10 @@ export const AgentRouteSchema = z.object({
    * hasn't opened a session since, and for one that couldn't be given it: the account button stands in.
    */
   inComposer: z.boolean().optional(),
+  /** Where the agent's account button goes. Absent from servers before it was sent, and for an agent without a workspace. */
+  workspaceId: z.string().optional(),
+  /** The agent's Paseo provider, where that isn't named as `family` is. */
+  provider: z.string().optional(),
 });
 export type AgentRoute = z.infer<typeof AgentRouteSchema>;
 
@@ -608,6 +612,10 @@ export const StateViewSchema = z.object({
   version: z.literal(1).default(1),
   accounts: z.array(AccountViewSchema),
   agents: z.array(AgentRouteSchema),
+  /** Names this list of agents. Sent back as `agentsSince`, the next answer has only what changed since. */
+  agentsSince: z.string().optional(),
+  /** Only when `agents` has just the rows changed since the list asked about: the agents no longer in it. */
+  agentsGone: z.array(z.string()).optional(),
   logins: z.array(LoginViewSchema),
   /** Paseo provider IDs (including custom profiles) that route through each family. */
   providers: z.record(z.string(), FamilySchema),

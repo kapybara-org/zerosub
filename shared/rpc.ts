@@ -9,6 +9,8 @@ export const getState = defineRpc({
     refreshUsage: z.boolean().optional(),
     /** With `refreshUsage`, only this account's usage is read. */
     accountId: z.string().optional(),
+    /** The `agentsSince` of the last answer: `agents` then has only the rows changed since. */
+    agentsSince: z.string().max(100).optional(),
   }),
   output: StateViewSchema,
 });

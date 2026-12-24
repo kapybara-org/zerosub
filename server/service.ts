@@ -287,6 +287,7 @@ const HOMES_KEY = { claude: "claudeHomes", pi: "piHomes" } as const satisfies Re
 interface AgentInfo {
   id: string;
   provider: string;
+  workspaceId: string | null;
   status: string;
   archived: boolean;
   /** The conversation has started (so a Codex thread already holds account-bound reasoning). */
@@ -5035,6 +5036,8 @@ export class Service {
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
+        ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
+        ...(agent.provider === family ? {} : { provider: agent.provider }),
       });
     }
 
@@ -7751,6 +7754,7 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
   return {
     id: agent.id,
     provider: agent.provider,
+    workspaceId: agent.workspaceId ?? null,
     status: agent.status,
     archived: Boolean(agent.archivedAt),
     hasHistory: Boolean(agent.lastUserMessageAt),

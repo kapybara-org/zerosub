@@ -492,6 +492,8 @@ ZeroSub never implements OAuth itself and never copies an account's own sign-in 
 
 Call `zerosub.state` on the `zerosub` plugin to read its account and routing state. The response carries `version: 1` as defined by `StateViewSchema`. ZeroSub 1.30.0 and earlier omit `version`. Treat a missing `version` as `1`. Set `refreshUsage` to request a fresh usage reading and pass `accountId` to limit the refresh to one account. [StateViewSchema](shared/model.ts)
 
+`agents` has a row per open agent, so on a busy host it's most of the answer. To poll cheaply, send the last answer's `agentsSince` back as `agentsSince`: when the new answer has `agentsGone`, its `agents` holds only the rows changed since, and `agentsGone` the IDs of the agents that left. An answer without `agentsGone` has every row, as it does for a caller that sends no `agentsSince`. Releases without the option ignore it and send neither field.
+
 Each `accounts[]` entry exposes these stable fields.
 
 | Field | Meaning |
