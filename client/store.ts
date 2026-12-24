@@ -1,8 +1,7 @@
-import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import { useSyncExternalStore } from "react";
 import { moveProblem } from "../shared/format";
+import { withEveryAgent } from "./agent-routes";
 import type { StateView } from "../shared/model";
 import { getState, setAgentAccount } from "../shared/rpc";
 
@@ -26,10 +25,7 @@ export interface ZeroSubStore {
   readonly current: StoreSnapshot;
   start(): void;
   stop(): void;
-  rpc<InputSchema extends ZodType, OutputSchema extends ZodType>(
-    contract: PluginRpcContract<InputSchema, OutputSchema>,
-    input: ZodInput<InputSchema>,
-  ): Promise<ZodOutput<OutputSchema>>;
+  rpc: PluginClientContext["rpc"];
   subscribe(listener: () => void): () => void;
   getSnapshot(): StoreSnapshot;
   watch(intervalMs: number): () => void;
@@ -71,17 +67,14 @@ export function createZeroSubStore(client: PluginClientContext): ZeroSubStore {
   }
 
   /** Calls a daemon handler, then refreshes state so every view sees the result. */
-  async function rpc<InputSchema extends ZodType, OutputSchema extends ZodType>(
-    contract: PluginRpcContract<InputSchema, OutputSchema>,
-    input: ZodInput<InputSchema>,
-  ): Promise<ZodOutput<OutputSchema>> {
+  const rpc: PluginClientContext["rpc"] = async (contract, input) => {
     try {
       return await client.rpc(contract, input);
     } finally {
       // A poll already in flight started before this action, so ask again once it lands.
       void refresh({ fresh: true });
     }
-  }
+  };
 
   const subscribe = (listener: () => void): (() => void) => {
     listeners.add(listener);
@@ -145,11 +138,13 @@ export function createZeroSubStore(client: PluginClientContext): ZeroSubStore {
   function query(withUsage: boolean, accountId?: string): Promise<boolean> {
     const sequence = ++issued;
     return client
-      .rpc(getState, { refreshUsage: withUsage ? true : undefined, accountId })
+      .rpc(getState, { refreshUsage: withUsage ? true : undefined, accountId, agentsSince: snapshot.state?.agentsSince })
       .then((state) => {
         if (sequence < published) return false;
         published = sequence;
-        publish({ state, error: null, updatedAt: Date.now() });
+        // An answer can hold only the agents changed since the state it was asked with. What's shown now
+        // is that state or a newer one, so the rows go over it either way.
+        publish({ state: withEveryAgent(snapshot.state, state), error: null, updatedAt: Date.now() });
         return true;
       })
       .catch((error: unknown) => {

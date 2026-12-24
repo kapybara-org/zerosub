@@ -26,6 +26,13 @@ const CLAUDE_LIMITS: ReadonlyArray<{ pattern: RegExp; kind: LimitKind }> = [
   },
   { pattern: new RegExp(`^You${APOSTROPHE}re out of (?:usage credits|extra usage)${END}`, "i"), kind: "budget" },
   { pattern: /^Your org is out of usage\s*·/i, kind: "budget" },
+  // The API's own refusal, which Claude Code passes through as-is for an account signed in with a
+  // token or key once its monthly spend limit is used up. Only with the 429 it came in on, so a reply
+  // that merely quotes the sentence isn't taken for a limit.
+  {
+    pattern: new RegExp(`^Request rejected \\(429\\)\\s*·\\s*This request would exceed your account${APOSTROPHE}s monthly spend limit${END}`, "i"),
+    kind: "budget",
+  },
   { pattern: new RegExp(`^Your seat type doesn${APOSTROPHE}t include (?:usage credits|extra usage|usage)\\b`, "i"), kind: "budget" },
   { pattern: /^Your usage allocation has been disabled by your admin/i, kind: "budget" },
   { pattern: new RegExp(`^Your group${APOSTROPHE}s usage limit is set to \\$0`, "i"), kind: "budget" },
@@ -84,7 +91,7 @@ export function turnRows(entries: ReadonlyArray<{ item: AgentTimelineItem; turnI
  * failed before it started has only its failure: Paseo never recorded its message, so the timeline
  * still ends with the previous turn.
  */
-function notices(event: TurnEvent, includeFinalReplies: boolean): string[] {
+function notices(event: TurnEvent, includeFinalReplies: boolean, max = MAX_NOTICE): string[] {
   const found: string[] = [];
   if (event.outcome.kind === "failed") found.push(event.outcome.error.message);
   const timeline = event.turnId === null ? [] : event.timeline;
@@ -101,7 +108,7 @@ function notices(event: TurnEvent, includeFinalReplies: boolean): string[] {
       replies += 1;
     }
   }
-  return found.map(clean).filter((text) => text.length > 0 && text.length <= MAX_NOTICE);
+  return found.map(clean).filter((text) => text.length > 0 && text.length <= max);
 }
 
 function firstLine(text: string): string {
@@ -111,13 +118,23 @@ function firstLine(text: string): string {
 /** The model a Claude limit notice names ("hit your Fable limit", "reached your Fable 5.2 limit"), lowercase. */
 const CLAUDE_SCOPE = new RegExp(`^You${APOSTROPHE}ve (?:hit|reached) your (Opus|Sonnet|Fable|Haiku)\\b`, "i");
 
+/**
+ * What a personal spend limit's notice ends with when it stopped a plan that had run out: "You've hit
+ * your monthly spend limit · raise it at … · your weekly limit resets Dec 26, 8am (UTC)".
+ * Extra usage only pays for work past a full window, so the account is out for as long as that window
+ * is, which usage readings do show. A budget would keep it out until the reset the notice names, even
+ * after the window empties sooner (an upgrade, a banked reset).
+ */
+const PLAN_WINDOW_FULL = /·\s*your (?:5-hour|session|weekly) limit resets\b/i;
+
 export function detectClaudeLimit(event: TurnEvent, now: Date = new Date()): LimitHit | null {
   for (const text of notices(event, true)) {
     const line = firstLine(text);
     const match = CLAUDE_LIMITS.find(({ pattern }) => pattern.test(line));
     if (match) {
       const scope = match.kind === "window" ? (line.match(CLAUDE_SCOPE)?.[1]?.toLowerCase() ?? null) : null;
-      return { message: line, kind: match.kind, resetsAt: parseClaudeReset(line, now), scope };
+      const kind = PLAN_WINDOW_FULL.test(line) ? "window" : match.kind;
+      return { message: line, kind, resetsAt: parseClaudeReset(line, now), scope };
     }
   }
   return null;
@@ -129,6 +146,23 @@ export function detectCodexLimit(event: TurnEvent, now: Date = new Date()): Limi
     if (match) return { message: firstLine(text), kind: match.kind, resetsAt: parseCodexReset(text, now) };
   }
   return null;
+}
+
+export function detectAntigravityLimit(event: TurnEvent, now = new Date()): LimitHit | null {
+  // ACP can surface this exact provider notice as the final reply.
+  const individual = /^(?:⚠️?\s*)?(?:(?:RESOURCE_EXHAUSTED \(code 429\)|error):\s*)?Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in ((?:\d+[hms])+)[.!]?$/i;
+  for (const text of notices(event, true)) {
+    const line = firstLine(text);
+    const match = individual.exec(line);
+    if (!match) continue;
+    const seconds = [...match[1]!.matchAll(/(\d+)([hms])/gi)].reduce(
+      (sum, [, count, unit]) => sum + Number(count) * (unit?.toLowerCase() === "h" ? 3600 : unit?.toLowerCase() === "m" ? 60 : 1), 0,
+    );
+    const reset = new Date(now.getTime() + seconds * 1000);
+    return { message: line, kind: "window", resetsAt: seconds > 0 && Number.isFinite(reset.getTime()) ? reset.toISOString() : null };
+  }
+  const message = notices(event, false).find((text) => /(?:^|:\s*)The quota has been exceeded\.?$/i.test(firstLine(text)));
+  return message ? { message: firstLine(message), kind: "window", resetsAt: null } : null;
 }
 
 /** A turn that failed because the account's login is no longer valid. */
@@ -202,6 +236,27 @@ export function detectAzureLimit(event: TurnEvent, now: Date = new Date()): Limi
 export function detectAzureSignOut(event: TurnEvent): string | null {
   if (event.outcome.kind !== "failed") return null;
   for (const text of notices(event, false)) if (AZURE_REFUSED.test(text) && !AZURE_RATE_LIMIT.test(text)) return firstLine(text);
+  return null;
+}
+
+// --------------------------------------------------------------------------- OpenAI API key (an added ChatGPT account)
+
+/**
+ * OpenAI refusing the key, in its own words ("Incorrect API key provided: sk-…") or code
+ * (`invalid_api_key`). Nothing broader: unlike an Azure key, this one isn't asked about again before
+ * the account is taken for signed out (see `confirmSignedOut`), and a bare 401 can be an MCP server's.
+ */
+const OPENAI_KEY_REFUSED = /invalid_api_key|incorrect api key provided/i;
+/** Codex quotes the refused key (masked, at its full length) before the URL and request ID: longer than `MAX_NOTICE`. */
+const OPENAI_KEY_NOTICE_MAX = 2_000;
+
+/**
+ * A failed turn on an added OpenAI API-key account whose key OpenAI refused. Its quota and rate
+ * limits read as an Azure account's (see `detectAzureLimit`): Codex words them the same.
+ */
+export function detectOpenAiKeyRefusal(event: TurnEvent): string | null {
+  if (event.outcome.kind !== "failed") return null;
+  for (const text of notices(event, false, OPENAI_KEY_NOTICE_MAX)) if (OPENAI_KEY_REFUSED.test(text)) return firstLine(text);
   return null;
 }
 

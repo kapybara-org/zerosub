@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { Credits, LoginMethod, ResetOffer, Usage, UsageWindow } from "../shared/model";
+import { join } from "node:path";
+import { CODEX_API_KEY_PLAN, type ApiSummary, type Credits, type LoginMethod, type ResetOffer, type Usage, type UsageWindow } from "../shared/model";
 import {
   ProgressEmitter,
   spawnEnv,
@@ -12,7 +13,8 @@ import {
 } from "./adapter";
 import { providerCommand } from "./binaries";
 import { AZURE_KEY_ENV, azureIdentity, isAzureHome, readAzureAccount, syncAzureConfig } from "./azure";
-import { codexSqliteHome, prepareCodexHome } from "./homes";
+import { codexSqliteHome, KEY_HINT_MIN_LENGTH, prepareCodexHome, type ApiConfig } from "./homes";
+import { readJson } from "./json-file";
 import { detectCodexLimit, detectCodexSignOut } from "./limits";
 import { run } from "./process";
 
@@ -24,6 +26,8 @@ type Json = Record<string, unknown>;
 const MAX_FRAME_BYTES = 1024 * 1024;
 /** Its steps time out one by one, so without this a stuck read could keep its callers waiting ~150 s. */
 const READ_DEADLINE_MS = 60_000;
+const MODEL_CATALOG_TIMEOUT_MS = 3_000;
+const MODEL_CATALOG_TTL_MS = 60_000;
 
 /** Newline-delimited JSON-RPC with `codex app-server` (no `jsonrpc` field on the wire). */
 class AppServer {
@@ -71,7 +75,7 @@ class AppServer {
     try {
       await server.request(
         "initialize",
-        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.35.0" }, capabilities: { experimentalApi: false } },
+        { clientInfo: { name: CLIENT_NAME, title: "Paseo ZeroSub", version: "1.44.2" }, capabilities: { experimentalApi: false } },
         60_000,
       );
       server.send({ method: "initialized" });
@@ -203,6 +207,41 @@ export class CodexAdapter implements FamilyAdapter {
   readonly usageSpacingMs = 20_000;
   private readonly snapshots = new Map<string, { at: number; pending: boolean; value: Promise<Snapshot> }>();
 
+  private readonly modelCatalogs = new Map<string | null, {
+    expiresAt: number;
+    models: Promise<ReadonlySet<string> | null>;
+  }>();
+
+  models(home: string | null): Promise<ReadonlySet<string> | null> {
+    const cached = this.modelCatalogs.get(home);
+    if (cached && cached.expiresAt > Date.now()) return cached.models;
+
+    const models = this.readModels(home).catch(() => null);
+    this.modelCatalogs.set(home, { expiresAt: Date.now() + MODEL_CATALOG_TTL_MS, models });
+    return models;
+  }
+
+  private async readModels(home: string | null): Promise<ReadonlySet<string> | null> {
+    const signal = AbortSignal.timeout(MODEL_CATALOG_TIMEOUT_MS);
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"), signal);
+    try {
+      const models = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const result = await server.request("model/list", { cursor, includeHidden: true }) as Json;
+        if (!Array.isArray(result?.data)) return null;
+        for (const model of result.data) {
+          if (typeof model?.id !== "string" || !model.id) return null;
+          models.add(model.id);
+        }
+        cursor = typeof result.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
+      } while (cursor);
+      return models.size > 0 ? models : null;
+    } finally {
+      server.close();
+    }
+  }
+
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return { CODEX_HOME: null, CODEX_SQLITE_HOME: null };
     if (isAzureHome(home)) return this.azureEnv(home);
@@ -299,7 +338,7 @@ export class CodexAdapter implements FamilyAdapter {
       if (!details || details.type !== "chatgpt") {
         const signedIn = Boolean(details);
         return {
-          identity: { signedIn, email: null, plan: signedIn ? "API key" : null, organization: null, identity: null },
+          identity: { signedIn, email: null, plan: signedIn ? CODEX_API_KEY_PLAN : null, organization: null, identity: null },
           usage: {
             fetchedAt,
             windows: [],
@@ -354,19 +393,63 @@ export class CodexAdapter implements FamilyAdapter {
   async login(home: string | null, method: LoginMethod): Promise<LoginHandle> {
     if (isAzureHome(home)) throw new Error("Azure OpenAI accounts use an API key: change it from the account's card.");
     this.snapshots.delete(home ?? "");
+    this.modelCatalogs.delete(home);
     const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
-    return new CodexLogin(server, method, () => this.snapshots.delete(home ?? ""));
+    return new CodexLogin(server, method, () => {
+      this.snapshots.delete(home ?? "");
+      this.modelCatalogs.delete(home);
+    });
   }
 
   async logout(home: string): Promise<void> {
     // Nothing is signed in: deleting the home (and its azure.json) is all removing it takes.
     if (isAzureHome(home)) return;
     this.snapshots.delete(home);
+    this.modelCatalogs.delete(home);
     const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
     try {
       await server.request("account/logout");
     } finally {
       server.close();
+    }
+  }
+
+  /** An OpenAI API-key account's key, reduced to a hint; null for a ChatGPT sign-in, an Azure account or the CLI login. */
+  async api(home: string | null): Promise<ApiSummary | null> {
+    if (!home || isAzureHome(home)) return null;
+    const auth = (await readJson(join(home, "auth.json")).catch(() => undefined)) as { auth_mode?: unknown; OPENAI_API_KEY?: unknown; tokens?: unknown } | null | undefined;
+    // A ChatGPT sign-in can keep a key too, one its login exchanged its tokens for: only Codex's
+    // API-key login counts. Codex before `auth_mode` took a key with tokens beside it for a ChatGPT sign-in.
+    if (!auth || (auth.auth_mode == null ? auth.tokens != null : auth.auth_mode !== "apikey")) return null;
+    const key = typeof auth.OPENAI_API_KEY === "string" ? auth.OPENAI_API_KEY.trim() : "";
+    if (!key) return null;
+    return { keyHint: key.length >= KEY_HINT_MIN_LENGTH ? key.slice(-4) : "", baseUrl: null };
+  }
+
+  /**
+   * Signs an added account's home in with an OpenAI API key through Codex's own login
+   * (`account/login/start`, type `apiKey`), which writes its `auth.json`. The key always goes to
+   * OpenAI's API: another endpoint is an Azure OpenAI account. `key: null` keeps the current one.
+   */
+  async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
+    if (!home) throw new Error("Your Codex CLI login's key isn't set here.");
+    if (isAzureHome(home)) throw new Error("Azure OpenAI accounts use an API key: change it from the account's card.");
+    if (config.baseUrl !== null) throw new Error("An OpenAI API key goes to OpenAI's API. For another endpoint, add an Azure OpenAI account.");
+    if (config.keyKind !== "api_key") throw new Error("OpenAI takes an API key, not an auth token.");
+    if (config.key === null) return;
+    // Linked up before Codex first starts there: a folder Codex makes in an empty home (its `skills`)
+    // would stay the home's own, and main's would never be linked in.
+    await prepareCodexHome(home, false, wanted);
+    if (wanted && !(await wanted())) throw new Error("That account no longer exists.");
+    this.snapshots.delete(home);
+    const server = await AppServer.open(spawnEnv(await this.env(home), "codex"));
+    try {
+      await server.request("account/login/start", { type: "apiKey", apiKey: config.key });
+    } catch (error) {
+      throw new Error(friendlyCodexError(error instanceof Error ? error.message : String(error)));
+    } finally {
+      server.close();
+      this.snapshots.delete(home);
     }
   }
 

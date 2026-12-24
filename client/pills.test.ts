@@ -137,6 +137,13 @@ async function harness(initial: StateView, provider = "claude", inComposer = fal
     agentChanged(id: string) {
       observer!.update({ type: "agent_update", payload: { kind: "upsert", agent: { id, workspaceId: "ws-1", provider } } });
     },
+    /** Paseo's list, `more` pages of it left to read. */
+    listed(more: boolean) {
+      observer!.snapshot({ entries: [{ agent: { id: AGENT, workspaceId: "ws-1", provider } }], pageInfo: { hasMore: more, nextCursor: more ? "next" : null } });
+    },
+    agentGone(id: string) {
+      observer!.update({ type: "agent_update", payload: { kind: "remove", agentId: id } });
+    },
     /** The menu as it reads now. */
     items(): readonly MenuEntry[] {
       const behavior = client.addComposerPill.mock.calls.at(-1)?.[0].button.behavior;
@@ -416,6 +423,14 @@ describe("account pills", () => {
     expect(pill.items().map((item) => item.id)).toContain("fork-other");
   });
 
+  it("offers to continue on the other provider when only the CLI login on an OpenAI API key is ready", async () => {
+    // The server never moves work onto a ChatGPT login signed in with an API key, paid API fallback or not.
+    const chatgpt = account("chatgpt", { family: "codex", isDefault: true, status: "limited" });
+    const cli = account("cli", { family: "codex", kind: "main", plan: "API key" });
+    const pill = await harness(view([chatgpt, cli, account("max")], { paidApiFallback: true }, "codex"), "codex");
+    expect(pill.items().map((item) => item.id)).toContain("fork-other");
+  });
+
   it("doesn't offer the other provider when an API account of this one may stand in", async () => {
     const work = account("work", { isDefault: true, status: "limited" });
     const bedrock = account("bedrock", { auth: "api", bedrock: {} as NonNullable<AccountView["bedrock"]> });
@@ -553,7 +568,7 @@ describe("the account button's reason row", () => {
   beforeEach(() => void vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function routed(selectionReason?: "weekly_reset"): StateView {
+  function routed(selectionReason?: "weekly_reset" | "weekly_room"): StateView {
     const state = view([account("work", { family: "codex", isDefault: true }), account("home", { family: "codex" })], {}, "codex");
     return { ...state, agents: state.agents.map((route) => ({ ...route, pinned: true, movable: false, selectionReason })) };
   }
@@ -562,6 +577,13 @@ describe("the account button's reason row", () => {
     const pill = await harness(routed("weekly_reset"), "codex");
     expect(pill.items()).toContainEqual(
       expect.objectContaining({ id: "selection-reason", title: "Started here: weekly reset was near", disabled: true }),
+    );
+  });
+
+  it("says when an agent started on its account because its week would reset unused", async () => {
+    const pill = await harness(routed("weekly_room"), "codex");
+    expect(pill.items()).toContainEqual(
+      expect.objectContaining({ id: "selection-reason", title: "Started here: week would reset unused", disabled: true }),
     );
   });
 
@@ -654,6 +676,64 @@ describe("the OpenCode entry", () => {
   it("still hides the pill from a single ready Codex account", async () => {
     const pill = await harness(view([account("solo", { family: "codex", isDefault: true })], openCode, "codex"), "codex");
     expect(pill.client.addComposerPill).not.toHaveBeenCalled();
+    pill.stop();
+  });
+});
+
+describe("the account buttons of a host with many agents", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const accounts = [account("work", { isDefault: true }), account("home")];
+  const row = (agentId: string, accountId = "work") =>
+    ({ agentId, family: "claude" as const, accountId, pinned: false, pendingAccountId: null, waiting: null, movable: true, workspaceId: `ws-${agentId}` });
+  const added = (pill: Awaited<ReturnType<typeof harness>>) =>
+    (pill.client.addComposerPill.mock.calls as unknown as [{ agentId: string; workspaceId: string }][]).map(([{ agentId, workspaceId }]) => [agentId, workspaceId]);
+
+  it("come from the daemon's rows for agents past Paseo's first page, with no other page read", async () => {
+    const state = view(accounts, { agents: [row(AGENT), row("old-1"), row("old-2", "home")], agentsSince: "x.1" });
+    const pill = await harness(state);
+    pill.listed(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pill.client.paseo.agents.list).toHaveBeenCalledTimes(1);
+    expect(added(pill)).toEqual([[AGENT, "ws-1"], ["old-1", "ws-old-1"], ["old-2", "ws-old-2"]]);
+    pill.stop();
+  });
+
+  it("come from Paseo's other pages with a daemon whose rows don't say where agents are", async () => {
+    const pill = await harness(view(accounts));
+    pill.client.paseo.agents.list.mockResolvedValueOnce({
+      entries: [{ agent: { id: "old-1", workspaceId: "ws-9", provider: "claude" } }],
+      pageInfo: { hasMore: false, nextCursor: null },
+    } as never);
+    pill.listed(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pill.client.paseo.agents.list).toHaveBeenCalledTimes(2);
+    expect(added(pill)).toEqual([[AGENT, "ws-1"], ["old-1", "ws-9"]]);
+    pill.stop();
+  });
+
+  it("goes with its agent at once, though the daemon's rows still have it, and comes back with it", async () => {
+    const state = view(accounts, { agents: [row(AGENT), row("old-1")], agentsSince: "x.1" });
+    const pill = await harness(state);
+    pill.agentGone("old-1");
+    expect(pill.registration.remove).toHaveBeenCalledTimes(1);
+    pill.publish({ ...state });
+    expect(added(pill)).toHaveLength(2);
+    pill.agentChanged("old-1");
+    expect(added(pill)).toHaveLength(3);
+    pill.stop();
+  });
+
+  it("look up only the agent that changed, and don't read the state again for one it has", async () => {
+    const agents = Array.from({ length: 1_000 }, (_, n) => row(`old-${n}`));
+    const state = view(accounts, { agents, agentsSince: "x.1" });
+    let looks = 0;
+    const pill = await harness({ ...state, get showComposerPill() { looks += 1; return true; } });
+    looks = 0;
+    for (let n = 0; n < 50; n += 1) pill.agentChanged("old-7");
+    expect(looks).toBe(50);
+    expect(pill.store.refresh).not.toHaveBeenCalled();
     pill.stop();
   });
 });

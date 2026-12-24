@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { inOrder } from "../shared/account-order";
 import type { AccountView } from "../shared/model";
-import { cardActions, claudeCardDetails, offersSignOut, removeText, splitCardActions } from "./card-actions";
+import { cardActions, claudeCardDetails, offersSignOut, removeText } from "./card-actions";
 
 type CardAccount = Parameters<typeof cardActions>[0];
 
@@ -173,19 +174,28 @@ describe("a card's details and Remove dialog with Grok and Cursor", () => {
   });
 });
 
-describe("a wide card's buttons beside the name", () => {
-  it("are the most used three, in the card's order, with the rest under \"…\"", () => {
-    const all = ["clear", "next", "default", "toggle", "usage", "proxy", "rename", "remove"] as const;
-    expect(splitCardActions(all)).toEqual({
-      inline: ["clear", "default", "usage"],
-      more: ["next", "toggle", "proxy", "rename", "remove"],
-    });
-    // Without the most used ones, the first others take their place.
-    expect(splitCardActions(["toggle", "api", "proxy", "rename", "remove"])).toEqual({ inline: ["toggle", "api", "proxy"], more: ["rename", "remove"] });
+describe("inOrder", () => {
+  it("keeps numbered cards in position regardless of limits, sign-in or disabled state", () => {
+    const accounts = [
+      { ...claude, label: "Disabled", disabled: true, priority: 2 },
+      { ...claude, label: "Personal", priority: 4 },
+      { ...claude, label: "Signed out", status: "signed_out", priority: 5 },
+      { ...claude, label: "Team", priority: 3 },
+      { ...claude, label: "Backup" },
+      { ...claude, label: "Limited", status: "limited", priority: 1 },
+    ] as const;
+    expect(inOrder(accounts).map((a) => a.label)).toEqual(["Limited", "Disabled", "Team", "Personal", "Signed out", "Backup"]);
+    expect(accounts[0].label).toBe("Disabled");
   });
 
-  it("are all of them when one more than three would take the place of \"…\"", () => {
-    expect(splitCardActions(["next", "default", "rename", "remove"])).toEqual({ inline: ["next", "default", "rename", "remove"], more: [] });
-    expect(splitCardActions(["rename"])).toEqual({ inline: ["rename"], more: [] });
+  it("sorts ties and unnumbered cards by name, keeping identical names stable", () => {
+    const accounts = [
+      { ...claude, label: "Z" },
+      { ...claude, label: "Team 10", priority: 2 },
+      { ...claude, label: "A" },
+      { ...claude, label: "team 2", priority: 2 },
+      { ...claude, label: "A" },
+    ] as const;
+    expect(inOrder(accounts).map((a) => accounts.indexOf(a))).toEqual([3, 1, 2, 4, 0]);
   });
 });

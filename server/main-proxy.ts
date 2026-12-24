@@ -196,6 +196,8 @@ export function writeMainProxy(proxy: string | null): Promise<void> {
     }
     if (proxy) await writeJsonAtomic(mainProxyPath(), { proxy });
     else await rm(mainProxyPath(), { force: true });
+    // The CLI login's homes in other config folders have it in their settings (see `prepareClaudeMainHome`): remake them.
+    forgetSyncs();
   });
 }
 
