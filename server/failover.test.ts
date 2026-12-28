@@ -328,6 +328,40 @@ describe("a pin that allows a limited account", () => {
     expect((await store.read()).bindings[AGENT]).toBeUndefined();
   });
 
+  describe("with automatic switching off, an account at its quota maximum", () => {
+    /** Picks main, at 81% under its 80% maximum, for the agent: "moved", or why that was refused. */
+    const pick = async (checksPrompts: boolean) => {
+      const { service, store, paseo } = await setUp(
+        {
+          accounts: [{ ...account(MAIN, "main", "main"), quotaCeilings: { five_hour: 80 } }, account(HELLO, "hello", "managed")] as never,
+          defaults: { claude: HELLO, codex: null, pi: null },
+          sessions: { [AGENT]: { accountId: HELLO, family: "claude", openedAt: new Date().toISOString() } },
+        },
+        budget,
+        {
+          usage: () => ({
+            fetchedAt: new Date().toISOString(),
+            windows: [{ id: "five_hour", label: "5-hour", usedPercent: 81, resetsAt: inFuture() }],
+            error: null, cached: false, resets: null,
+          }),
+        },
+      );
+      service.setPreferences(preferences.schema.parse({ autoSwitch: false }));
+      if (checksPrompts) service.checksPrompts();
+      await service.refreshUsage(MAIN, true);
+      const outcome = await service.setAgentAccount(paseo as never, AGENT, MAIN).then(() => "moved", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      return { outcome, binding: (await store.read()).bindings[AGENT] };
+    };
+
+    it("is refused where Paseo checks prompts against it: every prompt there would be refused, a hand-off's too", async () => {
+      expect(await pick(true)).toEqual({ outcome: "main reached its quota maximum. Raise it in Accounts or pick another account.", binding: undefined });
+    });
+
+    it("is the user's to pick where Paseo doesn't", async () => {
+      expect(await pick(false)).toMatchObject({ outcome: "moved", binding: { accountId: MAIN, source: "user" } });
+    });
+  });
+
   it("leaves an agent pinned past its limit to move once its account reaches a quota maximum", async () => {
     const { service, store, notes, limitTurn } = await setUp(
       {
@@ -4806,6 +4840,31 @@ describe("aligning agents with their accounts", () => {
       await expect(service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo: fakePaseo().paseo } as never)).resolves.toBeUndefined();
       expect(errors).toHaveBeenCalledWith(`[ZeroSub] could not check ${AGENT}'s prompt against its account's quota maximums; sending it`, expect.any(String));
     } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("lets a prompt through when checking it takes too long, before Paseo would refuse it for that", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const store = new StateStore(join(root, "state.json"));
+      await store.update((draft) => {
+        draft.accounts = [{ ...account(MAIN, "main", "main"), quotaCeilings: { five_hour: 80 } }] as never;
+      });
+      // Paseo's provider config, which says whose agent it is, doesn't answer.
+      const service = new Service(
+        { claude: claudeAdapter(hit), codex: claudeAdapter(hit), pi: absentPi() },
+        store,
+        { resolve: () => new Promise<never>(() => undefined) } as unknown as FamilyResolver,
+      );
+      services.push(service);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const check = service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo: fakePaseo().paseo } as never);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(check).resolves.toBeUndefined();
+      expect(errors).toHaveBeenCalledWith(`[ZeroSub] could not check ${AGENT}'s prompt against its account's quota maximums; sending it`, "that took too long");
+    } finally {
+      vi.useRealTimers();
       errors.mockRestore();
     }
   });
