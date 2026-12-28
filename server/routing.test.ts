@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, chooseCodexAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, refusedByProvider, scopeCoversModel, weeklyRoomScore, withBankedReset } from "./routing";
+import { canStandIn, chooseAccount, chooseCodexAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, weeklyRoomScore, withBankedReset } from "./routing";
 import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -1326,49 +1326,6 @@ describe("limits of one model's own window", () => {
     // Same headroom: the default (main) wins for an unaffected model too, so exclude it to see work is still usable.
     expect(mostAvailable(state, "claude", () => null, NOW, new Set(["claude-main"]), false, undefined, "claude-opus-4-1")?.id).toBe("claude-work");
     expect(mostAvailable(state, "claude", () => null, NOW, new Set(["claude-main"]), false, undefined, "claude-fable-5-2")).toBeUndefined();
-  });
-});
-
-describe("a provider refusing prompts by itself, which a quota maximum steps aside for", () => {
-  const until = "2026-09-23T15:00:00Z";
-  const turnLimit = { limitedUntil: until, limitKind: "window" as const, limitedAt: "2026-09-23T11:00:00Z", limitSource: "turn" as const };
-  const full = (windows: Usage["windows"], values: Partial<Usage> = {}): Usage => ({ ...usage(0), windows, ...values });
-  const fiveHour = { id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: until };
-  const fable = { id: "weekly_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: until };
-
-  it("needs a limit a turn ran into, still standing, and a reading that still shows its window full", () => {
-    const limited = account({ id: "work", ...turnLimit });
-    expect(refusedByProvider(limited, full([fiveHour]), NOW, null)).toBe(true);
-    // Saved by a version that didn't say where a limit came from: a turn's, as routing reads it.
-    expect(refusedByProvider(account({ id: "work", ...turnLimit, limitSource: undefined }), full([fiveHour]), NOW, null)).toBe(true);
-    expect(refusedByProvider(account({ id: "work", ...turnLimit, limitSource: "reading" }), full([fiveHour]), NOW, null)).toBe(false);
-    expect(refusedByProvider(account({ id: "work" }), full([fiveHour]), NOW, null)).toBe(false);
-    expect(refusedByProvider(limited, full([fiveHour]), Date.parse(until), null)).toBe(false);
-    expect(refusedByProvider(limited, full([{ ...fiveHour, usedPercent: 99 }]), NOW, null)).toBe(false);
-    expect(refusedByProvider(limited, full([{ ...fiveHour, resetsAt: "2026-09-23T11:30:00Z" }]), NOW, null)).toBe(false);
-    expect(refusedByProvider(limited, undefined, NOW, null)).toBe(false);
-  });
-
-  it("counts a model's own window only for that model", () => {
-    const work = account({ id: "work", modelLimits: { fable: { until, at: "2026-09-23T11:00:00Z", source: "turn" } } });
-    expect(refusedByProvider(work, full([fable]), NOW, "claude-fable-5-2")).toBe(true);
-    expect(refusedByProvider(work, full([fable]), NOW, "claude-opus-4-1")).toBe(false);
-    expect(refusedByProvider(work, full([fable]), NOW, null)).toBe(false);
-    expect(refusedByProvider(account({ id: "work", modelLimits: { fable: { until, at: "2026-09-23T11:00:00Z", source: "reading" } } }), full([fable]), NOW, "claude-fable-5-2")).toBe(false);
-    // The whole account at its limit refuses every model; a full model window, only its own.
-    expect(refusedByProvider(account({ id: "work", ...turnLimit }), full([fable]), NOW, "claude-fable-5-2")).toBe(true);
-    expect(refusedByProvider(account({ id: "work", ...turnLimit }), full([fable]), NOW, "claude-opus-4-1")).toBe(false);
-  });
-
-  it("doesn't while ChatGPT credits or Claude extra usage would pay for work past the window", () => {
-    const limited = account({ id: "work", ...turnLimit });
-    const extra = (values: Partial<NonNullable<Usage["extraUsage"]>>) => full([fiveHour], { extraUsage: { enabled: true, spend: 1_000, limit: 5_000, currency: "USD", ...values } });
-    expect(refusedByProvider(limited, full([fiveHour], { credits: { balance: 120, unlimited: false } }), NOW, null)).toBe(false);
-    expect(refusedByProvider(limited, extra({}), NOW, null)).toBe(false);
-    expect(refusedByProvider(limited, extra({ limit: null }), NOW, null)).toBe(false);
-    expect(refusedByProvider(limited, extra({ spend: 5_000 }), NOW, null)).toBe(true);
-    expect(refusedByProvider(limited, extra({ enabled: false }), NOW, null)).toBe(true);
-    expect(refusedByProvider(limited, full([fiveHour], { extraUsage: null }), NOW, null)).toBe(true);
   });
 });
 

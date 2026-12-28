@@ -121,17 +121,25 @@ function fakePaseo(listed: (agentId: string) => boolean) {
   let beforePrompt: ((request: { agentId: string; provider: string; model: string | null }) => Promise<void>) | undefined;
   /**
    * A prompt reaching the agent, from the app or the plugin. A Paseo with `agent.prompt.before`
-   * (getpaseo/paseo#10747) asks the hook first, and keeps a prompt it refused in the timeline all the
-   * same, as the user's message with nothing to tell it was refused, while the sender gets the hook's error.
+   * (getpaseo/paseo#10747) asks the hook first. It keeps a prompt the hook refused in the timeline all
+   * the same, as the user's message with nothing to tell it was refused, followed by the hook's error
+   * as a system error, which the sender gets too, each in the words Paseo wraps a plugin's error in.
    */
   const deliver = async (agentId: string, text: string, turnId?: string) => {
     const target = agents.get(agentId);
     const refused = beforePrompt
-      ? await beforePrompt({ agentId, provider: target?.provider ?? "claude", model: target?.model ?? null }).then(() => null, (error: unknown) => ({ error }))
+      ? await beforePrompt({ agentId, provider: target?.provider ?? "claude", model: target?.model ?? null }).then(
+          () => null,
+          (error: unknown) => ({ error: new Error(`Plugin zerosub agent.prompt.before failed: ${error instanceof Error ? error.message : String(error)}`) }),
+        )
       : null;
     if (target) target.lastUserMessageAt = new Date().toISOString();
     add(agentId, { type: "user_message", text } as AgentTimelineItem, refused ? undefined : turnId);
-    if (refused) throw refused.error;
+    if (!refused) return;
+    const failure = `[System Error] ${refused.error.message}`;
+    const last = timelines.get(agentId)?.at(-1)?.item;
+    if (!(last?.type === "assistant_message" && last.text === failure)) add(agentId, { type: "assistant_message", text: failure } as AgentTimelineItem);
+    throw refused.error;
   };
   const checkPrompts = (hook: typeof beforePrompt) => {
     beforePrompt = hook;
@@ -829,7 +837,7 @@ describe("continuing agents when a limit resets", () => {
         vi.useRealTimers();
       }
     };
-    /** The agent's turn ran into work's limit, `window` is full, and past the maximum set for it too. */
+    /** The agent's turn ran into work's limit, and `window` is full, past the maximum set for it too. */
     const stopped = async (options: SetUpOptions = {}, window: UsageWindow = { id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: inHours(2) }, notice = NOTICE) => {
       const t = await setUp({ accounts: [account(WORK, "work", "main", { quotaCeilings: { [window.id]: 80, seven_day: 90 } })], checksPrompts: true, ...options });
       t.readings.set(null, [window]);
@@ -838,14 +846,34 @@ describe("continuing agents when a limit resets", () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
       return t;
     };
-    /** Someone writes to the agent, which Claude Code answers with `notice` if it gets there: "sent", or the error Paseo answered with. */
-    const written = (t: Awaited<ReturnType<typeof setUp>>, notice = NOTICE) =>
-      t.write(AGENT, "Are you still there?", notice).then(() => "sent", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+    /** Someone writes to the agent: "sent", or the error Paseo answered with. */
+    const written = (t: Awaited<ReturnType<typeof setUp>>) =>
+      t.write(AGENT, "Are you still there?").then(() => "sent", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+    /** ZeroSub's refusal, as Paseo answers the sender with it. */
+    const refusal = (window: string, percent: number) =>
+      `Plugin zerosub agent.prompt.before failed: work is at its ZeroSub maximum for ${window} (${percent}%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.`;
+    /** A second run on `first`'s registry, Paseo's agent closed meanwhile, with `window` read once the account has reset. */
+    const restarted = async (first: Awaited<ReturnType<typeof setUp>>, window: UsageWindow) => {
+      await first.service.stop();
+      const t = await setUp({ store: first.store, checksPrompts: true });
+      t.agent(AGENT, { ...first.agents.get(AGENT)!, status: "closed" });
+      t.timelines.set(AGENT, [...first.timelines.get(AGENT)!]);
+      t.readings.set(null, [window]);
+      await t.reset(WORK);
+      return t;
+    };
 
-    it("lets a prompt to a waiting agent reach Claude, which refuses it, so the agent still carries on once the window resets", async () => {
+    it("refuses a prompt to a waiting agent at the maximum, and still carries the agent on once the window resets", async () => {
       const t = await stopped();
-      expect((await t.waits())[AGENT]).toBeDefined();
-      const answer = await written(t);
+      expect(await written(t)).toBe(refusal("5-hour", 80));
+      // Paseo keeps it as the user's message, though no turn ran.
+      expect(t.timelines.get(AGENT)!.slice(-2)).toEqual([
+        { item: { type: "user_message", text: "Are you still there?" } },
+        { item: { type: "assistant_message", text: `[System Error] ${refusal("5-hour", 80)}` } },
+      ]);
+      // It still waits, as zerosub.state says once the list of agents it reads (kept 3 seconds) has the message.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5_000 });
+      expect((await t.service.view(t.paseo as never)).agents.find((route) => route.agentId === AGENT)).toMatchObject({ continuesLater: true });
 
       t.readings.set(null, [{ id: "five_hour", label: "5-hour", usedPercent: 10, resetsAt: inHours(5) }]);
       await t.reset(WORK);
@@ -853,16 +881,54 @@ describe("continuing agents when a limit resets", () => {
       await t.resume();
       expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
       expect(await t.waits()).toEqual({});
-      // Claude refused it by itself, so it spent nothing past the maximum, and the agent's last turn still ended on the limit.
-      expect(answer).toBe("sent");
-      expect(t.timelines.get(AGENT)!.filter((row) => row.item.type === "assistant_message")).toHaveLength(2);
+    });
+
+    it("still carries the agent on after a restart, its wait keeping the prompt it refused", async () => {
+      const first = await stopped();
+      expect(await written(first)).toBe(refusal("5-hour", 80));
+      expect((await first.waits())[AGENT]).toMatchObject({ refusedAt: expect.any(String) });
+
+      const t = await restarted(first, { id: "five_hour", label: "5-hour", usedPercent: 10, resetsAt: inHours(5) });
+      expect((await t.service.view(t.paseo as never)).agents.find((route) => route.agentId === AGENT)).toMatchObject({ continuesLater: true });
+      await t.resume();
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
+      expect(await t.waits()).toEqual({});
+    });
+
+    it("keeps a prompt refused as the turn ended, before the agent's wait was saved, in that wait", async () => {
+      const first = await setUp({ accounts: [account(WORK, "work", "main", { quotaCeilings: { five_hour: 80 } })], checksPrompts: true });
+      // Read during the turn, which used the account up.
+      first.readings.set(null, [{ id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: inHours(2) }]);
+      await first.service.refreshUsage(WORK, true);
+      // Paseo sends the message queued behind the turn as it ends, while ZeroSub reads that turn.
+      const ref = first.paseo.agents.ref;
+      let queued: Promise<string> | undefined;
+      first.paseo.agents.ref = (agentId: string) => {
+        const handle = ref(agentId);
+        const refetch = handle.timeline.refetch;
+        handle.timeline.refetch = async (request) => {
+          queued ??= new Promise((resolve) => setTimeout(resolve, 5)).then(() => first.deliver(AGENT, "Then run the tests.")).then(
+            () => "sent",
+            (error: unknown) => (error instanceof Error ? error.message : String(error)),
+          );
+          await queued;
+          return refetch(request);
+        };
+        return handle;
+      };
+      await first.turn(AGENT);
+      expect(await queued).toBe(refusal("5-hour", 80));
+      expect((await first.waits())[AGENT]).toMatchObject({ refusedAt: expect.any(String) });
+
+      first.paseo.agents.ref = ref;
+      const t = await restarted(first, { id: "five_hour", label: "5-hour", usedPercent: 10, resetsAt: inHours(5) });
+      await t.resume();
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
     });
 
     it("does the same for a limit of the agent's model's own window", async () => {
-      const fable = "You've hit your Fable limit";
-      const t = await stopped({}, { id: "weekly_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: inHours(30) }, fable);
-      expect((await t.waits())[AGENT]).toMatchObject({ scope: "fable" });
-      const answer = await written(t, fable);
+      const t = await stopped({}, { id: "weekly_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: inHours(30) }, "You've hit your Fable limit");
+      expect(await written(t)).toBe(refusal("Weekly · Fable", 80));
       expect((await t.waits())[AGENT]).toMatchObject({ scope: "fable" });
 
       t.readings.set(null, [{ id: "weekly_fable", label: "Weekly · Fable", usedPercent: 0, resetsAt: inHours(200) }]);
@@ -872,15 +938,27 @@ describe("continuing agents when a limit resets", () => {
       await t.service.refreshUsage(WORK, true);
       await t.resume();
       expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
-      expect(answer).toBe("sent");
     });
 
-    it("lets a prompt to an agent stopped at the limit reach Claude, so a reset spent from its account button still carries it on", async () => {
+    it("refuses a prompt to an agent stopped at the limit, and a reset spent from its account button still carries it on", async () => {
       const t = await stopped({ prefs: {}, redeemReset: () => ({ outcome: "reset" as const, message: "Limits reset.", left: 0 }) });
-      const answer = await written(t);
+      expect(await written(t)).toBe(refusal("5-hour", 80));
       expect(await redeem(t)).toMatchObject({ outcome: "reset", continued: true });
       expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
-      expect(answer).toBe("sent");
+    });
+
+    it("still forgets a waiting agent once Paseo has a message for it newer than the one ZeroSub refused", async () => {
+      const t = await stopped();
+      expect(await written(t)).toBe(refusal("5-hour", 80));
+      // Minutes on, a message ZeroSub wasn't asked about.
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2 * 60_000 });
+      t.agents.get(AGENT)!.lastUserMessageAt = new Date().toISOString();
+      t.readings.set(null, [{ id: "five_hour", label: "5-hour", usedPercent: 10, resetsAt: inHours(5) }]);
+      await t.reset(WORK);
+      await t.service.refreshUsage(WORK, true);
+      await t.resume();
+      expect(t.sent).toEqual([]);
+      expect(await t.waits()).toEqual({});
     });
 
     it("still refuses a prompt past a maximum once the account has room for Claude to take it", async () => {
@@ -892,10 +970,7 @@ describe("continuing agents when a limit resets", () => {
       ]);
       await t.reset(WORK);
       await t.service.refreshUsage(WORK, true);
-      expect(await written(t)).toBe("work is at its ZeroSub maximum for Weekly (90%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.");
-      // Paseo keeps it as the user's message, and no turn ran.
-      expect(t.timelines.get(AGENT)!.at(-1)?.item).toMatchObject({ type: "user_message", text: "Are you still there?" });
-      expect(t.timelines.get(AGENT)!.filter((row) => row.item.type === "assistant_message")).toHaveLength(1);
+      expect(await written(t)).toBe(refusal("Weekly", 90));
       await t.resume();
       expect(t.sent).toEqual([]);
     });

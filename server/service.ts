@@ -95,7 +95,7 @@ import { claudeCliCredentialConflict } from "./claude";
 import { codexHandoffMode, encryptedResumeFailure, sameWorkspace, turnFailedText } from "./codex-same-conversation";
 import { CodexContinuations, MESSAGE_PREFIX, UnresolvableEpochError, fitInstructions, matchesTransfer, readUpdates, ready, sentDigestOf, snapshot, transferMarker, waitForCreated, waitForSource, type Agent } from "./continuations";
 import { CODEX_FAST_METADATA_KEY, HANDOFF_ACCOUNT_METADATA_KEY, canUseCodexFast, codexFastChoice, standardSpeed, syncCodexSpeed, type CodexSpeedCatalog, type CodexSpeedHandle, type CodexSpeedState } from "./codex-fast";
-import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
+import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent, continuationPrompt, isTurnPrompt, promptInstruction, updatePrompt, type Continuation } from "./handoff";
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
 import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainHome, claudeMainSignedIn, claudeMainsOnDisk, forgetSyncs, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
 import { Mutex } from "./json-file";
@@ -110,7 +110,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, refusedByProvider, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -180,6 +180,10 @@ const CLEANUP_TRIES = 3;
 const ENDED_TRIES = 3;
 /** After a reset, limit notices from turns that were already running are stale. */
 const RESET_GRACE_MS = 5 * 60_000;
+/** How long Paseo may take to keep a prompt ZeroSub refused as the user's message (see `usedSince`). */
+const REFUSED_PROMPT_MS = 60_000;
+/** The error Paseo keeps after a prompt ZeroSub refused over a quota maximum (see `checkPromptQuota`). */
+const REFUSED_OVER_MAXIMUM = /^\[System Error\][\s\S]* is at its ZeroSub maximum for /;
 const AGENT_LIST_MS = 3_000;
 /** Paseo answers an availability read by probing every provider, so the state view reuses one for this long. */
 const OPENCODE_AVAILABLE_MS = 60_000;
@@ -692,6 +696,12 @@ export class Service {
   private readonly unrouted = new Set<string>();
   /** When each agent's last turn started or ended; see `noteTurn`. */
   private readonly turnAt = new Map<string, number>();
+  /**
+   * When ZeroSub last refused a prompt to each agent over a quota maximum, until it lets one through
+   * (see `checkPromptQuota`). Paseo keeps a refused prompt as the user's message, though it never
+   * reached the agent (see `usedSince` and `withoutRefusedPrompts`).
+   */
+  private readonly promptRefusedAt = new Map<string, number>();
   /** When each agent's current or last turn started, to count a Bedrock turn's messages (see `countBedrockTurn`). */
   private readonly turnStartedAt = new Map<string, number>();
   /**
@@ -2067,7 +2077,28 @@ export class Service {
       log(`could not check ${request.agentId}'s prompt against its account's quota maximums; sending it`, error);
       return null;
     });
-    if (refusal) throw new Error(refusal);
+    if (!refusal) {
+      this.promptRefusedAt.delete(request.agentId);
+      return;
+    }
+    const at = Date.now();
+    this.promptRefusedAt.set(request.agentId, at);
+    await this.keepRefusal(request.agentId, at);
+    throw new Error(refusal);
+  }
+
+  /** A wait outlasts a restart, so it keeps a refusal since its stop too (see `usedSince`). */
+  private async keepRefusal(agentId: string, at: number): Promise<void> {
+    const since = (wait: Wait | undefined): wait is Wait => wait !== undefined && Date.parse(wait.stoppedAt) <= at;
+    try {
+      if (!since((await this.store.read()).waits[agentId])) return;
+      await this.store.update((draft) => {
+        const wait = draft.waits[agentId];
+        if (since(wait)) wait.refusedAt = new Date(at).toISOString();
+      });
+    } catch (error) {
+      log(`could not save that ${agentId} was refused a prompt while it waits for an account to have room`, error);
+    }
   }
 
   private async promptRefusal(request: { agentId: string; provider: string; model: string | null }, context: PluginHookContext): Promise<string | null> {
@@ -2080,13 +2111,7 @@ export class Service {
     const model = request.model ?? this.agentModels.get(request.agentId) ?? null;
     const usage = this.usage.get(account.id);
     if (usage && Date.parse(usage.fetchedAt) < (this.lastRedeemAt.get(account.id) ?? 0)) return null;
-    const now = Date.now();
-    // At a limit of the provider's own, the provider refuses the prompt anyway, so it spends nothing
-    // past the maximum, and its refusal is what failover, waiting for room and a reset's follow-up
-    // read. Paseo keeps a prompt refused here in the timeline as the user's message, which would read
-    // as someone writing to the agent since its limit, and hide that limit from its last turn.
-    if (refusedByProvider(account, usage, now, model)) return null;
-    const ceiling = quotaCeilingHit(account, usage, now, model);
+    const ceiling = quotaCeilingHit(account, usage, Date.now(), model);
     if (!ceiling) return null;
     return `${account.label} is at its ZeroSub maximum for ${ceiling.label} (${account.quotaCeilings[ceiling.id]}%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.`;
   }
@@ -2269,6 +2294,7 @@ export class Service {
     this.unrouted.delete(agentId);
     this.turnAt.delete(agentId);
     this.turnStartedAt.delete(agentId);
+    this.promptRefusedAt.delete(agentId);
     this.sameConversationProbe.delete(agentId);
     this.sameConversationBlocked.delete(agentId);
     this.switchGuard.forget(agentId);
@@ -3113,7 +3139,7 @@ export class Service {
   private async lastTurnHitLimit(paseo: PaseoApi, agentId: string, family: Family): Promise<boolean | null> {
     try {
       const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 40 });
-      const timeline = page.entries.map((entry) => entry.item);
+      const timeline = withoutRefusedPrompts(page.entries.map((entry) => entry.item));
       return this.adapters[family].detectLimit({ outcome: { kind: "completed" }, timeline }) !== null;
     } catch {
       return null;
@@ -3170,7 +3196,9 @@ export class Service {
     const wait: Wait = { family, accountId: account.id, stoppedAt: new Date(endedAt).toISOString(), ...(scope ? { scope } : {}) };
     try {
       await this.store.update((draft) => {
-        draft.waits[agentId] = wait;
+        // A prompt that came up as the turn ended (a queued one, say) may have been refused already.
+        const refusedAt = this.promptRefusedAt.get(agentId);
+        draft.waits[agentId] = refusedAt !== undefined && refusedAt >= endedAt ? { ...wait, refusedAt: new Date(refusedAt).toISOString() } : wait;
       });
       return true;
     } catch (error) {
@@ -3209,10 +3237,16 @@ export class Service {
   /**
    * Someone used the agent after the turn its limit stopped ended (`stoppedAt`): this run saw a turn of
    * it start or end since, or Paseo has a newer message for it, one sent while ZeroSub was off included.
+   * A prompt ZeroSub refused since then over a quota maximum doesn't count: it never reached the agent.
    */
-  private usedSince(agentId: string, info: AgentInfo, stoppedAt: number): boolean {
+  private usedSince(agentId: string, info: AgentInfo, wait: Wait): boolean {
+    const stoppedAt = Date.parse(wait.stoppedAt);
     const noted = this.turnAt.get(agentId);
-    return (noted !== undefined && noted !== stoppedAt) || info.lastMessageAt > stoppedAt;
+    if (noted !== undefined && noted !== stoppedAt) return true;
+    if (info.lastMessageAt <= stoppedAt) return false;
+    // This run's refusal, or, after a restart, the one its wait kept.
+    const refusedAt = Math.max(this.promptRefusedAt.get(agentId) ?? 0, Date.parse(wait.refusedAt ?? "") || 0);
+    return !(refusedAt >= stoppedAt && info.lastMessageAt <= refusedAt + REFUSED_PROMPT_MS);
   }
 
   /** The account the agent's next turn would run on: where its session is open, or, closed, wherever routing opens it. */
@@ -3290,7 +3324,7 @@ export class Service {
     if (info === undefined) return false;
     if (info === null || info.archived) return drop("it was archived or deleted");
     if (families[info.provider] !== family) return drop("it no longer runs on this provider");
-    if (this.usedSince(agentId, info, stoppedAt)) return drop("it was used since its limit");
+    if (this.usedSince(agentId, info, wait)) return drop("it was used since its limit");
     // In a turn, or asking for permission: looked at again once it stops.
     if (busy(info) || info.asking) return false;
     if (state.bindings[agentId]?.allowLimited) return drop("it's pinned to its account past the limit");
@@ -3349,7 +3383,7 @@ export class Service {
         await this.restoreWait(agentId, wait);
         return false;
       }
-      if (latest === null || latest.archived || busy(latest) || latest.asking || this.usedSince(agentId, latest, stoppedAt) ||
+      if (latest === null || latest.archived || busy(latest) || latest.asking || this.usedSince(agentId, latest, wait) ||
           this.turnAt.get(agentId) !== marker || !this.resumes()) {
         console.log(`[ZeroSub] not carrying ${agentId} on: it was used or put away meanwhile`);
         return false;
@@ -5429,7 +5463,7 @@ export class Service {
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Rows in its timeline stay as written: this says whether the wait still stands, one whose
         // agent was written to since included, before an upkeep finds that out.
-        ...(wait && this.resumes() && !this.usedSince(agent.id, agent, Date.parse(wait.stoppedAt)) ? { continuesLater: true } : {}),
+        ...(wait && this.resumes() && !this.usedSince(agent.id, agent, wait) ? { continuesLater: true } : {}),
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
         ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
@@ -8279,6 +8313,25 @@ function deadline<T>(task: Promise<T>, ms: number, message: string): Promise<T> 
 
 function log(message: string, error: unknown): void {
   console.error(`[ZeroSub] ${message}`, describe(error));
+}
+
+/**
+ * A page of an agent's timeline without the prompts ZeroSub refused over a quota maximum. Paseo keeps
+ * each as the user's message, followed by the refusal as an error, though it never reached the agent:
+ * the agent's last turn is still the one before it.
+ */
+function withoutRefusedPrompts(items: readonly AgentTimelineItem[]): AgentTimelineItem[] {
+  const kept: AgentTimelineItem[] = [];
+  for (const item of items) {
+    if (item.type !== "assistant_message" || !REFUSED_OVER_MAXIMUM.test(item.text)) {
+      kept.push(item);
+      continue;
+    }
+    // The prompt it refused is the row before it, unless a plugin's note came in between.
+    const prompt = kept.findLastIndex((row) => row.type !== "plugin");
+    if (prompt >= 0 && isTurnPrompt(kept[prompt]!)) kept.splice(prompt, 1);
+  }
+  return kept;
 }
 
 export function describe(error: unknown): string {
