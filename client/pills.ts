@@ -660,8 +660,8 @@ export function accountName(state: StateView, account: AccountView, now: number)
 function shownWindows(account: AccountView, now: number): { name: string; percent: number; resetsAt: string | null }[] {
   if (account.status === "signed_out" || !account.usage) return [];
   const antigravity = account.family === "antigravity";
-  const windows = account.usage.windows.filter((window) =>
-    antigravity ? window.id.startsWith("agy-gemini-") : capsAccount(window),
+  const windows = account.usage.windows.filter((usageWindow) =>
+    antigravity ? usageWindow.id.startsWith("agy-gemini-") : capsAccount(usageWindow),
   );
   return windows.map((usageWindow) => ({
     name: shortWindowLabel(antigravity ? usageWindow.label.split(" · ")[0]! : usageWindow.label),
