@@ -455,6 +455,25 @@ describe("continuing agents when a limit resets", () => {
       }
     });
 
+    it("once the setting is turned off just as its wait is being saved", async () => {
+      const t = await setUp();
+      // Turned off while the registry write that saves the wait is still under way.
+      const service = t.service as unknown as { noteWait(...args: unknown[]): Promise<boolean> };
+      const noteWait = service.noteWait.bind(t.service);
+      service.noteWait = (...args: unknown[]) => {
+        const saving = noteWait(...args);
+        t.service.setPreferences(preferences.schema.parse({}));
+        return saving;
+      };
+      await t.turn(AGENT);
+      await vi.waitFor(async () => expect(await t.waits()).toEqual({}));
+      // Turned on again, the agent that waited before isn't picked up.
+      t.service.setPreferences(preferences.schema.parse({ continueAfterReset: true }));
+      await t.reset(WORK);
+      await t.resume();
+      expect(t.sent).toEqual([]);
+    });
+
     it("once its ChatGPT task continues in another of its tabs", async () => {
       const chatgpt = { ...account(MAIN_ACCOUNT_ID.codex, "chatgpt", "main"), family: "codex" as const };
       const t = await setUp({ accounts: [account(WORK, "work", "main"), chatgpt] });
@@ -614,6 +633,40 @@ describe("continuing agents when a limit resets", () => {
       expect(await redeem(off)).toMatchObject({ outcome: "reset", continued: true });
       held();
       expect(off.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
+    });
+
+    it("once, when a banked reset spent for the agent lands after a pass took its wait", async () => {
+      const t = await setUp({ redeemReset: () => ({ outcome: "reset" as const, message: "Limits reset.", left: 0 }) });
+      await t.turn(AGENT);
+      await t.reset(WORK);
+      // The pass has taken the wait and looks at the agent once more. Paseo answers with the agent as
+      // it was, and before that answer arrives, a reset spent for the agent from its account button lands.
+      const ref = t.paseo.agents.ref;
+      let spent = false;
+      let redeemed: Awaited<ReturnType<Service["redeem"]>> | undefined;
+      t.paseo.agents.ref = (agentId: string) => {
+        const handle = ref(agentId);
+        return {
+          ...handle,
+          refresh: async () => {
+            const answer = await handle.refresh();
+            if (!spent && (await t.waits())[AGENT] === undefined) {
+              spent = true;
+              // Held: the read a reset schedules for a few seconds later would land in another test.
+              vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+              try {
+                redeemed = await t.service.redeem(t.paseo as never, WORK, AGENT);
+              } finally {
+                vi.useRealTimers();
+              }
+            }
+            return answer;
+          },
+        };
+      };
+      await t.resume();
+      expect(redeemed).toMatchObject({ outcome: "reset" });
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
     });
   });
 

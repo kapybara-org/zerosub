@@ -703,6 +703,8 @@ export class Service {
   private aligning = false;
   /** A pass carrying on agents that wait for an account to have room is running (see `resumeWaiting`). */
   private resuming = false;
+  /** Agents that pass has claimed to carry on, their waits possibly taken already (see `resumeOne`). */
+  private readonly carrying = new Set<string>();
   /** Upkeeps this run whose follow-up for a waiting agent couldn't be sent, by agent (see `resumeFailed`). */
   private readonly resumeFailures = new Map<string, number>();
   /**
@@ -2973,8 +2975,9 @@ export class Service {
   private async continueAfterReset(paseo: PaseoApi, agentId: string, account: StoredAccount, detail: string): Promise<boolean> {
     if (!this.prefs.autoContinue) return false;
     // While it waits for an account to have room, a pass carrying it on may have it just now (see
-    // `resumeWaiting`): only one of them sends the follow-up.
-    const release = (await this.store.read()).waits[agentId] ? this.tryClaim(agentId) : () => undefined;
+    // `resumeWaiting`), its wait already taken: only one of them sends the follow-up.
+    const contested = (await this.store.read()).waits[agentId] !== undefined || this.carrying.has(agentId);
+    const release = contested ? this.tryClaim(agentId) : () => undefined;
     if (!release) return false;
     try {
       return await this.carryOnAfterReset(paseo, agentId, account, detail);
@@ -3144,7 +3147,7 @@ export class Service {
   }
 
   private async forgetWaits(): Promise<void> {
-    if (Object.keys((await this.store.read()).waits).length === 0) return;
+    // Not read first: a wait being saved just now isn't in a read yet, and this update goes after it.
     await this.store.update((draft) => {
       draft.waits = {};
     });
@@ -3289,6 +3292,7 @@ export class Service {
     if (!this.switchGuard.allows(agentId, Date.now())) return false;
     const release = this.tryClaim(agentId);
     if (!release) return false;
+    this.carrying.add(agentId);
     try {
       // Its room may rest on a guessed reset time: a fresh reading says for sure, and marks a full window again.
       await withTimeout(this.refreshUsage(target.id, true), 12_000);
@@ -3347,6 +3351,7 @@ export class Service {
           `Couldn't continue on ${destination.label}: ${message}`);
       }
     } finally {
+      this.carrying.delete(agentId);
       release();
     }
   }
