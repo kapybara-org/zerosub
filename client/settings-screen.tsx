@@ -127,6 +127,13 @@ export function PreferencesScreen({ theme, host, store, onOpenAccounts }: Plugin
             disabled={settings.saving || settings.values.continuePrompt === DEFAULT_CONTINUE_PROMPT}
             onPress={() => save({ continuePrompt: DEFAULT_CONTINUE_PROMPT })}
           />
+          <SettingsSwitch
+            label="Continue agents when a limit resets"
+            hint="Off unless you turn it on. An agent stopped because every Claude or ChatGPT account was at its limit gets the follow-up above by itself once one has room, even hours or days later, unless you write to it first. A ChatGPT task carries on in a new tab when another account has room first. Needs both switches above."
+            value={settings.values.continueAfterReset}
+            disabled={settings.saving || !settings.values.autoSwitch || !settings.values.autoContinue}
+            onValueChange={(continueAfterReset) => save({ continueAfterReset })}
+          />
         </SettingsCard>
       </SettingsSection>
       <SettingsSection title="New agents and composer">

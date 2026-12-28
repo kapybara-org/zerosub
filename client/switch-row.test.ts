@@ -5,7 +5,7 @@ import { SwitchRowSchema, type SwitchRow } from "../shared/timeline";
 vi.mock("react-native", () => ({ Text: () => null, View: () => null }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null }));
 
-import { describeRow } from "./switch-row";
+import { SwitchRowView, describeRow } from "./switch-row";
 
 const at = "2026-11-11T00:00:00.000Z";
 
@@ -123,6 +123,43 @@ describe("describing a switch row", () => {
     expect(note).toBe(
       "Every Claude account is at its limit. Add another account, use a banked reset from the account button, or wait. The saved OpenCode model is no longer in this host's catalog. Pick one in ZeroSub's settings.",
     );
+  });
+
+  it("says ZeroSub carries a stopped agent on by itself once an account has room, when it waits for one", () => {
+    const stopped = { reason: "exhausted", to: "marketing", outcome: "stayed", continued: false } as const;
+    expect(describeRow(row({ ...stopped, continuesLater: true }))).toBe(
+      "Every Claude account is at its limit. ZeroSub carries this agent on once an account has room, unless you write to it first.",
+    );
+    // Without the field (the setting off, or a row from an older server) it reads as before.
+    expect(describeRow(row(stopped))).toBe("Every Claude account is at its limit. Add another account, use a banked reset from the account button, or wait.");
+  });
+
+  it("says the agent carried on where it is once its account had room", () => {
+    const note = describeRow(row({ reason: "limit", from: "work", to: "work", outcome: "stayed", continued: true, resumed: true }));
+    expect(note).toBe("work has room now, so ZeroSub carried this agent on.");
+  });
+
+  it("names the tab a ChatGPT task carried on in once another account had room", () => {
+    const note = describeRow(
+      row({
+        family: "codex",
+        reason: "limit",
+        from: "Team",
+        to: "Personal",
+        outcome: "continued",
+        continued: true,
+        resumed: true,
+        continuedIn: { agentId: "agent-2", title: "Fix the build (continued)" },
+      }),
+    );
+    expect(note).toBe("Personal has room now, so this task continues in “Fix the build (continued)” there.");
+  });
+
+  it("shows a carried-on agent's row as a note, not a warning, and a waiting one's as a warning", () => {
+    const theme = { colors: { statusWarning: "warning", foregroundMuted: "muted", border: "border", surface1: "surface" } };
+    const icon = (data: SwitchRow) => (SwitchRowView({ item: { data }, theme } as never).props.children as Array<{ props: Record<string, unknown> }>)[0]!.props;
+    expect(icon(row({ reason: "limit", outcome: "stayed", continued: true, resumed: true }))).toMatchObject({ name: "TimerReset", color: "muted" });
+    expect(icon(row({ reason: "exhausted", outcome: "stayed", continued: false, continuesLater: true }))).toMatchObject({ name: "CircleAlert", color: "warning" });
   });
 
   it("says a move before the limit left an account nearly at its limit", () => {

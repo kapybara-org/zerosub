@@ -10,7 +10,7 @@ import type { FamilyResolver } from "./families";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
 import { StateStore, StoredAccountSchema, type StoredAccount } from "./state";
-import { preferences } from "../shared/preferences";
+import { DEFAULT_CONTINUE_PROMPT, preferences } from "../shared/preferences";
 import type { SwitchRow } from "../shared/timeline";
 import { absentPi } from "./fakes.test-support";
 
@@ -440,5 +440,68 @@ describe("Codex same-conversation failover", () => {
     expect(state.bindings.root).toMatchObject({ accountId: "a", source: "thread" });
     expect(state.sessions.root?.accountId).toBe("a");
     expect(t.notes.at(-1)).toMatchObject(row);
+  });
+});
+
+describe("a ChatGPT task stopped with every account out, with Continue agents when a limit resets on", () => {
+  const later = () => new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+  const passed = () => new Date(Date.now() - 1_000).toISOString();
+
+  /** Both accounts at their limit when the task's turn on A hits A's. */
+  async function waiting(options: { sameConversation?: boolean } = {}) {
+    const t = await setup(options);
+    t.service.setPreferences(preferences.schema.parse({ codexSameConversation: options.sameConversation === true, continueAfterReset: true }));
+    await t.store.update((draft) => {
+      Object.assign(draft.accounts.find((entry) => entry.id === "b")!, { limitedUntil: later(), limitKind: "window", limitedAt: new Date().toISOString() });
+    });
+    await t.endTurn(LIMIT);
+    const reset = (accountId: string) =>
+      t.store.update((draft) => {
+        draft.accounts.find((entry) => entry.id === accountId)!.limitedUntil = passed();
+      });
+    const resume = () => (t.service as unknown as { resumeWaiting(paseo: unknown): Promise<void> }).resumeWaiting(t.paseo);
+    return { ...t, reset, resume };
+  }
+
+  it("waits, and gets the follow-up in place once its own account resets", async () => {
+    const t = await waiting();
+    expect(t.created).toEqual([]);
+    expect(t.notes.at(-1)).toMatchObject({ reason: "exhausted", outcome: "stayed", continuesLater: true });
+    expect((await t.store.read()).waits.root).toMatchObject({ family: "codex", accountId: "a" });
+
+    await t.reset("a");
+    await t.resume();
+    expect(t.sent).toEqual([{ id: "root", text: DEFAULT_CONTINUE_PROMPT }]);
+    expect(t.created).toEqual([]);
+    expect(t.reopened).toEqual([]);
+    expect(t.notes.at(-1)).toMatchObject({ reason: "limit", outcome: "stayed", to: "A", continued: true, resumed: true });
+    expect((await t.store.read()).waits).toEqual({});
+  });
+
+  it.each([false, true])("carries on in the task's tab for an account that has room first (same conversation option %s)", async (sameConversation) => {
+    const t = await waiting({ sameConversation });
+    await t.reset("b");
+    await t.resume();
+    // A thread can't move, so its task carries on in the tab for B, never by a reload.
+    expect(t.reopened).toEqual([]);
+    expect(t.created).toHaveLength(1);
+    const tab = t.created[0]!.agentId!;
+    expect(t.sent.map((entry) => entry.id)).toEqual([tab]);
+    expect((await t.store.read()).bindings[tab]).toMatchObject({ accountId: "b" });
+    expect(t.notes.at(-1)).toMatchObject({
+      reason: "limit",
+      outcome: "continued",
+      from: "A",
+      to: "B",
+      continued: true,
+      continuedIn: { agentId: tab },
+      resumed: true,
+    });
+    expect((await t.store.read()).waits).toEqual({});
+
+    // Its task carries on in B's tab now: A resetting later sends the parked tab nothing.
+    await t.reset("a");
+    await t.resume();
+    expect(t.sent.map((entry) => entry.id)).toEqual([tab]);
   });
 });

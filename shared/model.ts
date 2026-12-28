@@ -528,6 +528,12 @@ export const AgentRouteSchema = z.object({
    */
   allowLimited: z.boolean().optional(),
   /**
+   * A limit stopped the agent with every account of its provider out, and ZeroSub carries it on by
+   * itself once one has room ("Continue agents when a limit resets"). Absent otherwise, once the wait
+   * ends, and from servers that don't support it.
+   */
+  continuesLater: z.boolean().optional(),
+  /**
    * Why the agent started on this account, while it's still on it: `weekly_reset`, its weekly reset
    * was near; `weekly_room`, more of its week would reset unused than any other account's.
    */

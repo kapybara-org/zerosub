@@ -231,6 +231,22 @@ export type Homes = z.infer<typeof HomesSchema>;
 export const MoveSchema = z.object({ from: z.string(), to: z.string(), at: z.string(), family: FamilySchema.optional() });
 export type Move = z.infer<typeof MoveSchema>;
 
+/**
+ * An agent a limit stopped with every account of its provider out, waiting for one to have room
+ * (`continueAfterReset`; see `Service.resumeWaiting`). Saved so a weekly wait outlasts a restart.
+ * Only IDs and times: no conversation text.
+ */
+export const WaitSchema = z.object({
+  family: FamilySchema,
+  /** The account the limit stopped it on. */
+  accountId: z.string(),
+  /** When that turn ended, to the millisecond ZeroSub noted: a message or turn since means someone used the agent. */
+  stoppedAt: z.string(),
+  /** The model whose own window was full ("fable"), for a limit of one model's window. */
+  scope: z.string().optional(),
+});
+export type Wait = z.infer<typeof WaitSchema>;
+
 export const StoredStateSchema = z.object({
   version: z.literal(1).default(1),
   accounts: z.array(StoredAccountSchema).default([]),
@@ -276,6 +292,8 @@ export const StoredStateSchema = z.object({
   claudeHomes: HomesSchema.default({ dir: null, from: [] }),
   /** Homes being moved, by account (see `Service.placeHomes`). */
   moves: z.record(z.string(), MoveSchema).default({}),
+  /** Agents waiting for an account to have room, by agent (see `WaitSchema`). */
+  waits: z.record(z.string(), WaitSchema).default({}),
 });
 export type StoredState = z.infer<typeof StoredStateSchema>;
 
@@ -327,6 +345,7 @@ export function salvageState(raw: unknown): { state: StoredState; dropped: boole
       piHomes: keep(HomesSchema, source.piHomes ?? {}) ?? { dir: null, from: [] },
       claudeHomes: keep(HomesSchema, source.claudeHomes ?? {}) ?? { dir: null, from: [] },
       moves: records(MoveSchema, source.moves),
+      waits: records(WaitSchema, source.waits),
     },
     dropped: true,
   };

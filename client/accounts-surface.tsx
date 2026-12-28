@@ -1269,6 +1269,13 @@ function AutomationSettings({ theme, compact, claudeConfigDirs }: { theme: Theme
             onValueChange={(autoContinue) => save({ autoContinue })}
           />
           <SettingsSwitch
+            label="Continue agents when a limit resets"
+            hint="Off unless you turn it on. An agent stopped because every Claude or ChatGPT account was at its limit carries on by itself once one has room, even hours or days later, unless you write to it first. A ChatGPT task carries on in a new tab when another account has room first. Needs both switches above."
+            value={settings.values.continueAfterReset}
+            disabled={settings.saving || !settings.values.autoSwitch || !settings.values.autoContinue}
+            onValueChange={(continueAfterReset) => save({ continueAfterReset })}
+          />
+          <SettingsSwitch
             label="Spread new agents across accounts"
             hint="New ChatGPT agents prefer a weekly reset within one day when both limits have at least 20% left. Otherwise, new agents use the account with the most room."
             value={settings.values.balanceNewAgents}

@@ -61,9 +61,19 @@ export function describeRow(row: SwitchRow): string {
   }
   if (row.reason === "exhausted") {
     const reset = formatResetIn(row.resetsAt);
+    const then = row.continuesLater
+      ? "ZeroSub carries this agent on once an account has room, unless you write to it first."
+      : "Add another account, use a banked reset from the account button, or wait.";
     return `Every ${FAMILY_LABEL[row.family]} account is at its limit${
       reset ? `; ${row.from ?? "this one"} resets ${reset}` : ""
-    }. Add another account, use a banked reset from the account button, or wait.${row.detail ? ` ${row.detail}` : ""}`;
+    }. ${then}${row.detail ? ` ${row.detail}` : ""}`;
+  }
+  // The follow-up a wait for an account with room ended with ("Continue agents when a limit resets").
+  if (row.resumed) {
+    const detail = row.detail ? ` ${row.detail}` : "";
+    return row.continuedIn
+      ? `${row.to} has room now, so this task continues in “${row.continuedIn.title}” there.${detail}`
+      : `${row.to} has room now, so ZeroSub carried this agent on.${detail}`;
   }
   if (row.outcome === "reset") {
     return `${row.from ?? "This account"} hit its usage limit, so a banked reset was used. ${row.detail ?? "Limits reset."}${
@@ -101,14 +111,16 @@ export function SwitchRowView({ item, theme }: PluginTimelineItemProps<SwitchRow
   const row = item.data;
   const forked = isFork(row);
   const warning =
-    !forked && (row.reason === "limit" || row.reason === "signed_out" || row.reason === "exhausted" || row.outcome === "stayed");
+    !forked && !row.resumed && (row.reason === "limit" || row.reason === "signed_out" || row.reason === "exhausted" || row.outcome === "stayed");
   const icon = forked
     ? "GitFork"
-    : row.reason === "exhausted" || row.outcome === "stayed"
-      ? "CircleAlert"
-      : row.outcome === "reset"
-          ? "TimerReset"
-          : "ArrowRightLeft";
+    : row.resumed
+      ? "TimerReset"
+      : row.reason === "exhausted" || row.outcome === "stayed"
+        ? "CircleAlert"
+        : row.outcome === "reset"
+            ? "TimerReset"
+            : "ArrowRightLeft";
   return (
     <View
       style={{
