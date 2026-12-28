@@ -39,8 +39,13 @@ describe("preferences", () => {
     expect(preferences.schema.parse(shipped.parse({ autoSwitch: true })).paidApiFallback).toBe(false);
   });
 
+  it("never carries stopped agents on by itself unless that switch is turned on", () => {
+    expect(preferences.schema.parse({}).continueAfterReset).toBe(false);
+    expect(preferences.schema.parse(shipped.parse({ autoSwitch: true, autoContinue: true })).continueAfterReset).toBe(false);
+  });
+
   it("can still be read by 1.2.2 after a downgrade", () => {
-    const saved = preferences.schema.parse({ autoSwitch: false, moveAgentsOnDefaultChange: false });
+    const saved = preferences.schema.parse({ autoSwitch: false, moveAgentsOnDefaultChange: false, continueAfterReset: true });
     expect(saved.codexSameConversation).toBe(false);
     expect(shipped.safeParse(saved)).toMatchObject({ success: true, data: { autoSwitch: false } });
     // Paseo won't load preferences saved under a newer version number, so a new switch mustn't bump it.

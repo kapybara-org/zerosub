@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { StateStore, salvageState, snapshotsToKeep } from "./state";
+import { StateStore, StoredStateSchema, salvageState, snapshotsToKeep } from "./state";
 
 let dir: string;
 
@@ -41,6 +41,17 @@ describe("salvageState", () => {
     expect(state.defaults.claude).toBe("claude-main");
   });
 
+  it("keeps the agents waiting for an account whose records still validate", () => {
+    const wait = { family: "claude", accountId: "claude-main", stoppedAt: "2026-12-27T17:00:00.000Z" };
+    const { state, dropped } = salvageState({
+      accounts: [account],
+      defaults: { claude: "claude-main", codex: null, pi: null },
+      waits: { good: wait, model: { ...wait, scope: "fable" }, broken: { family: "claude" } },
+    });
+    expect(dropped).toBe(true);
+    expect(state.waits).toEqual({ good: wait, model: { ...wait, scope: "fable" } });
+  });
+
   it("keeps valid OpenCode fork records when an unrelated record is malformed", () => {
     const record = {
       forkAgentId: "fork-1",
@@ -58,6 +69,23 @@ describe("salvageState", () => {
 });
 
 describe("StateStore", () => {
+  it("reads a registry saved before agents waited for an account as it is, with none waiting", async () => {
+    const path = join(dir, "state.json");
+    await writeFile(path, JSON.stringify({ version: 1, accounts: [account], bindings: {}, sessions: {} }));
+    const state = await new StateStore(path).read();
+    expect(state.waits).toEqual({});
+    expect(state.accounts.map((entry) => entry.id)).toEqual(["claude-main"]);
+    expect((await readdir(dir)).filter((name) => name.startsWith("state.json.bad-"))).toEqual([]);
+  });
+
+  it("writes waiting agents a version from before them still reads, leaving them out", () => {
+    const wait = { family: "claude", accountId: "claude-main", stoppedAt: "2026-12-27T17:00:00.000Z" };
+    const saved = JSON.parse(JSON.stringify(StoredStateSchema.parse({ accounts: [account], waits: { "agent-1": wait } })));
+    const older = StoredStateSchema.omit({ waits: true }).safeParse(saved);
+    expect(older.success).toBe(true);
+    expect(older.data).not.toHaveProperty("waits");
+  });
+
   it("backs up a file it can't parse instead of silently discarding it", async () => {
     const path = join(dir, "state.json");
     await writeFile(path, "{ not json");

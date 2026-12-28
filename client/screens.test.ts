@@ -214,6 +214,19 @@ describe("the preferences screen", () => {
     expect(textOf(render())).toContain("The settings changed elsewhere.");
   });
 
+  it("offers continuing agents when a limit resets, off until turned on and only with both switches it needs", () => {
+    const { settings, render } = setUp("Keep at it.");
+    const toggle = () => find(render(), named("SettingsSwitch", "Continue agents when a limit resets"));
+    expect(toggle().props).toMatchObject({ value: false, disabled: false });
+    (toggle().props.onValueChange as (value: boolean) => void)(true);
+    expect(settings.save).toHaveBeenCalledWith(expect.objectContaining({ continueAfterReset: true }), "1");
+    expect(toggle().props.value).toBe(true);
+    settings.values = { ...settings.values, autoSwitch: false };
+    expect(toggle().props.disabled).toBe(true);
+    settings.values = { ...settings.values, autoSwitch: true, autoContinue: false };
+    expect(toggle().props.disabled).toBe(true);
+  });
+
   it("shows why a save failed beside what was saved", () => {
     const { settings, render, box, press } = setUp("Keep at it.");
     const toggle = find(render(), named("SettingsSwitch", "Switch accounts when one hits its limit"));
@@ -319,6 +332,19 @@ describe("the accounts screen", () => {
     expect(intro(setUp().surface())).toContain("agents move to another and keep going.");
     expect(intro(setUp({ autoContinue: false }).surface())).toContain("agents move to another and wait for you there.");
     expect(intro(setUp({ autoSwitch: false }).surface())).toContain("turn on automatic switching below.");
+  });
+
+  it("offers continuing agents when a limit resets right after the two switches it needs, off until turned on", () => {
+    const { surface } = setUp();
+    const settings = find(surface(), (element) => typeof element.type === "function" && element.type.name === "AutomationSettings");
+    const tree = mount(settings.type as (props: unknown) => ReactNode, settings.props)();
+    const switches = [...elements(tree)].filter(named("SettingsSwitch"));
+    expect(switches.slice(0, 3).map((element) => element.props.label)).toEqual([
+      "Switch accounts when one hits its limit",
+      "Keep going after a switch",
+      "Continue agents when a limit resets",
+    ]);
+    expect(switches[2]!.props).toMatchObject({ value: false, disabled: false });
   });
 
   it("says above Pi's accounts what a proxy on them reaches, and only there", () => {

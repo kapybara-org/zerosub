@@ -15,6 +15,7 @@ Use several Claude, ChatGPT (Codex), Grok, Cursor and Muse subscriptions side by
 - **Set an account aside.** Disable an account for a while and its agents move to your other accounts, then come back when you enable it again.
 - **Several hosts.** Each Paseo host keeps its own accounts, and the Accounts screen says which host you're looking at.
 - **Fork to the other provider (optional).** When every Claude account is out, a stopped chat can carry on in a new ChatGPT agent, and the other way round. A stopped Claude chat can instead continue on the host's OpenCode.
+- **Continue when a limit resets (optional).** When every Claude or ChatGPT account is out, a stopped agent can carry on by itself once an account has room again. See [Continue agents when a limit resets](#continue-agents-when-a-limit-resets-optional).
 - **Grok accounts.** Sign in several Grok (SuperGrok, X Premium+) accounts for Paseo's Grok agents and pick the one each new agent starts on. See [Grok accounts](#grok-accounts).
 - **Cursor accounts.** Sign in several Cursor accounts for Paseo's Cursor agents (`cursor-agent`) and pick the one each new agent starts on (Linux only for now). See [Cursor accounts](#cursor-accounts).
 - **OpenAI API-key accounts.** Add an OpenAI API key under ChatGPT (Codex) and pick it for an agent or make it the default. As with Azure, ZeroSub only moves work onto it by itself if you turn that on, and then only when every ChatGPT subscription is out. See [OpenAI API-key accounts](#openai-api-key-accounts).
@@ -61,6 +62,7 @@ Then open **Accounts (ZeroSub)** in the sidebar.
    - Paseo 0.13 and later no longer send the finished turn to plugins, so ZeroSub reads that turn from the agent's timeline instead.
    - A short note in the agent's timeline says what happened.
    - With **Keep going after a switch** on, ZeroSub then sends the agent its follow-up message, unless you've written to it or archived it since the limit stopped it: the follow-up would cut your new turn short.
+   - When every account of the provider is out, the agent stops. Turn on **Continue agents when a limit resets** (off by default) and it carries on by itself once an account has room. See [Continue agents when a limit resets](#continue-agents-when-a-limit-resets-optional).
    - An agent that hits a limit while it's waiting to move to an account you picked moves there, rather than to whichever account has the most room.
    - As a safety stop, one agent changes accounts at most 4 times in 10 minutes. If it hits that, its timeline says so; pick an account from its account button to carry on.
    - An exhausted account is skipped until it resets. If you know it has room again sooner, for example after upgrading or buying credits, press **… → Mark as available** on its card. For ChatGPT credits, see [ChatGPT credits](#chatgpt-credits).
@@ -128,8 +130,9 @@ These still open a new tab:
 - the limit says the workspace is out of credits
 - the other home does not link `sessions/`
 - the first turn after the switch fails because the thread cannot be decrypted or resumed (`invalid_encrypted_content`, `organization_id mismatch`)
+- the task waited for an account to have room, with [Continue agents when a limit resets](#continue-agents-when-a-limit-resets-optional) on
 
-That last failure puts the agent back on the previous account, in the same write as its continuation record, and opens today's continuation tab.
+That failed first turn puts the agent back on the previous account, in the same write as its continuation record, and opens today's continuation tab.
 
 On 2026-11-15, my fork continued one conversation from member A to member B of the same workspace on macOS 27.0.1 with Codex 0.167.0. That hop was a workspace credit limit, which this option still opens in a new tab. The run did not cover a second workspace or an email-only identity.
 
@@ -208,7 +211,24 @@ ZeroSub tries these in order, and a timeline note says which one happened.
    - The original agent stays as it was, and prompting it again while its provider is still out points to the same fork rather than starting another.
    - With the option off, a stopped agent's account button offers **Continue on ChatGPT (new agent)…** (or Claude) instead, with a confirmation.
    - By hand, a stopped Claude chat can also continue on OpenCode at any time: its account button offers **Continue on OpenCode (new agent)…**, with or without the automatic fork turned on, using the OpenCode model and thinking option picked in the settings.
-4. **Stop and say so**, with the time the account frees up.
+4. **Stop and say so**, with the time the account frees up. With **Continue agents when a limit resets** on, the agent then carries on by itself once an account has room (see below).
+
+### Continue agents when a limit resets (optional)
+
+Off by default. It needs **Switch accounts when one hits its limit** and **Keep going after a switch** on too. Turn on **Continue agents when a limit resets** (in Accounts, or **Settings → Plugins → zerosub → ZeroSub preferences**), and an agent that stops because every account of its provider is at its limit waits for one to have room. ZeroSub then sends it the follow-up message by itself. Its timeline note says it will.
+
+- **Which agents wait.** Claude and ChatGPT agents stopped by a subscription account's 5-hour, weekly or per-model limit (**Weekly · Fable**, say), when nothing else took the work: no other account, banked reset, paid API account or fork. Sub-agents and agents in background workspaces wait too. These don't wait:
+  - agents stopped by a spend limit, which has no reset time to wait for;
+  - signed-out agents;
+  - agents pinned past their limit with `allowLimited` (see [Plugin contracts](#the-zerosubagentsaccount-rpc));
+  - agents that stopped while the setting was off.
+- **How they carry on.** Every 30 seconds ZeroSub checks whether an account can take a waiting agent, using the same rules as switching. It reads that account's usage first: a reset time Claude Code didn't print is only a guess, and a window that's still full keeps the agent waiting.
+  - A Claude agent carries on in the same conversation. If another Claude account has room before its own, the 30-second check moves the agent there first, and it carries on there. As always, that move waits until any background work the agent left running has stopped.
+  - A ChatGPT agent carries on in place once its own account has room. If another ChatGPT account has room first, its task carries on in its tab for that account, as when it switches. This is always a tab, even with **Keep a Codex chat in the same conversation** on.
+- **Not all at once.** At most 3 agents carry on per check, the longest-waiting first, so a window that has just reset isn't used up at once. A parent that's waiting on a sub-agent goes after it. Once the sub-agent carries on in the same conversation, the parent stops waiting, since the sub-agent's result wakes it. An agent that hits a limit again waits again.
+- **When it stops waiting.** An agent stops waiting, and gets nothing, once a turn starts on it (you write to it, say), or you archive it, pick an account for it, or continue it on the other provider. The same goes when a banked reset you spend carries it on, when another plugin moves it, or when its ChatGPT task carries on in another tab. A wait is also given up after 8 days. Turning the setting off, or either switch it needs, forgets every waiting agent. Turning it on again doesn't bring them back. If the follow-up can't be sent, the next two checks try again, and then the agent's timeline says why it didn't carry on.
+- **Restarts.** Waits are saved in the registry, so they outlast a restart. An agent whose session closed meanwhile reopens when the follow-up is sent. After the daemon restarts, ZeroSub can only reach Paseo once something calls it, such as the Paseo app connecting to the host or any agent's turn. Until then, nothing carries on.
+- **Things to know.** A weekly limit can mean an agent carries on days later, when its files may have changed since. Don't run this alongside another plugin that resumes agents after a limit (such as usage-auto-resume): both would send a follow-up. Other plugins can tell a waiting agent from its timeline row and from `zerosub.state` (see [Plugin contracts](#the-zerosub-switch-timeline-row)).
 
 ## OpenAI API-key accounts
 
@@ -453,7 +473,7 @@ ZeroSub never implements OAuth itself and never copies an account's own sign-in 
 
 ## Privacy and security
 
-- Credentials stay in the CLIs' own stores. ZeroSub's registry (`$PASEO_HOME/zerosub/state.json`) holds account names, emails, plans, which agent uses which account, and continuation links with timeline positions. Handoff text stays in the agents' conversation histories; it isn't copied into the registry.
+- Credentials stay in the CLIs' own stores. ZeroSub's registry (`$PASEO_HOME/zerosub/state.json`) holds account names, emails, plans, which agent uses which account, continuation links with timeline positions, and, with **Continue agents when a limit resets** on, which stopped agents wait for an account to have room (agent and account IDs and the time each stopped). Handoff text stays in the agents' conversation histories; it isn't copied into the registry.
 - Every write of the registry also leaves a snapshot in `$PASEO_HOME/zerosub/backups/`, readable only by you: the last 5 writes, then the last one of each of 12 recent hours and 7 recent days, 24 files at most. If the registry is missing, empty, not JSON, or has entries that don't validate (a hand edit gone wrong, say), ZeroSub restores the newest snapshot, keeps the damaged file as `state.json.bad-<time>`, and says so in its log.
 - To show Claude usage, ZeroSub reads each account's current access token and calls Anthropic's usage endpoint, the same way Paseo's built-in usage display and `/usage` do. That read includes extra-usage spend; if Anthropic fails to answer it, ZeroSub reads once more without spend, so the usage bars never go missing for it. It never logs or stores tokens and never refreshes them itself. When you refresh usage (the ↻ button beside the title) or use a reset and a token has expired, it runs `claude -p /usage` so Claude Code renews its own sign-in. In the background it does the same at most every 30 minutes per account, and only for a reading that has passed its reset time or an account at its 5-hour or weekly limit. Codex usage comes from `codex app-server`.
 - Grok usage invokes only `grok usage --json`, run with the account's home. ZeroSub doesn't call xAI's endpoints, read Grok's tokens, or interpret successful JSON before its CLI contract is verified.
@@ -483,7 +503,7 @@ ZeroSub never implements OAuth itself and never copies an account's own sign-in 
 - **A leftover Claude process after a move.** Rarely, an agent ends up with a second, untracked Claude Code process on the same session, and after a move it can keep running on the account the agent left. This is a Paseo bug ([getpaseo/paseo#9408](https://github.com/getpaseo/paseo/issues/9408), tracked in [#4450](https://github.com/getpaseo/paseo/issues/4450)); ZeroSub doesn't touch processes it didn't start. To check, run `pgrep -af stream-json` and stop an extra process by hand.
 - **Password-protected daemons:** `paseo agent reload` can't authenticate. Agents then switch the next time their session starts, not immediately, and their account button and timeline note say so.
 - **Imported Codex threads** (`paseo agent import`) are assigned to your CLI login, since that's where standalone Codex sessions come from.
-- **Agents in background workspaces** (`paseo workspace create --background`) are left out of the list of agents Paseo gives plugins, so they have no account button: switch one with `/account` in its message box. Each still opens on the account it's routed to, switches when a turn hits a limit and moves off an account you remove, but changing the default, disabling an account and the 30-second check don't move it.
+- **Agents in background workspaces** (`paseo workspace create --background`) are left out of the list of agents Paseo gives plugins, so they have no account button: switch one with `/account` in its message box. Each still opens on the account it's routed to, switches when a turn hits a limit and moves off an account you remove, but changing the default, disabling an account and the 30-second check don't move it. So with **Continue agents when a limit resets** on, an open Claude agent there that waits carries on once the account it runs on has room, not another.
 - **ChatGPT device-code sign-in** has to be enabled in ChatGPT → Settings → Security. The browser option works from a browser on the host's own computer.
 - Tested on macOS with Claude Code 2.1.280, Codex 0.156.1 and Paseo 0.9.1; Grok accounts are built against Grok 1.0.77 and Paseo 0.15.4 on Linux, Cursor accounts against cursor-agent 2026.11.13 and Paseo 0.15.4 on Linux. Linux should work. Windows is untested.
 
@@ -515,6 +535,7 @@ Each `agents[]` entry exposes these stable fields.
 | `pinned` | True for an account choice recorded for this agent, including a user pick or an automatic switch. |
 | `pendingAccountId` | ID of the account the live session still runs on while an in-place move is pending. It is `null` otherwise, including during Codex hand-offs to another agent. |
 | `movable` | True if the provider supports moving a conversation in place or the agent has no history yet. |
+| `continuesLater` | `true` while the agent waits for an account to have room, and ZeroSub will send it the follow-up then (**Continue agents when a limit resets**). Missing otherwise, once the wait ends, and from older servers. |
 
 On Paseo 0.16 and later, pass `metadata: {"zerosub.account": id}` at agent creation to request a starting account. ZeroSub reads the choice at creation and applies it if the account can take the agent.
 
@@ -624,6 +645,8 @@ These fields in the envelope's `data` have been stable since ZeroSub 1.0.0.
 | `continued` | `true` only means ZeroSub sent a follow-up. This can happen on an ordinary switch that keeps the same conversation. |
 
 Treat `detail` as display text only. A row with `reason: "exhausted"` and `outcome: "stayed"` means no eligible replacement account was available in the source family. A row with `reason: "limit"`, `outcome: "stayed"` and `allowLimited: true` means the agent is pinned to that account past its limit, so ZeroSub left it there on purpose; `allowLimited` is absent on every other row.
+
+With **Continue agents when a limit resets** on, a row with `reason: "exhausted"` and `outcome: "stayed"` can carry `continuesLater: true`. That means the agent waits, and ZeroSub sends it the follow-up by itself once an account has room, so don't take its work over. Rows aren't changed afterwards. A later turn of the agent or a later row supersedes it, and `continuesLater` in the agent's `zerosub.state` entry says whether the wait still stands. When the follow-up goes out, ZeroSub adds a row with `reason: "limit"`, `continued: true` and `resumed: true`. That row has `outcome: "stayed"` when the agent carried on where it runs, which `to` names. It has `outcome: "continued"` with `continuedIn` when a ChatGPT task carried on in its tab for another account. `continuesLater` and `resumed` are absent on every other row.
 
 Consumers accept unknown `reason` and `family` values and missing optional fields. The row version increases only when a stable field is renamed, removed, or changes meaning.
 
