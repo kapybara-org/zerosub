@@ -4773,6 +4773,63 @@ describe("aligning agents with their accounts", () => {
     await expect(send()).rejects.toThrow("5-hour (80%)");
   });
 
+  it("lets a prompt past a quota maximum through only while the provider refuses it by itself", async () => {
+    const resetsAt = inFuture();
+    const week = new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString();
+    const reading = (fiveHour: number, extraUsage: Usage["extraUsage"]): UsageRead => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: fiveHour, resetsAt },
+        { id: "seven_day", label: "Weekly", usedPercent: 95, resetsAt: week },
+      ],
+      error: null, cached: false, resets: null, extraUsage,
+    });
+    let usage = reading(100, { enabled: true, spend: 1_000, limit: 5_000, currency: "USD" });
+    const { service, store, paseo, limitTurn } = await setUp(onMarketing(), hit, { usage: () => usage });
+    service.setPreferences(preferences.schema.parse({ autoSwitch: false }));
+    await store.update((draft) => {
+      draft.accounts.find((entry) => entry.id === MAIN)!.quotaCeilings = { five_hour: 80, seven_day: 90 };
+    });
+    const send = () => service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo } as never);
+
+    // A reading found the 5-hour window full, and extra usage would pay for the prompt.
+    await service.refreshUsage(MAIN, true);
+    await expect(send()).rejects.toThrow("5-hour (80%)");
+
+    // A turn ran into the limit with the extra usage spent: Claude refuses prompts by itself.
+    usage = reading(100, { enabled: true, spend: 5_000, limit: 5_000, currency: "USD" });
+    await limitTurn();
+    await expect(send()).resolves.toBeUndefined();
+
+    // More extra usage allowed since: a prompt would be billed again.
+    usage = reading(100, { enabled: true, spend: 5_000, limit: 10_000, currency: "USD" });
+    await service.refreshUsage(MAIN, true);
+    await expect(send()).rejects.toThrow("5-hour (80%)");
+
+    // A reset spent elsewhere refilled the 5-hour window, though the limit ZeroSub saw still stands.
+    usage = reading(5, null);
+    await service.refreshUsage(MAIN, true);
+    expect((await store.read()).accounts.find((entry) => entry.id === MAIN)?.limitedUntil).toBe(resetsAt);
+    await expect(send()).rejects.toThrow("Weekly (90%)");
+  });
+
+  it("lets prompts through when ZeroSub can't read its registry to check them", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      // The registry's path is a folder, so reading it fails before it ever loaded.
+      const service = new Service(
+        { claude: claudeAdapter(hit), codex: claudeAdapter(hit), pi: absentPi() },
+        new StateStore(root),
+        { resolve: async () => ({ claude: "claude" as const }) } as unknown as FamilyResolver,
+      );
+      services.push(service);
+      await expect(service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo: fakePaseo().paseo } as never)).resolves.toBeUndefined();
+      expect(errors).toHaveBeenCalledWith(`[ZeroSub] could not check ${AGENT}'s prompt against its account's quota maximums; sending it`, expect.any(String));
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it("queues a quota-cap switch as soon as usage arrives and moves the agent after its turn", async () => {
     const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async () => ({ outcome: "reset", message: "reset", left: 0 }));
     const { service, store, reopened, paseo, agent } = await setUp(onMarketing(), hit, {

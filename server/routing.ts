@@ -80,6 +80,26 @@ export function quotaCeilingHit(account: StoredAccount, usage: Usage | null | un
   });
 }
 
+/**
+ * The provider refuses a prompt for `model` on `account` by itself right now, so a quota maximum
+ * adds nothing: a limit a turn ran into (not one a reading inferred) still stands for that model, the
+ * latest reading still shows a window of it full, and there are no ChatGPT credits or Claude extra
+ * usage in it to pay for work past that window.
+ */
+export function refusedByProvider(account: StoredAccount, usage: Usage | null | undefined, now: number, model: string | null): boolean {
+  const ranInto = (isLimited(account, now) && account.limitSource !== "reading") ||
+    Object.entries(account.modelLimits ?? {}).some(
+      ([scope, limit]) => limit.source === "turn" && Date.parse(limit.until) > now && scopeCoversModel(scope, model),
+    );
+  const full = usage?.windows.some((window) =>
+    window.usedPercent >= 100 && (!window.resetsAt || Date.parse(window.resetsAt) > now) &&
+    (capsAccount(window) || scopeCoversModel(windowScope(window), model)));
+  const extra = usage?.extraUsage;
+  const paysPast = usage?.credits != null ||
+    (extra?.enabled === true && !(extra.spend !== null && extra.limit !== null && extra.spend >= extra.limit));
+  return ranInto && full === true && !paysPast;
+}
+
 /** The account is at a limit of its own, or at the limit of a model window that covers `model`. */
 export function isLimitedFor(account: StoredAccount, now: number, model?: string | null, usage?: Usage | null): boolean {
   if (isLimited(account, now) || quotaCeilingHit(account, usage, now, model ?? null)) return true;

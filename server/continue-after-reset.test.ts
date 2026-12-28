@@ -117,6 +117,25 @@ function fakePaseo(listed: (agentId: string) => boolean) {
     if (!timelines.has(agentId)) timelines.set(agentId, []);
     return made;
   };
+  /** The plugin's `agent.prompt.before` hook, on a Paseo that runs one (see `SetUpOptions.checksPrompts`). */
+  let beforePrompt: ((request: { agentId: string; provider: string; model: string | null }) => Promise<void>) | undefined;
+  /**
+   * A prompt reaching the agent, from the app or the plugin. A Paseo with `agent.prompt.before`
+   * (getpaseo/paseo#10747) asks the hook first, and keeps a prompt it refused in the timeline all the
+   * same, as the user's message with nothing to tell it was refused, while the sender gets the hook's error.
+   */
+  const deliver = async (agentId: string, text: string, turnId?: string) => {
+    const target = agents.get(agentId);
+    const refused = beforePrompt
+      ? await beforePrompt({ agentId, provider: target?.provider ?? "claude", model: target?.model ?? null }).then(() => null, (error: unknown) => ({ error }))
+      : null;
+    if (target) target.lastUserMessageAt = new Date().toISOString();
+    add(agentId, { type: "user_message", text } as AgentTimelineItem, refused ? undefined : turnId);
+    if (refused) throw refused.error;
+  };
+  const checkPrompts = (hook: typeof beforePrompt) => {
+    beforePrompt = hook;
+  };
   const paseo = {
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
@@ -127,10 +146,8 @@ function fakePaseo(listed: (agentId: string) => boolean) {
       ref: (agentId: string) => ({
         refresh: async () => ({ agent: agents.has(agentId) ? structuredClone(agents.get(agentId)!) : null }),
         send: async (text: string) => {
+          await deliver(agentId, text);
           sent.push({ agentId, text });
-          const target = agents.get(agentId);
-          if (target) target.lastUserMessageAt = new Date().toISOString();
-          add(agentId, { type: "user_message", text } as AgentTimelineItem);
         },
         timeline: {
           append: async (item: { data: SwitchRow }) => {
@@ -142,7 +159,7 @@ function fakePaseo(listed: (agentId: string) => boolean) {
       }),
     },
   };
-  return { paseo, agents, agent, add, sent, notes, timelines };
+  return { paseo, agents, agent, add, sent, notes, timelines, deliver, checkPrompts };
 }
 
 interface SetUpOptions {
@@ -157,6 +174,8 @@ interface SetUpOptions {
   reload?: () => { ok: true } | { ok: false; error: string; timedOut: boolean };
   /** What spending a banked reset answers; there is none unless a test says. */
   redeemReset?: () => RedeemReply;
+  /** Paseo runs ZeroSub's `agent.prompt.before` hook before each prompt, as getpaseo/paseo#10747 would. */
+  checksPrompts?: boolean;
 }
 
 async function setUp(options: SetUpOptions = {}) {
@@ -206,6 +225,7 @@ async function setUp(options: SetUpOptions = {}) {
   );
   services.push(service);
   service.setPreferences(preferences.schema.parse(options.prefs ?? { continueAfterReset: true }));
+  if (options.checksPrompts) fake.checkPrompts((request) => service.checkPromptQuota(request, context));
   let turns = 0;
   /** A turn of the agent that Claude Code ends with `notice`, which Paseo 0.13 and later leave in the timeline. */
   const turn = async (agentId: string, notice = NOTICE) => {
@@ -217,6 +237,18 @@ async function setUp(options: SetUpOptions = {}) {
     fake.add(agentId, { type: "assistant_message", text: notice } as AgentTimelineItem, turnId);
     await service.onTurnEnded({ agent: { id: agentId, provider: target.provider }, turnId, outcome: { kind: "completed" }, timeline: [] } as never, context);
   };
+  /**
+   * Someone writes to the agent in the app. A prompt Paseo lets through starts a turn, which Claude
+   * Code ends with `notice` while the account is still at its limit; one refused never starts one.
+   */
+  const write = async (agentId: string, text: string, notice = NOTICE) => {
+    const turnId = `turn-${++turns}`;
+    const provider = fake.agents.get(agentId)?.provider ?? "claude";
+    await fake.deliver(agentId, text, turnId);
+    await service.onTurnStarted({ id: agentId, provider }, context);
+    fake.add(agentId, { type: "assistant_message", text: notice } as AgentTimelineItem, turnId);
+    await service.onTurnEnded({ agent: { id: agentId, provider }, turnId, outcome: { kind: "completed" }, timeline: [] } as never, context);
+  };
   /** One pass of carrying waiting agents on, as each upkeep runs. */
   const resume = () => (service as unknown as { resumeWaiting(paseo: unknown): Promise<void> }).resumeWaiting(fake.paseo);
   /** The clock passes the account's reset time. */
@@ -227,7 +259,7 @@ async function setUp(options: SetUpOptions = {}) {
     });
   const waits = async () => (await store.read()).waits;
   const rows = () => fake.notes.map((note) => note.row);
-  return { service, store, context, readings, reopened, turn, resume, reset, waits, rows, ...fake };
+  return { service, store, context, readings, reopened, turn, write, resume, reset, waits, rows, ...fake };
 }
 
 describe("continuing agents when a limit resets", () => {
@@ -784,6 +816,88 @@ describe("continuing agents when a limit resets", () => {
       await t.resume();
       expect(t.sent).toEqual([]);
       expect(await t.waits()).toEqual({});
+    });
+  });
+
+  describe("on a Paseo that asks ZeroSub before each prompt goes out (getpaseo/paseo#10747)", () => {
+    /** Held: the read a reset schedules for a few seconds later would land in another test. */
+    const redeem = async (t: Awaited<ReturnType<typeof setUp>>) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        return await t.service.redeem(t.paseo as never, WORK, AGENT);
+      } finally {
+        vi.useRealTimers();
+      }
+    };
+    /** The agent's turn ran into work's limit, `window` is full, and past the maximum set for it too. */
+    const stopped = async (options: SetUpOptions = {}, window: UsageWindow = { id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: inHours(2) }, notice = NOTICE) => {
+      const t = await setUp({ accounts: [account(WORK, "work", "main", { quotaCeilings: { [window.id]: 80, seven_day: 90 } })], checksPrompts: true, ...options });
+      t.readings.set(null, [window]);
+      await t.turn(AGENT, notice);
+      // Paseo's times are in milliseconds: a message in the same one as the stop wouldn't be newer than it.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return t;
+    };
+    /** Someone writes to the agent, which Claude Code answers with `notice` if it gets there: "sent", or the error Paseo answered with. */
+    const written = (t: Awaited<ReturnType<typeof setUp>>, notice = NOTICE) =>
+      t.write(AGENT, "Are you still there?", notice).then(() => "sent", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+
+    it("lets a prompt to a waiting agent reach Claude, which refuses it, so the agent still carries on once the window resets", async () => {
+      const t = await stopped();
+      expect((await t.waits())[AGENT]).toBeDefined();
+      const answer = await written(t);
+
+      t.readings.set(null, [{ id: "five_hour", label: "5-hour", usedPercent: 10, resetsAt: inHours(5) }]);
+      await t.reset(WORK);
+      await t.service.refreshUsage(WORK, true);
+      await t.resume();
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
+      expect(await t.waits()).toEqual({});
+      // Claude refused it by itself, so it spent nothing past the maximum, and the agent's last turn still ended on the limit.
+      expect(answer).toBe("sent");
+      expect(t.timelines.get(AGENT)!.filter((row) => row.item.type === "assistant_message")).toHaveLength(2);
+    });
+
+    it("does the same for a limit of the agent's model's own window", async () => {
+      const fable = "You've hit your Fable limit";
+      const t = await stopped({}, { id: "weekly_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: inHours(30) }, fable);
+      expect((await t.waits())[AGENT]).toMatchObject({ scope: "fable" });
+      const answer = await written(t, fable);
+      expect((await t.waits())[AGENT]).toMatchObject({ scope: "fable" });
+
+      t.readings.set(null, [{ id: "weekly_fable", label: "Weekly · Fable", usedPercent: 0, resetsAt: inHours(200) }]);
+      await t.store.update((draft) => {
+        draft.accounts.find((entry) => entry.id === WORK)!.modelLimits = {};
+      });
+      await t.service.refreshUsage(WORK, true);
+      await t.resume();
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
+      expect(answer).toBe("sent");
+    });
+
+    it("lets a prompt to an agent stopped at the limit reach Claude, so a reset spent from its account button still carries it on", async () => {
+      const t = await stopped({ prefs: {}, redeemReset: () => ({ outcome: "reset" as const, message: "Limits reset.", left: 0 }) });
+      const answer = await written(t);
+      expect(await redeem(t)).toMatchObject({ outcome: "reset", continued: true });
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
+      expect(answer).toBe("sent");
+    });
+
+    it("still refuses a prompt past a maximum once the account has room for Claude to take it", async () => {
+      const t = await stopped();
+      // The 5-hour window reset; the weekly one is past its 90% maximum.
+      t.readings.set(null, [
+        { id: "five_hour", label: "5-hour", usedPercent: 10, resetsAt: inHours(5) },
+        { id: "seven_day", label: "Weekly", usedPercent: 95, resetsAt: inHours(30) },
+      ]);
+      await t.reset(WORK);
+      await t.service.refreshUsage(WORK, true);
+      expect(await written(t)).toBe("work is at its ZeroSub maximum for Weekly (90%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.");
+      // Paseo keeps it as the user's message, and no turn ran.
+      expect(t.timelines.get(AGENT)!.at(-1)?.item).toMatchObject({ type: "user_message", text: "Are you still there?" });
+      expect(t.timelines.get(AGENT)!.filter((row) => row.item.type === "assistant_message")).toHaveLength(1);
+      await t.resume();
+      expect(t.sent).toEqual([]);
     });
   });
 });

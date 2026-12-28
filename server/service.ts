@@ -110,7 +110,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, refusedByProvider, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -2054,23 +2054,41 @@ export class Service {
     return at;
   }
 
+  /**
+   * Paseo's `agent.prompt.before`: refuses a prompt to an agent whose account is at a quota maximum.
+   * Only that refuses one. When ZeroSub can't tell (its registry can't be read, say), the prompt goes
+   * ahead, as it would on a Paseo without the hook.
+   */
   async checkPromptQuota(
     request: { agentId: string; provider: string; model: string | null },
     context: PluginHookContext,
   ): Promise<void> {
+    const refusal = await this.promptRefusal(request, context).catch((error: unknown) => {
+      log(`could not check ${request.agentId}'s prompt against its account's quota maximums; sending it`, error);
+      return null;
+    });
+    if (refusal) throw new Error(refusal);
+  }
+
+  private async promptRefusal(request: { agentId: string; provider: string; model: string | null }, context: PluginHookContext): Promise<string | null> {
     const family = (await this.families.resolve(context.paseo))[request.provider];
-    if (!family) return;
+    if (!family) return null;
     const state = await this.store.read();
     const account = findAccount(state, this.runningOn(state, request.agentId, family));
-    if (!account?.quotaCeilings) return;
+    if (!account?.quotaCeilings) return null;
     await this.loadingReadings;
     const model = request.model ?? this.agentModels.get(request.agentId) ?? null;
     const usage = this.usage.get(account.id);
-    if (usage && Date.parse(usage.fetchedAt) < (this.lastRedeemAt.get(account.id) ?? 0)) return;
-    const ceiling = quotaCeilingHit(account, usage, Date.now(), model);
-    if (ceiling) {
-      throw new Error(`${account.label} is at its ZeroSub maximum for ${ceiling.label} (${account.quotaCeilings[ceiling.id]}%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.`);
-    }
+    if (usage && Date.parse(usage.fetchedAt) < (this.lastRedeemAt.get(account.id) ?? 0)) return null;
+    const now = Date.now();
+    // At a limit of the provider's own, the provider refuses the prompt anyway, so it spends nothing
+    // past the maximum, and its refusal is what failover, waiting for room and a reset's follow-up
+    // read. Paseo keeps a prompt refused here in the timeline as the user's message, which would read
+    // as someone writing to the agent since its limit, and hide that limit from its last turn.
+    if (refusedByProvider(account, usage, now, model)) return null;
+    const ceiling = quotaCeilingHit(account, usage, now, model);
+    if (!ceiling) return null;
+    return `${account.label} is at its ZeroSub maximum for ${ceiling.label} (${account.quotaCeilings[ceiling.id]}%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.`;
   }
 
   /** A turn uses the account from its first token, so a long one keeps its usage fresh too. */
