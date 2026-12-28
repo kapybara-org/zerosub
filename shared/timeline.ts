@@ -60,6 +60,17 @@ export const SwitchRowSchema = z.object({
    * left it there on purpose. Absent otherwise, and on rows from older servers.
    */
   allowLimited: z.literal(true).optional(),
+  /**
+   * On an `exhausted` row that `stayed`: with "Continue agents when a limit resets" on, the agent
+   * waits, and ZeroSub sends it the follow-up by itself once an account has room. A later turn of the
+   * agent, or a later row, supersedes it. Absent otherwise, and on rows from older servers.
+   */
+  continuesLater: z.literal(true).optional(),
+  /**
+   * That follow-up went out: on a `limit` row, `stayed` where the agent now runs (`to`), or `continued`
+   * in `continuedIn` for a ChatGPT task carried on in the tab for the account with room. Absent otherwise.
+   */
+  resumed: z.literal(true).optional(),
   detail: z.string().nullable().default(null),
   at: z.string(),
 });

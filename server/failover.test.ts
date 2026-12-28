@@ -1354,6 +1354,15 @@ describe("forking to the other provider", () => {
     expect(notes.at(-1)).toMatchObject({ outcome: "continued", toFamily: "codex", to: "hello", continuedIn: { agentId: fork?.agentId } });
   });
 
+  it("doesn't also wait for a Claude account to have room once the fork carries the work on", async () => {
+    const { store, created, notes, limitTurn } = await setUpFork("bypassPermissions", [], {}, [], { prefs: { continueAfterReset: true } });
+    await limitTurn();
+    expect(created).toHaveLength(1);
+    expect(notes.at(-1)).toMatchObject({ reason: "exhausted", outcome: "continued" });
+    expect(notes.at(-1)).not.toHaveProperty("continuesLater");
+    expect((await store.read()).waits).toEqual({});
+  });
+
   it("opens a ChatGPT fork on a limited subscription with a usable banked reset before a paid Azure account", async () => {
     const prefs = { paidApiFallback: true, autoRedeem: true };
     const limit = { limitedUntil: inFuture(), limitKind: "window" as const, limitedAt: new Date().toISOString() };

@@ -129,6 +129,7 @@ import {
   type StoredAccount,
   type StoredState,
   type TimelineMark,
+  type Wait,
 } from "./state";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -211,6 +212,15 @@ const PACING_MOVES_PER_PASS = 3;
 /** A pacing pass leaves an agent idle longer than this where it is. */
 const PACING_MOVE_MAX_IDLE_MS = 24 * 60 * 60_000;
 /**
+ * The most waiting agents one upkeep carries on once an account has room (see `resumeWaiting`), so a
+ * window that just reset isn't spent all at once; the next upkeep, 30 s later, takes more.
+ */
+const RESUMES_PER_PASS = 3;
+/** An agent waiting for an account to have room is given up on after this long: a week's window has reset by then. */
+const WAIT_MAX_MS = 8 * 24 * 60 * 60_000;
+/** How many upkeeps in a run try to carry a waiting agent on when its follow-up can't be sent, before its timeline says so. */
+const RESUME_TRIES = 3;
+/**
  * How long an RPC that moves agents or spends a reset waits for that before answering, since Paseo
  * gives up on an RPC after 30 s. The work carries on, and timeline notes and the state say how it went.
  */
@@ -239,6 +249,7 @@ const DEFAULT_PREFERENCES: Preferences = {
   autoSwitch: true,
   autoContinue: true,
   continuePrompt: DEFAULT_CONTINUE_PROMPT,
+  continueAfterReset: false,
   moveAgentsOnDefaultChange: true,
   balanceNewAgents: false,
   shareMcpSignIns: false,
@@ -690,6 +701,12 @@ export class Service {
   /** This agent already failed to resume on the other account, so the next limit uses a new tab. */
   private readonly sameConversationBlocked = new Set<string>();
   private aligning = false;
+  /** A pass carrying on agents that wait for an account to have room is running (see `resumeWaiting`). */
+  private resuming = false;
+  /** Agents that pass has claimed to carry on, their waits possibly taken already (see `resumeOne`). */
+  private readonly carrying = new Set<string>();
+  /** Upkeeps this run whose follow-up for a waiting agent couldn't be sent, by agent (see `resumeFailed`). */
+  private readonly resumeFailures = new Map<string, number>();
   /**
    * Default changes pinning open agents right now. Until they're pinned, an agent that follows the
    * default looks due to move, so moves nobody asked for (alignment, waiting switches) hold off.
@@ -792,9 +809,13 @@ export class Service {
 
   setPreferences(prefs: Preferences): void {
     const routingChanged = prefs.autoSwitch !== this.prefs.autoSwitch || prefs.paidApiFallback !== this.prefs.paidApiFallback;
+    const resumed = this.resumes();
     this.prefs = prefs;
     setShareMcpSignIns(prefs.shareMcpSignIns);
     setClaudeMains(prefs.routeClaudeConfigDirs);
+    // Turned off (or a switch it needs), agents waiting for an account to have room are forgotten:
+    // turned on again, none of them is carried on.
+    if (resumed && !this.resumes()) void this.forgetWaits().catch((error: unknown) => log("could not forget the agents waiting for an account", error));
     // Whether limited accounts are skipped, and paid API accounts may stand in, decides where agents
     // belong: move them now, not at the next upkeep.
     if (routingChanged && this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
@@ -924,6 +945,7 @@ export class Service {
       this.checkCodexSpeed();
       await this.forgetEndedSessions(this.paseo).catch((error: unknown) => log("could not check which agents closed while ZeroSub was off", error));
       void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
+      void this.resumeWaiting(this.paseo).catch((error: unknown) => log("carrying on agents that waited for an account failed", error));
       await this.cleanUpHomes(this.paseo);
     }
   }
@@ -2032,6 +2054,8 @@ export class Service {
   async onTurnStarted(agent: { id: string; provider: string }, context: PluginHookContext): Promise<void> {
     this.turnStartedAt.set(agent.id, this.noteTurn(agent.id));
     this.attach(context.paseo);
+    // In use again, it no longer waits for an account to have room (see `resumeWaiting`).
+    await this.forgetWait(agent.id).catch((error: unknown) => log(`could not forget that ${agent.id} waited for an account`, error));
     const family = (await this.families.resolve(context.paseo))[agent.provider];
     if (!family) return;
     const state = await this.store.read();
@@ -2209,9 +2233,12 @@ export class Service {
     this.switchGuard.forget(agentId);
     this.guardNoticeAt.delete(agentId);
     this.guardNoticeAt.delete(`${agentId}:elsewhere`);
-    if (!(await this.store.read()).sessions[agentId]) return;
+    const recorded = await this.store.read();
+    if (!recorded.sessions[agentId] && !recorded.waits[agentId]) return;
     await this.store.update((draft) => {
       delete draft.sessions[agentId];
+      // Put away, it isn't carried on once an account has room either (see `resumeWaiting`).
+      delete draft.waits[agentId];
     });
   }
 
@@ -2622,7 +2649,18 @@ export class Service {
       } else if (otherFamily && mostAvailable(latest, otherFamily, (id) => this.usage.get(id), now, new Set(), this.prefs.paidApiFallback)) {
         detail = `Or continue on ${FAMILY_LABEL[otherFamily]} in a new agent from the account button.`;
       }
-      await this.appendRow(paseo, agentId, { ...base, to: account.label, reason: "exhausted", outcome: "stayed", detail: joinDetails(autoModeSkip, detail) });
+      // Opt-in: nothing else takes the work, so the agent waits for an account to have room and gets
+      // the follow-up then (see `resumeWaiting`). The row only says so once the wait is saved.
+      const continuesLater = this.waitsForRoom(family, account, problem, (await this.store.read()).bindings[agentId]) &&
+        (await this.noteWait(agentId, family, account, problem.kind === "limit" ? problem.hit.scope : null, endedAt));
+      await this.appendRow(paseo, agentId, {
+        ...base,
+        to: account.label,
+        reason: "exhausted",
+        outcome: "stayed",
+        detail: joinDetails(autoModeSkip, detail),
+        ...(continuesLater ? { continuesLater: true as const } : {}),
+      });
       return;
     }
 
@@ -2668,15 +2706,7 @@ export class Service {
       return;
     }
     const paid = isPaidStandIn(next, this.prefs.paidApiFallback);
-    const why =
-      (reason === "limit"
-        ? `its ${FAMILY_LABEL[family]} account (${account.label}) reached its usage limit`
-        : `its ${FAMILY_LABEL[family]} account (${account.label}) was signed out`) +
-      (paid
-        ? ` and every other ChatGPT account is out too, so it moved to ${
-            isAzureAccount(next) ? `Azure OpenAI (${next.label}, a paid API billed per token)` : `an OpenAI API key (${next.label}, billed per use)`
-          }`
-        : "");
+    const why = handOffReason(family, account.label, reason, next, paid);
     try {
       const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto", endedAt);
       this.switchGuard.note(agentId, now);
@@ -2944,6 +2974,19 @@ export class Service {
 
   private async continueAfterReset(paseo: PaseoApi, agentId: string, account: StoredAccount, detail: string): Promise<boolean> {
     if (!this.prefs.autoContinue) return false;
+    // While it waits for an account to have room, a pass carrying it on may have it just now (see
+    // `resumeWaiting`), its wait already taken: only one of them sends the follow-up.
+    const contested = (await this.store.read()).waits[agentId] !== undefined || this.carrying.has(agentId);
+    const release = contested ? this.tryClaim(agentId) : () => undefined;
+    if (!release) return false;
+    try {
+      return await this.carryOnAfterReset(paseo, agentId, account, detail);
+    } finally {
+      release();
+    }
+  }
+
+  private async carryOnAfterReset(paseo: PaseoApi, agentId: string, account: StoredAccount, detail: string): Promise<boolean> {
     const info = await agentInfo(paseo, agentId);
     if (!info || info.archived || !settled(info.status)) return false;
     if (this.runningOn(await this.store.read(), agentId, account.family) !== account.id) return false;
@@ -2954,6 +2997,8 @@ export class Service {
       await this.noteElsewhere(paseo, agentId, account, "limit", null, elsewhere, "resume");
       return false;
     }
+    // The reset carries it on now, so it no longer waits for an account to have room.
+    await this.forgetWait(agentId);
     const at = new Date().toISOString();
     await this.appendRow(paseo, agentId, {
       family: account.family,
@@ -3055,6 +3100,310 @@ export class Service {
     if (this.turnAt.get(agentId) !== endedAt) return false;
     const info = await agentInfo(paseo, agentId);
     return info !== null && !info.archived && info.status !== "closed";
+  }
+
+  // ------------------------------------------------------------------ waiting for an account with room
+
+  /**
+   * Whether agents a limit stopped with every account of their provider out wait to be carried on
+   * (`continueAfterReset`), which needs automatic switching and its follow-up on too.
+   */
+  private resumes(): boolean {
+    return this.prefs.continueAfterReset && this.prefs.autoSwitch && this.prefs.autoContinue;
+  }
+
+  /**
+   * Whether an agent a limit stopped on `account`, with nothing else to take its work, waits for an
+   * account to have room: a Claude or ChatGPT agent stopped by a 5-hour, weekly or one model's window
+   * of a subscription. A spend limit has no reset to wait for, and a paid API account no window. One
+   * pinned with `allowLimited` never waits, even once a quota maximum moves it off: its work is
+   * someone else's to place.
+   */
+  private waitsForRoom(family: Family, account: StoredAccount, problem: Problem, binding: Binding | undefined): boolean {
+    return this.resumes() && (family === "claude" || family === "codex") && account.auth !== "api" && !onCodexApiKey(account) &&
+      problem.kind === "limit" && problem.hit.kind === "window" && binding?.allowLimited !== true;
+  }
+
+  /** Saves that the agent waits for an account to have room; false when that couldn't be saved. */
+  private async noteWait(agentId: string, family: Family, account: StoredAccount, scope: string | null | undefined, endedAt: number): Promise<boolean> {
+    const wait: Wait = { family, accountId: account.id, stoppedAt: new Date(endedAt).toISOString(), ...(scope ? { scope } : {}) };
+    try {
+      await this.store.update((draft) => {
+        draft.waits[agentId] = wait;
+      });
+      return true;
+    } catch (error) {
+      log(`could not save that ${agentId} waits for an account to have room`, error);
+      return false;
+    }
+  }
+
+  /** The agent no longer waits for an account to have room: someone took it over, or put it away. */
+  private async forgetWait(agentId: string): Promise<void> {
+    if (!(await this.store.read()).waits[agentId]) return;
+    await this.store.update((draft) => {
+      delete draft.waits[agentId];
+    });
+  }
+
+  private async forgetWaits(): Promise<void> {
+    // Not read first: a wait being saved just now isn't in a read yet, and this update goes after it.
+    await this.store.update((draft) => {
+      draft.waits = {};
+    });
+  }
+
+  /** Takes the agent's wait off the record, unless it's no longer `wait` (a later stop replaced it, say): true once it's gone. */
+  private async takeWait(agentId: string, wait: Wait): Promise<boolean> {
+    if (!isDeepStrictEqual((await this.store.read()).waits[agentId], wait)) return false;
+    let taken = false;
+    await this.store.update((draft) => {
+      if (!isDeepStrictEqual(draft.waits[agentId], wait)) return;
+      delete draft.waits[agentId];
+      taken = true;
+    });
+    return taken;
+  }
+
+  /**
+   * Someone used the agent after the turn its limit stopped ended (`stoppedAt`): this run saw a turn of
+   * it start or end since, or Paseo has a newer message for it, one sent while ZeroSub was off included.
+   */
+  private usedSince(agentId: string, info: AgentInfo, stoppedAt: number): boolean {
+    const noted = this.turnAt.get(agentId);
+    return (noted !== undefined && noted !== stoppedAt) || info.lastMessageAt > stoppedAt;
+  }
+
+  /** The account the agent's next turn would run on: where its session is open, or, closed, wherever routing opens it. */
+  private nextTurnOn(state: StoredState, agentId: string, family: Family, info: AgentInfo): string | undefined {
+    if (isLive(info.status)) return this.runningOn(state, agentId, family);
+    return this.targetFor(state, agentId, family, this.standingIn(state, agentId, family, false));
+  }
+
+  /**
+   * Carries on agents waiting for an account to have room (see `WaitSchema`), oldest stop first and at
+   * most RESUMES_PER_PASS an upkeep. While every account an agent could use is still out, nothing is
+   * looked up. One whose next turn would run on an account with room gets the follow-up there: where
+   * its session is open, or, closed (after a restart, say), wherever routing opens it, since the send
+   * reopens it. A Claude agent still open on an account at its limit is moved by alignment
+   * (`alignSessions`), which waits for its background work as it always does, and gets the follow-up
+   * on a later pass. A ChatGPT thread can't move, so its task carries on in its tab for an account with
+   * room, as failover's would, always a tab: a same-conversation reload belongs to a limit as it ends.
+   * A parent waiting on a sub-agent that waits too goes after it, and once the sub-agent carries on
+   * where it is, the parent waits for its result instead, which wakes it.
+   */
+  private async resumeWaiting(paseo: PaseoApi): Promise<void> {
+    if (!this.resumes() || this.resuming || this.stopped) return;
+    const waits = Object.entries((await this.store.read()).waits);
+    if (waits.length === 0) return;
+    this.resuming = true;
+    try {
+      const families = await this.families.resolve(paseo);
+      const seen = new Map<string, AgentInfo | null | undefined>();
+      const lookUp = async (agentId: string): Promise<AgentInfo | null | undefined> => {
+        if (!seen.has(agentId)) seen.set(agentId, await findAgent(paseo, agentId));
+        return seen.get(agentId);
+      };
+      // Which agents waited as the pass began: a sub-agent carried on during it still holds its parent back.
+      const waiting = new Set(waits.map(([agentId]) => agentId));
+      waits.sort(([, left], [, right]) => Date.parse(left.stoppedAt) - Date.parse(right.stoppedAt));
+      let resumed = 0;
+      for (const [agentId, wait] of waits) {
+        if (resumed >= RESUMES_PER_PASS || !this.resumes() || this.stopped) return;
+        if (await this.resumeOne(paseo, agentId, wait, families, lookUp, waiting)) resumed += 1;
+      }
+    } finally {
+      this.resuming = false;
+    }
+  }
+
+  /** One waiting agent's turn in `resumeWaiting`: true once it was carried on. */
+  private async resumeOne(
+    paseo: PaseoApi,
+    agentId: string,
+    wait: Wait,
+    families: Record<string, Family>,
+    lookUp: (agentId: string) => Promise<AgentInfo | null | undefined>,
+    waiting: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const { family } = wait;
+    const stoppedAt = Date.parse(wait.stoppedAt);
+    const drop = async (why: string): Promise<false> => {
+      console.log(`[ZeroSub] ${agentId} no longer waits for an account to have room: ${why}`);
+      this.resumeFailures.delete(agentId);
+      await this.takeWait(agentId, wait);
+      return false;
+    };
+    const state = await this.store.read();
+    // Ended or replaced earlier in this pass (its sub-agent carried on, say).
+    if (!isDeepStrictEqual(state.waits[agentId], wait)) return false;
+    if (!(Date.now() - stoppedAt < WAIT_MAX_MS)) return drop("it has waited 8 days");
+    const now = Date.now();
+    // Nothing to look up while every account it could be carried on on is still out, or while its
+    // provider's CLI isn't there to run the follow-up.
+    const open = (account: StoredAccount) =>
+      canStandIn(account, now) || (this.prefs.paidApiFallback && isPaidStandIn(account, true) && isUsable(account, now));
+    if (this.availability.get(family)?.ok === false || !accountsOf(state, family).some(open)) return false;
+    const info = await lookUp(agentId);
+    // Paseo couldn't say: it's asked again at the next upkeep.
+    if (info === undefined) return false;
+    if (info === null || info.archived) return drop("it was archived or deleted");
+    if (families[info.provider] !== family) return drop("it no longer runs on this provider");
+    if (this.usedSince(agentId, info, stoppedAt)) return drop("it was used since its limit");
+    // In a turn, or asking for permission: looked at again once it stops.
+    if (busy(info) || info.asking) return false;
+    if (state.bindings[agentId]?.allowLimited) return drop("it's pinned to its account past the limit");
+    const elsewhere = this.adapters[family].portable ? null : await this.continuations.continuesElsewhere(paseo, agentId).catch(() => undefined);
+    if (elsewhere === undefined) return false;
+    if (elsewhere) return drop(`its task continues in ${elsewhere.agentId}`);
+    this.noteModel(info);
+    if (wait.scope) this.rememberScope(agentId, wait.scope);
+    this.agentModes.set(agentId, info.modeId);
+    const model = this.agentModels.get(agentId);
+    const roomy = (account: StoredAccount | undefined): account is StoredAccount =>
+      account?.family === family && isUsable(account, Date.now(), model, this.usage.get(account.id));
+    const on = this.nextTurnOn(state, agentId, family, info);
+    let target = findAccount(state, on);
+    let handOff = false;
+    if (!roomy(target)) {
+      // A Claude agent is moved first (see above). A ChatGPT task carries on in its tab for an account with room.
+      if (this.adapters[family].portable || !HAND_OFF[family]) return false;
+      const scoped = this.agentState(state, agentId);
+      const out = new Set([on ?? wait.accountId]);
+      target =
+        mostAvailable(scoped, family, (id) => this.usage.get(id), now, out, false, this.pacing(now), model) ??
+        (this.prefs.paidApiFallback ? mostAvailable(scoped, family, (id) => this.usage.get(id), now, out, true, undefined, model) : undefined);
+      if (!target) return false;
+      handOff = true;
+    }
+    // A sub-agent that waits too goes first: once it's done, its result wakes this one.
+    if (info.waitingOn > 0) {
+      for (const otherId of waiting) {
+        if (otherId !== agentId && (await lookUp(otherId))?.parentId === agentId) return false;
+      }
+    }
+    // This run saw no turn of it (it waited across a restart): its timeline has to show that its last
+    // turn still ended on the limit, which no message shows when something else started a turn.
+    if (!this.turnAt.has(agentId)) {
+      const hit = await this.lastTurnHitLimit(paseo, agentId, family);
+      if (hit === null) return false;
+      if (!hit) return drop("a later turn of it ended otherwise");
+    }
+    if (!this.switchGuard.allows(agentId, Date.now())) return false;
+    const release = this.tryClaim(agentId);
+    if (!release) return false;
+    this.carrying.add(agentId);
+    try {
+      // Its room may rest on a guessed reset time: a fresh reading says for sure, and marks a full window again.
+      await withTimeout(this.refreshUsage(target.id, true), 12_000);
+      if (!roomy(findAccount(await this.store.read(), target.id))) return false;
+      const marker = this.turnAt.get(agentId);
+      if (!(await this.takeWait(agentId, wait))) return false;
+      // Looked at once more right before the follow-up, which would cut short a turn that has just
+      // started, or unarchive the agent: the reading and saving took a while.
+      const fresh = await this.store.read();
+      const latest = await findAgent(paseo, agentId);
+      if (latest === undefined || (latest && this.nextTurnOn(fresh, agentId, family, latest) !== on)) {
+        // Paseo couldn't say, or it would run elsewhere now: a later pass looks again.
+        await this.restoreWait(agentId, wait);
+        return false;
+      }
+      if (latest === null || latest.archived || busy(latest) || latest.asking || this.usedSince(agentId, latest, stoppedAt) ||
+          this.turnAt.get(agentId) !== marker || !this.resumes()) {
+        console.log(`[ZeroSub] not carrying ${agentId} on: it was used or put away meanwhile`);
+        return false;
+      }
+      const at = new Date().toISOString();
+      const base = { family, toFamily: null, toProvider: null, at };
+      if (!handOff) {
+        const failure = await paseo.agents.ref(agentId).send(this.prefs.continuePrompt).then(() => null, (error: unknown) => ({ error }));
+        if (failure) {
+          return this.resumeFailed(paseo, agentId, wait, failure.error, { ...base, from: target.label, to: target.label }, (message) =>
+            `ZeroSub couldn't send it the follow-up: ${message}. Write to it to carry on.`);
+        }
+        console.log(`[ZeroSub] ${target.label} has room; carried ${agentId} on`);
+        this.resumeFailures.delete(agentId);
+        this.switchGuard.note(agentId, Date.now());
+        this.notePlacement(target.id, Date.now());
+        await this.appendRow(paseo, agentId, {
+          ...base, from: target.label, to: target.label, reason: "limit", resetsAt: null,
+          continued: true, continuedIn: null, outcome: "stayed", resumed: true, detail: null,
+        });
+        await this.parentWaitsOn(latest, lookUp);
+        return true;
+      }
+      const from = findAccount(fresh, on) ?? findAccount(fresh, wait.accountId);
+      const paid = isPaidStandIn(target, this.prefs.paidApiFallback);
+      const destination = target;
+      try {
+        // A hand-off's new tab counts itself as it opens.
+        const continuation = await this.continueElsewhere(paseo, agentId, destination, handOffReason(family, from?.label ?? destination.label, "limit", destination, paid), undefined, "auto");
+        console.log(`[ZeroSub] ${destination.label} has room; ${agentId}'s task carries on in ${continuation.agentId}`);
+        this.resumeFailures.delete(agentId);
+        this.switchGuard.note(agentId, Date.now());
+        await this.appendRow(paseo, agentId, {
+          ...base, from: from?.label ?? null, to: destination.label, reason: "limit", resetsAt: null,
+          continued: true, continuedIn: continuation, outcome: "continued", resumed: true, detail: paid ? paidFallbackNote(destination) : null,
+        });
+        return true;
+      } catch (error) {
+        return this.resumeFailed(paseo, agentId, wait, error, { ...base, from: from?.label ?? null, to: destination.label }, (message) =>
+          `Couldn't continue on ${destination.label}: ${message}`);
+      }
+    } finally {
+      this.carrying.delete(agentId);
+      release();
+    }
+  }
+
+  /**
+   * A follow-up that couldn't be sent, or a hand-off that failed. A hand-off sends its prompt at most
+   * once, and a follow-up that did arrive starts a turn, which ends the wait, so the wait goes back for
+   * a later pass, unless a later stop replaced it, up to RESUME_TRIES times a run. Then the agent's
+   * timeline says why it didn't carry on.
+   */
+  private async resumeFailed(
+    paseo: PaseoApi,
+    agentId: string,
+    wait: Wait,
+    error: unknown,
+    row: Pick<SwitchRow, "family" | "from" | "to" | "toFamily" | "toProvider" | "at">,
+    detail: (message: string) => string,
+  ): Promise<false> {
+    log(`could not carry ${agentId} on`, error);
+    const tries = (this.resumeFailures.get(agentId) ?? 0) + 1;
+    if (tries < RESUME_TRIES && this.resumes()) {
+      this.resumeFailures.set(agentId, tries);
+      await this.restoreWait(agentId, wait);
+      return false;
+    }
+    this.resumeFailures.delete(agentId);
+    await this.appendRow(paseo, agentId, {
+      ...row, reason: "limit", resetsAt: null, continued: false, continuedIn: null, outcome: "stayed", detail: detail(describe(error).replace(/\.$/, "")),
+    });
+    return false;
+  }
+
+  /** Puts a wait taken for a follow-up that didn't go out back, unless a later stop has replaced it meanwhile. */
+  private async restoreWait(agentId: string, wait: Wait): Promise<void> {
+    if (!this.resumes()) return;
+    await this.store.update((draft) => {
+      draft.waits[agentId] ??= wait;
+    });
+  }
+
+  /**
+   * Once a sub-agent is carried on where it is, a parent waiting on it waits for its result instead,
+   * which wakes it: a follow-up would prod it in the middle of that wait. A sub-agent's task carried on
+   * in a new tab is another matter: Paseo doesn't tell the parent when that tab finishes.
+   */
+  private async parentWaitsOn(child: AgentInfo, lookUp: (agentId: string) => Promise<AgentInfo | null | undefined>): Promise<void> {
+    const parentId = child.parentId;
+    const wait = parentId ? (await this.store.read()).waits[parentId] : undefined;
+    if (!parentId || !wait || !((await lookUp(parentId))?.waitingOn ?? 0)) return;
+    if (await this.takeWait(parentId, wait)) {
+      console.log(`[ZeroSub] ${parentId} no longer waits for an account to have room: its sub-agent ${child.id} carries on, and its result wakes it`);
+    }
   }
 
   /**
@@ -3998,6 +4347,8 @@ export class Service {
       result = await this.forkToOtherProvider(paseo, agentId, family, undefined, "user");
     }
     if ("skipped" in result) throw new Error(result.skipped);
+    // Its work goes on in the fork now: carried on here too, it would be done twice.
+    await this.forgetWait(agentId);
     const state = await this.store.read();
     await this.appendRow(paseo, agentId, {
       family,
@@ -5018,6 +5369,7 @@ export class Service {
       counts.set(accountId, (counts.get(accountId) ?? 0) + 1);
       const current = live ? this.runningOn(state, agent.id, family) : undefined;
       const binding = state.bindings[agent.id];
+      const wait = state.waits[agent.id];
       const pending = current && current !== accountId ? current : null;
       routes.push({
         agentId: agent.id,
@@ -5034,6 +5386,9 @@ export class Service {
         waiting: !pending ? null : this.movesWhen(state, agent, family, pending, accountId, canReopen, now),
         movable: this.adapters[family].portable || !agent.hasHistory,
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
+        // Rows in its timeline stay as written: this says whether the wait still stands, one whose
+        // agent was written to since included, before an upkeep finds that out.
+        ...(wait && this.resumes() && !this.usedSince(agent.id, agent, Date.parse(wait.stoppedAt)) ? { continuesLater: true } : {}),
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
         ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
@@ -5588,6 +5943,9 @@ export class Service {
       const scope = Object.entries(target.modelLimits).find(([name, limit]) => Date.parse(limit.until) > now && scopeCoversModel(name, model))?.[0];
       if (scope && !allowLimited) throw new Error(limitedModelPick(target.label, scope));
     }
+    // Someone picked its account (or pinned it past the limit): it's theirs to carry on now, not
+    // ZeroSub's once an account has room (see `resumeWaiting`).
+    await this.forgetWait(agentId);
 
     if (!adapter.portable) {
       if (info.status === "running" || info.status === "initializing") {
@@ -5894,6 +6252,8 @@ export class Service {
             // Counted once it has changed accounts, wherever it landed.
             this.switchGuard.note(agentId, Date.now());
             this.notePlacement(liveOn ?? target.id, Date.now());
+            // The plugin that moved it carries it on, so ZeroSub doesn't as well (see `resumeWaiting`).
+            await this.forgetWait(agentId);
             await this.appendRow(paseo, agentId, await this.landed(row, agentId));
             if (liveOn === target.id) return reply("moved", null, null, { stopped: ended });
             const there = findAccount(after, liveOn)?.label ?? liveOn;
@@ -5901,6 +6261,8 @@ export class Service {
           }
           if (result.outcome === "failed" && result.timedOut) {
             // The reload may yet open: the binding stays, and the row says the move is still to come.
+            // The plugin that moved it carries it on then, as one that landed (see above).
+            await this.forgetWait(agentId);
             await this.noteOutcome(paseo, agentId, row, result);
             return reply("pending", null, "The reload is taking a while. The agent's timeline and zerosub.state say where it lands.", { stopped: ended });
           }
@@ -7547,6 +7909,20 @@ function autoModeRefusedNote(label: string): string {
 function joinDetails(...details: Array<string | null>): string | null {
   const text = details.filter((detail): detail is string => !!detail).join(" ");
   return text || null;
+}
+
+/** Why a task carries on in a new agent on `next`, as the hand-off tells that agent. */
+function handOffReason(family: Family, from: string, reason: "limit" | "signed_out", next: StoredAccount, paid: boolean): string {
+  return (
+    (reason === "limit"
+      ? `its ${FAMILY_LABEL[family]} account (${from}) reached its usage limit`
+      : `its ${FAMILY_LABEL[family]} account (${from}) was signed out`) +
+    (paid
+      ? ` and every other ChatGPT account is out too, so it moved to ${
+          isAzureAccount(next) ? `Azure OpenAI (${next.label}, a paid API billed per token)` : `an OpenAI API key (${next.label}, billed per use)`
+        }`
+      : "")
+  );
 }
 
 /** What to do when Claude Code finds the agent's model missing in a Bedrock account's region. */

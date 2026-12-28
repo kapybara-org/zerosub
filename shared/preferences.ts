@@ -16,6 +16,14 @@ export const preferences = defineSettings({
     autoContinue: z.boolean().default(true),
     continuePrompt: z.string().trim().min(1).max(500).default(DEFAULT_CONTINUE_PROMPT),
     /**
+     * Off unless turned on, and only with `autoSwitch` and `autoContinue` on too. A Claude or ChatGPT
+     * agent a 5-hour, weekly or one model's limit stopped, with nothing to take its work (no other
+     * account, banked reset, paid account or fork), waits for an account to have room and gets the
+     * follow-up then (in place, or in a ChatGPT task's tab for the account with room), unless someone
+     * wrote to it, archived it or moved it first. Turned off, agents waiting are forgotten.
+     */
+    continueAfterReset: z.boolean().default(false),
+    /**
      * When the default account changes, open agents that follow it move to the new one. Off, each
      * stays pinned to the account it runs on (so it stays there when it next opens too), unless that
      * account can't be used right now, and the new default is for new agents and ones that aren't
