@@ -1,7 +1,7 @@
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { AccountView } from "../shared/model";
-import { addApiAccount } from "../shared/rpc";
+import { addApiAccount, updateApiAccount } from "../shared/rpc";
 import { ApiAccountForm } from "./api-account";
 
 // As in screens.test.ts: no React Native renderer, so a step is called as the function it is, with
@@ -114,5 +114,32 @@ describe("a new Claude API account's form", () => {
       disableNonessentialTraffic: false,
     });
     await vi.waitFor(() => expect(done).toHaveBeenCalledWith("claude-new"));
+  });
+});
+
+describe("an OpenAI API key's form, opened from its card", () => {
+  it("asks for the key only, says when it stands in, and saves it as an API key on OpenAI's API", async () => {
+    const store = { rpc: vi.fn(async () => ({ ok: true })), refresh: vi.fn(async () => undefined), state: { paidApiFallback: true } };
+    const api = { keyKind: "api_key", keyHint: "2222", baseUrl: null, disableTelemetry: false, disableErrorReporting: false, disableNonessentialTraffic: false };
+    const account = { id: "codex-key", family: "codex", label: "OpenAI", auth: "api", api } as unknown as AccountView;
+    const done = vi.fn();
+    const fill = mount(ApiAccountForm, { theme, store, account, onDone: done, onCancel: () => undefined } as never);
+    const fields = [...elements(fill())].filter((element) => ["TextInput", "SettingsSelect", "SettingsSwitch"].includes(element.type as string));
+    expect(fields.map((element) => element.props.accessibilityLabel)).toEqual(["API key"]);
+    expect(fields[0]!.props.placeholder).toBe("Leave empty to keep the current one (…2222)");
+    expect(textOf(fill())).not.toContain("Anthropic");
+    expect(textOf(fill())).toContain("moves ChatGPT agents onto it by itself only when every ChatGPT subscription account is out");
+    (fields[0]!.props.onChangeText as (text: string) => void)(" sk-proj-new-key ");
+    await (find(fill(), (element) => element.type === "Button" && element.props.label === "Save").props.onPress as () => Promise<void>)();
+    expect(store.rpc).toHaveBeenCalledWith(updateApiAccount, {
+      accountId: "codex-key",
+      keyKind: "api_key",
+      key: "sk-proj-new-key",
+      baseUrl: "",
+      disableTelemetry: false,
+      disableErrorReporting: false,
+      disableNonessentialTraffic: false,
+    });
+    await vi.waitFor(() => expect(done).toHaveBeenCalledWith("codex-key"));
   });
 });

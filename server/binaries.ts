@@ -52,20 +52,65 @@ export function cursorBinary(): Promise<string | null> {
   return acpBinary("cursor");
 }
 
+/**
+ * The Antigravity binary (`agy`) Paseo launches: the routed built-in `antigravity` provider's command
+ * when set, else a custom ACP Antigravity provider's binary, else `"agy"` on PATH.
+ */
+export async function antigravityBinary(): Promise<string> {
+  try {
+    const config = (await readJson(join(paseoHome(), "config.json"))) as { agents?: { providers?: Record<string, unknown> } } | undefined;
+    const providers = config?.agents?.providers;
+    const routed = familiesFromConfig(providers);
+    if (routed.antigravity === "antigravity") {
+      const entry = providers?.antigravity;
+      const command = entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as { command?: unknown }).command : undefined;
+      if (Array.isArray(command) && typeof command[0] === "string" && command[0] && command.every((part) => typeof part === "string")) {
+        return command[0];
+      }
+    }
+    const binary = acpBinaryFrom(providers, routed, "antigravity");
+    if (binary) return binary;
+  } catch {
+    // Unreadable config: fall back to PATH lookup.
+  }
+  return "agy";
+}
+
+/**
+ * Whether a Paseo provider runs Muse Code, as `familiesFromConfig` routes them: the built-in `muse`
+ * provider unless it's disabled, or a profile that extends it. With the config unreadable, the
+ * built-in one does, as `FamilyResolver` falls back to Paseo's built-in providers.
+ */
+export async function museRouted(): Promise<boolean> {
+  const config = (await readJson(join(paseoHome(), "config.json")).catch(() => undefined)) as
+    | { agents?: { providers?: Record<string, unknown> } }
+    | undefined;
+  return Object.values(familiesFromConfig(config?.agents?.providers)).includes("muse");
+}
+
+function acpBinaryFrom(
+  providers: Record<string, unknown> | undefined,
+  routed: Readonly<Record<string, Family>>,
+  family: Family,
+): string | null {
+  const ids = Object.entries(routed)
+    .filter(([, found]) => found === family)
+    .map(([id]) => id)
+    .sort((a, b) => (a === family ? -1 : b === family ? 1 : 0));
+  for (const id of ids) {
+    const entry = providers?.[id];
+    const binary = acpCommand(family, entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : undefined);
+    if (binary) return binary;
+  }
+  return null;
+}
+
 /** The binary of a custom ACP provider of `family`, preferring the one whose id is the family's. */
 async function acpBinary(family: Family): Promise<string | null> {
   try {
     const config = (await readJson(join(paseoHome(), "config.json"))) as { agents?: { providers?: Record<string, unknown> } } | undefined;
     const providers = config?.agents?.providers;
-    const ids = Object.entries(familiesFromConfig(providers))
-      .filter(([, found]) => found === family)
-      .map(([id]) => id)
-      .sort((a, b) => (a === family ? -1 : b === family ? 1 : 0));
-    for (const id of ids) {
-      const entry = providers?.[id];
-      const binary = acpCommand(family, entry && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : undefined);
-      if (binary) return binary;
-    }
+    return acpBinaryFrom(providers, familiesFromConfig(providers), family);
   } catch {
     // Unreadable config: no provider to go by.
   }

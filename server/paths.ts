@@ -20,6 +20,15 @@ export function homesDir(): string {
   return join(dataDir(), "homes");
 }
 
+/**
+ * Where added Claude accounts get homes in a provider entry's own Claude config folder (see
+ * `claudeMainHome`): one folder per such config folder, never in `homesDir()`, so none reads as a
+ * stray home there.
+ */
+export function mainsDir(): string {
+  return join(dataDir(), "mains");
+}
+
 /** The config directory the Claude CLI uses when `CLAUDE_CONFIG_DIR` is not set. */
 export function mainClaudeDir(): string {
   const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
@@ -70,6 +79,15 @@ export function mainCursorConfigDir(): string {
  */
 export function mainConfigHome(): string {
   return resolve(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"));
+}
+
+/**
+ * Where Muse Code keeps its login (`auth.json`), `settings.json` and `trust.json`: `muse/` in the
+ * daemon's XDG config folder (`mainConfigHome`). Its sessions and caches are in `$XDG_DATA_HOME/muse`,
+ * which an added account's `XDG_CONFIG_HOME` doesn't move.
+ */
+export function mainMuseConfigDir(): string {
+  return join(mainConfigHome(), "muse");
 }
 
 /** Pi's agent directory: `PI_CODING_AGENT_DIR` (a leading `~` is the home folder, as Pi reads it), else `~/.pi/agent`. */
@@ -150,6 +168,18 @@ export async function reachesCliHome(home: string): Promise<boolean> {
 export async function isOwnHome(home: string): Promise<boolean> {
   const path = resolve(home);
   if (!inHomesDir(path) || holdsCliHome(path)) return false;
+  const entry = await lstat(path).catch(() => null);
+  return !entry?.isSymbolicLink();
+}
+
+/**
+ * Whether `home` is a folder ZeroSub made for an account in a provider entry's own Claude config
+ * folder (see `claudeMainHome`): one of its own two levels down in `mainsDir()`, not a link to one
+ * elsewhere, and never a CLI's own home.
+ */
+export async function isOwnMainHome(home: string): Promise<boolean> {
+  const path = resolve(home);
+  if (dirname(dirname(path)) !== mainsDir() || holdsCliHome(path)) return false;
   const entry = await lstat(path).catch(() => null);
   return !entry?.isSymbolicLink();
 }

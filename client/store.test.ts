@@ -69,6 +69,24 @@ describe("createZeroSubStore", () => {
     expect(seen).toHaveLength(1);
   });
 
+  it("names the list of agents it has, and keeps the rows an answer with only the changes leaves out", async () => {
+    const { client, store } = createStore();
+    const row = (agentId: string, pinned = false) =>
+      ({ agentId, family: "claude" as const, accountId: "claude-main", pinned, pendingAccountId: null, waiting: null, movable: true });
+    client.rpc.mockResolvedValueOnce(view({ agents: [row("a"), row("b"), row("c")], agentsSince: "x.1" }));
+    await store.refresh();
+    expect(client.rpc).toHaveBeenLastCalledWith(getState, { agentsSince: undefined });
+    client.rpc.mockResolvedValueOnce(view({ agents: [row("b", true)], agentsGone: ["c"], agentsSince: "x.2" }));
+    await store.refresh();
+    expect(client.rpc).toHaveBeenLastCalledWith(getState, { agentsSince: "x.1" });
+    expect(store.current.state?.agents).toEqual([row("a"), row("b", true)]);
+    // The daemon restarted: every row again.
+    client.rpc.mockResolvedValueOnce(view({ agents: [row("d")], agentsSince: "y.1" }));
+    await store.refresh();
+    expect(client.rpc).toHaveBeenLastCalledWith(getState, { agentsSince: "x.2" });
+    expect(store.current.state?.agents).toEqual([row("d")]);
+  });
+
   it("shares parallel refresh calls", async () => {
     const { client, store } = createStore();
     const gate = deferred<StateView>();

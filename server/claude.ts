@@ -146,8 +146,8 @@ export class ClaudeAdapter implements FamilyAdapter {
     return home ? readAccountApi(home) : Promise.resolve(null);
   }
 
-  clearTextProxy(home: string, baseUrl: string | null, through?: string): Promise<string | null> {
-    return claudeClearTextProxy(home, baseUrl, through);
+  clearTextProxy(home: string, baseUrl: string | null, through?: string, entryEnv?: Readonly<Record<string, string>>): Promise<string | null> {
+    return claudeClearTextProxy(home, baseUrl, through, entryEnv);
   }
 
   setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {

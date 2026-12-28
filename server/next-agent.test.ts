@@ -8,7 +8,7 @@ import type { Reopener } from "./reopen";
 import { chooseAccount } from "./routing";
 import { Service } from "./service";
 import { MAIN_ACCOUNT_ID, StateStore, emptyState, findAccount, type StoredAccount, type StoredState } from "./state";
-import { ACCOUNT_METADATA_KEY } from "../shared/model";
+import { ACCOUNT_METADATA_KEY, AGENT_METADATA_KEY } from "../shared/model";
 import { preferences } from "../shared/preferences";
 
 const NOW = Date.parse("2026-11-09T12:00:00Z");
@@ -186,6 +186,9 @@ interface Options {
   identity?: (home: string | null) => Promise<Identity>;
   /** What a usage reading of a home finds. */
   usage?: (home: string | null) => UsageRead;
+  codexModels?: FamilyAdapter["models"];
+  /** The agents Paseo reports when asked about one, by ID. */
+  agents?: Record<string, Record<string, unknown>>;
 }
 
 function setUp(store: StateStore, options: Options = {}) {
@@ -193,8 +196,8 @@ function setUp(store: StateStore, options: Options = {}) {
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
       list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
-      ref: () => ({
-        refresh: async () => ({ agent: null }),
+      ref: (agentId: string) => ({
+        refresh: async () => ({ agent: options.agents?.[agentId] ?? null }),
         timeline: { append: async () => undefined, refetch: async () => ({ entries: [] }) },
         ...(options.metadata ? { setMetadata: async () => undefined } : {}),
       }),
@@ -219,9 +222,13 @@ function setUp(store: StateStore, options: Options = {}) {
     detectSignOut: () => null,
   } as unknown as FamilyAdapter;
   const service = new Service(
-    { claude, codex: claude, pi: claude },
+    {
+      claude,
+      codex: { ...claude, family: "codex", portable: false, models: options.codexModels },
+      pi: claude,
+    },
     store,
-    { resolve: async () => ({ claude: "claude" as const }) } as unknown as FamilyResolver,
+    { resolve: async () => ({ claude: "claude" as const, codex: "codex" as const }) } as unknown as FamilyResolver,
     { locate: async () => null } as unknown as Reopener,
   );
   services.push(service);
@@ -230,7 +237,7 @@ function setUp(store: StateStore, options: Options = {}) {
   service.attach(paseo as never);
   const context = { paseo } as never;
   /** A new agent's first session, by default one the user starts in a workspace. Returns the account it opened on. */
-  const open = async (agentId: string, request: { workspaceId?: string | null; background?: boolean; metadata?: Record<string, unknown> } = {}) => {
+  const open = async (agentId: string, request: { provider?: "codex"; workspaceId?: string | null; background?: boolean; metadata?: Record<string, unknown> } = {}) => {
     await service.onSessionOpen(
       { agentId, provider: "claude", cwd: "/repo", workspaceId: WORKSPACE, reason: "create", purpose: "interactive", env: {}, ...request } as never,
       context,
@@ -478,4 +485,56 @@ describe("pacing on account cards", () => {
   it("shows nothing when only one account can stand in", async () => {
     expect((await spread({ disabled: true }))[MAIN]).toBeNull();
   });
+});
+
+
+it("checks the model from agent creation before opening a new Codex session", async () => {
+  const codexMain = MAIN_ACCOUNT_ID.codex;
+  const go = "codex-go";
+  const { service, store, paseo, open } = setUp(await storeWith({
+    accounts: [
+      stored(codexMain, "Primary", "main", { family: "codex", limitedUntil: inFuture(), limitKind: "window" }),
+      stored(go, "Go", "managed", { family: "codex" }),
+    ] as StoredAccount[],
+  }), {
+    metadata: true,
+    codexModels: async (home) => new Set(home ? ["gpt-6-luna"] : ["gpt-6.2-sol", "gpt-6-luna"]),
+  });
+  const start = async (agentId: string, model: string) => {
+    const request = { config: { provider: "codex", model }, metadata: {} };
+    const created = await service.onAgentCreate(request as never, { paseo } as never);
+    const result = created as { metadata?: Record<string, unknown> } | undefined;
+    return open(agentId, { provider: "codex", metadata: result?.metadata });
+  };
+
+  await expect(start("sol", "gpt-6.2-sol")).rejects.toThrow('Codex model "gpt-6.2-sol" is unavailable on "Go"');
+  const state = await store.read();
+  expect(state.sessions.sol).toBeUndefined();
+  expect(state.bindings.sol).toBeUndefined();
+  await expect(start("luna", "gpt-6-luna")).resolves.toBe(go);
+});
+
+it("checks no model when Paseo switches an existing chat to Codex", async () => {
+  const codexMain = MAIN_ACCOUNT_ID.codex;
+  const { service, paseo, open } = setUp(await storeWith({
+    accounts: [
+      stored(codexMain, "Primary", "main", { family: "codex" }),
+      stored("codex-go", "Go", "managed", { family: "codex" }),
+    ] as StoredAccount[],
+  }), {
+    metadata: true,
+    codexModels: async (home) => new Set(home ? ["gpt-6-luna"] : ["gpt-6.2-sol", "gpt-6-luna"]),
+    // Paseo reports the chat with the model it has run so far.
+    agents: { chat: { id: "chat", provider: "claude", status: "idle", model: "claude-opus-4-5" } },
+  });
+  // The switch opens the chat's session as "create", with the chat's metadata and no agent.create hook.
+  await expect(open("chat", { provider: "codex", metadata: {} })).resolves.toBe(codexMain);
+
+  // A chat created on Codex keeps the model it was created with in its metadata, through switches away and back.
+  const created = await service.onAgentCreate({ config: { provider: "codex", model: "gpt-5-retired" }, metadata: {} } as never, { paseo } as never);
+  const metadata = (created as { metadata?: Record<string, unknown> } | undefined)?.metadata;
+  await expect(open("chat", { provider: "codex", metadata })).resolves.toBe(codexMain);
+  await expect(open("named", { provider: "codex", metadata: { ...metadata, [AGENT_METADATA_KEY]: "named" } })).resolves.toBe(codexMain);
+  // An agent's own first session is still checked.
+  await expect(open("new", { provider: "codex", metadata })).rejects.toThrow('Codex model "gpt-5-retired" is unavailable on "Primary"');
 });

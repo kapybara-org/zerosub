@@ -75,6 +75,32 @@ describe("Codex app-server process handling", () => {
     spawn.mockReset();
   });
 
+  it("reads and caches paginated models separately for each Codex home", async () => {
+    const main = childProcess();
+    const alternate = childProcess();
+    spawn.mockReturnValueOnce(main).mockReturnValueOnce(alternate);
+    const requests = serve(main, (request) => {
+      if (request.method === "initialize") reply(main, request.id, {});
+      else if (request.method === "model/list") {
+        const { cursor } = request.params as { cursor?: string };
+        if (cursor === "next") reply(main, request.id, { data: [{ id: "gpt-6-luna" }], nextCursor: null });
+        else reply(main, request.id, { data: [{ id: "gpt-6.2-sol" }], nextCursor: "next" });
+      }
+    });
+    serve(alternate, (request) => {
+      if (request.method === "initialize") reply(alternate, request.id, {});
+      else if (request.method === "model/list") reply(alternate, request.id, { data: [{ id: "gpt-6-luna" }] });
+    });
+
+    const adapter = new CodexAdapter();
+    expect(await adapter.models(null)).toEqual(new Set(["gpt-6.2-sol", "gpt-6-luna"]));
+    expect(await adapter.models("/test/codex-go")).toEqual(new Set(["gpt-6-luna"]));
+    expect(await adapter.models(null)).toEqual(new Set(["gpt-6.2-sol", "gpt-6-luna"]));
+    expect(requests.filter((request) => request.method === "model/list")).toHaveLength(2);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(spawn.mock.calls[1]?.[2].env.CODEX_HOME).toBe("/test/codex-go");
+  });
+
   it("an oversized notification doesn't break a read", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const child = childProcess();

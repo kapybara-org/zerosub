@@ -134,7 +134,7 @@ describe("setProxy", () => {
   it("can't be set for providers without per-account proxies", async () => {
     const main = { id: MAIN_ACCOUNT_ID.codex, family: "codex" as const, label: "CLI", kind: "main" as const, home: null, createdAt: "2026-10-27T00:00:00.000Z" };
     const { service, calls } = await setUp({ accounts: [main] as never });
-    await expect(service.setProxy(main.id, "http://127.0.0.1:7890")).rejects.toThrow("only be set for Claude and Pi accounts");
+    await expect(service.setProxy(main.id, "http://127.0.0.1:7890")).rejects.toThrow("A proxy cannot be set for this account.");
     expect(calls).toEqual([]);
   });
 });

@@ -1,7 +1,7 @@
 import { FAMILY_LABEL, type AccountView } from "../shared/model";
 import { egressText, isDisabled } from "../shared/format";
 
-export type CardActionKey = "clear" | "next" | "default" | "toggle" | "fast" | "usage" | "api" | "azure" | "bedrock" | "proxy" | "sessions" | "rename" | "remove";
+export type CardActionKey = "clear" | "next" | "default" | "priority" | "toggle" | "fast" | "usage" | "api" | "azure" | "bedrock" | "proxy" | "sessions" | "rename" | "remove";
 
 /** Which buttons an account's card shows, in order. The card gives each its icon, label and handler. */
 export function cardActions(
@@ -15,9 +15,8 @@ export function cardActions(
   // A pick waiting here can always be canceled, whatever has become of the account since.
   if (account.nextAgentUntil || (!signedOut && !disabled)) keys.push("next");
   if (!account.isDefault && !signedOut && !disabled) keys.push("default");
-  // No Pi account stands in for another, so a disabled one would still be used (see the server's
-  // `setAccountEnabled`). One disabled before can still be enabled.
-  if (account.family !== "pi" || disabled) keys.push("toggle");
+  // Only accounts routing picks by itself have a place in the order: no Pi or API-key account.
+  if (account.family !== "pi" && account.auth !== "api") keys.push("priority");
   // Only a ChatGPT subscription account runs Fast mode: API accounts are billed per use instead.
   if (account.family === "codex" && account.auth === "subscription" && account.plan !== "API key" && !account.azure) keys.push("fast");
   if (account.family === "claude" && account.auth !== "api") keys.push("usage");
@@ -30,30 +29,18 @@ export function cardActions(
   // Only an added Claude account's can be shared, and an older server doesn't say.
   if (typeof account.sessionsShared === "boolean") keys.push("sessions");
   keys.push("rename");
+  // No Pi account stands in for another, so a disabled one would still be used (see the server's
+  // `setAccountEnabled`). One disabled before can still be enabled.
+  if (account.family !== "pi" || disabled) keys.push("toggle");
   if (account.kind !== "main") keys.push("remove");
   return keys;
 }
 
-/** How many buttons a wide card keeps beside the account's name; the rest open from "…" under it. */
-export const INLINE_CARD_ACTIONS = 3;
-
-/** Kept beside the name first, when the card has them: the ones used most. */
-const INLINE_FIRST: readonly CardActionKey[] = ["clear", "usage", "default", "next"];
-
 /**
- * A wide card's buttons sit beside the account's name, and nine of them leave the name little
- * room. So up to `INLINE_CARD_ACTIONS` stay there and the rest open from "…" into a row under it.
- * One button more than that fits as well as "…" does, so then they all stay. Both keep the card's order.
+ * Whether removing an account moves its agents' conversations to the default account (see the server's
+ * `remove`). Where they don't, started ones keep the account from being removed until they're archived.
  */
-export function splitCardActions(keys: readonly CardActionKey[]): { inline: CardActionKey[]; more: CardActionKey[] } {
-  if (keys.length <= INLINE_CARD_ACTIONS + 1) return { inline: [...keys], more: [] };
-  const kept = new Set(INLINE_FIRST.filter((key) => keys.includes(key)).slice(0, INLINE_CARD_ACTIONS));
-  for (const key of keys) if (kept.size < INLINE_CARD_ACTIONS) kept.add(key);
-  return { inline: keys.filter((key) => kept.has(key)), more: keys.filter((key) => !kept.has(key)) };
-}
-
-/** Whether removing an account moves its agents' conversations to the default account (see the server's `remove`). */
-function conversationsMove(family: AccountView["family"]): boolean {
+export function conversationsMove(family: AccountView["family"]): boolean {
   return family === "claude" || family === "pi";
 }
 
@@ -102,6 +89,12 @@ export function removeText(
           ? "Delete its saved key"
           : "Sign it out and delete its saved login";
   return { body: `${what} ${agents}`, tooltip: `${action}; ${moves ? "its agents move to the default" : "new agents use the default"}` };
+}
+
+/** The line under a ChatGPT API-key card's name: its key hint and OpenAI's API, where it always goes. */
+export function openAiCardDetails(account: Pick<AccountView, "family" | "auth" | "azure" | "api">): string | null {
+  if (account.family !== "codex" || account.auth !== "api" || account.azure || !account.api) return null;
+  return `Key${account.api.keyHint ? ` …${account.api.keyHint}` : ""} · OpenAI API`;
 }
 
 /** The line under a Claude card's name: its key or token and where it goes, its proxy, the address Anthropic sees, its script. */

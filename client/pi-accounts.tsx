@@ -496,7 +496,10 @@ export function ProxyModal({ theme, account, store, onClose }: { theme: Theme; a
       setError(null);
       try {
         const result = await store.rpc(setAccountProxy, { accountId: account.id, proxy: value });
-        toast.show(result.proxy ? `${account.label} now uses ${result.proxy}` : `${account.label} no longer uses a proxy`, { variant: "success" });
+        const message = result.proxy
+          ? `${account.label} now uses ${result.proxy}`
+          : `${account.label}'s own proxy was removed`;
+        toast.show(message, { variant: "success" });
         await store.refresh();
         onClose();
       } catch (failure) {
@@ -524,9 +527,11 @@ export function ProxyModal({ theme, account, store, onClose }: { theme: Theme; a
                 : account.kind === "main"
                   ? " Agents started after saving use the new setting; running ones keep theirs until they reopen. Plain claude in a terminal doesn't: it goes the way ~/.claude/settings.json and your shell say."
                   : " Its agents started after saving use the new setting; running ones keep theirs until they reopen. It's kept in the env of its folder's settings.json, so Claude Code started on that folder uses it too."
-              : account.kind === "main"
-                ? ` Saving writes it as httpProxy in ~/.pi/agent/settings.json, so plain pi uses it too unless its environment names a proxy${followers || ", and so do added accounts without a proxy of their own"}. Pi agents started afterwards use the new setting; running ones keep theirs until they reopen.`
-                : " Its Pi agents started after saving use the new setting, for every request they make; running ones keep theirs until they reopen. It's also httpProxy in the settings of its folder, and its script uses it."}
+              : account.family === "antigravity"
+                ? " Antigravity sessions opened after saving use the new setting. Local HTTP gateways are reached directly."
+                : account.kind === "main"
+                  ? ` Saving writes it as httpProxy in ~/.pi/agent/settings.json, so plain pi uses it too unless its environment names a proxy${followers || ", and so do added accounts without a proxy of their own"}. Pi agents started afterwards use the new setting; running ones keep theirs until they reopen.`
+                  : " Its Pi agents started after saving use the new setting, for every request they make; running ones keep theirs until they reopen. It's also httpProxy in the settings of its folder, and its script uses it."}
         </Text>
         {blocked ? <Text style={text.danger}>{blocked}</Text> : null}
         {blocked ? null : (

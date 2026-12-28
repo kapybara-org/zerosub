@@ -3,7 +3,7 @@ import { useToast } from "@getpaseo/plugin/client/react-native";
 import { useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { canStandIn, paidStandIn } from "../shared/format";
-import { FAMILY_LABEL, type Family } from "../shared/model";
+import { FAMILY_LABEL, onCodexApiKey, type Family } from "../shared/model";
 import { forkAgent } from "../shared/rpc";
 import { describe, useStore, type ZeroSubStore } from "./store";
 import { Button, useText } from "./ui";
@@ -30,7 +30,7 @@ export function forkPopover(
     // Where the server would put the new agent: on an API account only with paid API fallback on.
     const paidFallback = state?.paidApiFallback ?? false;
     const target = accounts.some((account) => account.family === to && canStandIn(account, paidFallback));
-    const api = target ? [] : accounts.filter((account) => account.family === to && account.auth === "api" && account.status === "ready");
+    const api = target ? [] : accounts.filter((account) => account.family === to && (account.auth === "api" || onCodexApiKey(account)) && account.status === "ready");
     // The setting is named only where it would help: it's off, and it would let one of them take over.
     const setting = !paidFallback && api.some(paidStandIn);
     const roomBack = accounts.some((account) => account.family === from && canStandIn(account, paidFallback));

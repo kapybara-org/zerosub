@@ -260,6 +260,7 @@ describe("accountTitle", () => {
       grok: "Grok account",
       cursor: "Cursor account",
       antigravity: "Antigravity account",
+      muse: "Muse account",
     });
   });
 });
@@ -297,7 +298,7 @@ describe("account state for the app", () => {
   });
 
   it("only lets ready subscription accounts take work over, as the server does", () => {
-    const ready = { ...base, family: "claude" as const, azure: null, bedrock: null, api: null };
+    const ready = { ...base, family: "claude" as const, plan: null, azure: null, bedrock: null, api: null };
     expect(canStandIn(ready)).toBe(true);
     expect(canStandIn({ ...ready, auth: "api" })).toBe(false);
     // With paid API fallback, a marked paid stand-in (Azure, Bedrock) or a Claude key on Anthropic's own
@@ -313,14 +314,26 @@ describe("account state for the app", () => {
     expect(canStandIn(key(null), true)).toBe(true);
     expect(canStandIn(key("https://api.anthropic.com"), true)).toBe(true);
     expect(canStandIn(key("https://gw.example.com"), true)).toBe(false);
-    // A ChatGPT key that isn't Azure's never stands in.
-    expect(paidStandIn({ ...key(null), family: "codex" })).toBe(false);
+    // A ChatGPT account on an OpenAI API key stands in too; one whose key couldn't be read doesn't.
+    expect(paidStandIn({ ...key(null), family: "codex" })).toBe(true);
+    expect(canStandIn({ ...key(null), family: "codex" })).toBe(false);
+    expect(canStandIn({ ...key(null), family: "codex" }, true)).toBe(true);
+    expect(paidStandIn({ ...ready, family: "codex", auth: "api" })).toBe(false);
     expect(paidStandIn({ family: "claude", auth: "subscription", azure: null, bedrock: null, api: null })).toBe(false);
     expect(canStandIn({ ...ready, status: "limited" })).toBe(false);
     expect(canStandIn({ ...ready, status: "disabled" })).toBe(false);
     expect(canStandIn({ ...ready, status: "signed_out" })).toBe(false);
     // Pi's own login may be an API key too.
     expect(canStandIn({ ...ready, family: "pi" })).toBe(false);
+    // So may Codex's: a ChatGPT login on an OpenAI API key never stands in, paid API fallback or not.
+    const cliKey = { ...ready, family: "codex" as const, plan: "API key" };
+    expect(canStandIn(cliKey)).toBe(false);
+    expect(canStandIn(cliKey, true)).toBe(false);
+    expect(canStandIn({ ...cliKey, plan: "plus" })).toBe(true);
+    // An added OpenAI API-key account reads as the same plan, but it's an API account: it stands in with paid API fallback on.
+    const addedKey = { ...key(null), family: "codex" as const, plan: "API key" };
+    expect(canStandIn(addedKey)).toBe(false);
+    expect(canStandIn(addedKey, true)).toBe(true);
   });
 });
 

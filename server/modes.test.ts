@@ -37,6 +37,29 @@ describe("equivalentMode", () => {
     expect(equivalentMode(CLAUDE, "mystery", CODEX)).toBeNull();
     expect(equivalentMode([{ id: "x" }], "x", CODEX)).toBeNull();
   });
+
+  it("lets a preferred mode win a tie at the tier it picks", () => {
+    expect(equivalentMode(CODEX, "auto-review", CLAUDE, "auto")).toBe("auto");
+    expect(equivalentMode(CODEX, "full-access", CLAUDE.filter((mode) => mode.colorTier !== "dangerous"), "auto")).toBe("auto");
+    // Listed first or not, as long as it's at that tier.
+    expect(equivalentMode(CODEX, "auto-review", [...CLAUDE].reverse(), "auto")).toBe("auto");
+  });
+
+  it("never changes the tier for a preferred mode", () => {
+    expect(equivalentMode(CODEX, "full-access", CLAUDE, "auto")).toBe("bypassPermissions");
+    expect(equivalentMode(CLAUDE, "default", CLAUDE, "auto")).toBe("default");
+    expect(equivalentMode(CLAUDE, "plan", CLAUDE, "auto")).toBe("plan");
+    expect(equivalentMode(CLAUDE, "plan", CODEX, "auto")).toBeNull();
+    // One Paseo ranks looser than the tier picked is never taken.
+    const looserAuto = CLAUDE.map((mode) => (mode.id === "auto" ? { ...mode, colorTier: "dangerous" } : mode));
+    expect(equivalentMode(CODEX, "auto-review", looserAuto, "auto")).toBe("acceptEdits");
+  });
+
+  it("falls back to the first listed when the preferred mode isn't at that tier", () => {
+    expect(equivalentMode(CODEX, "auto-review", CLAUDE.filter((mode) => mode.id !== "auto"), "auto")).toBe("acceptEdits");
+    expect(equivalentMode(CODEX, "auto-review", CLAUDE, "mystery")).toBe("acceptEdits");
+    expect(equivalentMode(CODEX, "auto-review", CLAUDE, null)).toBe("acceptEdits");
+  });
 });
 
 describe("withinMode", () => {

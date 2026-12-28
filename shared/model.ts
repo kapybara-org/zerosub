@@ -2,9 +2,9 @@ import { z } from "zod";
 
 /**
  * The provider families this plugin manages: the subscription CLIs (Claude Code, Codex, Grok Build,
- * Cursor, Antigravity), and Pi, whose added accounts are Anthropic API keys. Custom provider profiles map onto one of them.
+ * Cursor, Antigravity, Muse Code), and Pi, whose added accounts are Anthropic API keys. Custom provider profiles map onto one of them.
  */
-export const FamilySchema = z.enum(["claude", "codex", "pi", "grok", "cursor", "antigravity"]);
+export const FamilySchema = z.enum(["claude", "codex", "pi", "grok", "cursor", "antigravity", "muse"]);
 export type Family = z.infer<typeof FamilySchema>;
 export const FAMILIES: readonly Family[] = FamilySchema.options;
 
@@ -15,6 +15,7 @@ export const FAMILY_LABEL: Record<Family, string> = {
   grok: "Grok",
   cursor: "Cursor",
   antigravity: "Antigravity",
+  muse: "Muse",
 };
 
 /** Paseo's OpenCode harness provider. It runs on the host itself, so a fork to it uses no account. */
@@ -23,28 +24,30 @@ export const OPENCODE_LABEL = "OpenCode";
 /**
  * The provider a stopped chat can carry on with when every account of its own is out (Claude ↔
  * ChatGPT); null for Pi, whose added accounts are billed per use and never take work over by themselves,
- * and for Grok, Cursor and Antigravity, whose chats don't fork to another provider.
+ * and for Grok, Cursor, Antigravity and Muse, whose chats don't fork to another provider.
  */
-export const OTHER_FAMILY: Record<Family, Family | null> = { claude: "codex", codex: "claude", pi: null, grok: null, cursor: null, antigravity: null };
+export const OTHER_FAMILY: Record<Family, Family | null> = { claude: "codex", codex: "claude", pi: null, grok: null, cursor: null, antigravity: null, muse: null };
 
 /**
  * Families not every Paseo user runs: one shows once its CLI login is registered (its CLI is there,
- * and for Grok and Cursor a Paseo provider runs it) or an account of it was added, and its CLI is only
+ * and for Grok, Cursor and Muse a Paseo provider runs it) or an account of it was added, and its CLI is only
  * missed once an account of it was added.
  */
-export const OPTIONAL: Record<Family, boolean> = { claude: false, codex: false, pi: true, grok: true, cursor: true, antigravity: true };
+export const OPTIONAL: Record<Family, boolean> = { claude: false, codex: false, pi: true, grok: true, cursor: true, antigravity: true, muse: true };
 
-/** The families the Accounts screen shows, given the accounts there are (the CLI logins registered included). */
-export function shownFamilies(accounts: readonly { family: Family }[]): Family[] {
-  return FAMILIES.filter((family) => !OPTIONAL[family] || accounts.some((account) => account.family === family));
+/** The families the Accounts screen shows. Antigravity can be set up without a CLI login. */
+export function shownFamilies(accounts: readonly { family: Family }[], antigravityAvailable = false): Family[] {
+  return FAMILIES.filter((family) =>
+    !OPTIONAL[family] || (family === "antigravity" && antigravityAvailable) || accounts.some((account) => account.family === family),
+  );
 }
 
 /**
  * For a provider whose conversations can't change accounts in place: one with history carries on in a
- * new agent on the account picked for it (Codex's). False for Grok, Cursor and Antigravity, which stay on their
+ * new agent on the account picked for it (Codex and Antigravity). False for Grok, Cursor and Muse, which stay on their
  * account until moving them is known to work; only new agents follow a pick or the default.
  */
-export const HAND_OFF: Record<Family, boolean> = { claude: true, codex: true, pi: true, grok: false, cursor: false, antigravity: false };
+export const HAND_OFF: Record<Family, boolean> = { claude: true, codex: true, pi: true, grok: false, cursor: false, antigravity: true, muse: false };
 
 /** Stands for a proxy's password (or a user name with none) wherever the proxy is shown. */
 export const HIDDEN = "•••";
@@ -127,7 +130,10 @@ export const AccountKindSchema = z.enum([
 export type AccountKind = z.infer<typeof AccountKindSchema>;
 
 export const AuthKindSchema = z.enum([
-  /** Signed in with a Claude or ChatGPT subscription (or, for Pi's own login, whatever Pi is signed in to). */
+  /**
+   * Signed in with a Claude or ChatGPT subscription (or, for Pi's own login, whatever Pi is signed in
+   * to; Codex's own login may be on an OpenAI API key, see `onCodexApiKey`).
+   */
   "subscription",
   /**
    * An API key or token (a Claude account's, optionally against another base URL; an added Pi
@@ -164,6 +170,19 @@ export function isBedrockAccount(account: { family: Family; provider?: ApiProvid
   return account.family === "claude" && account.provider === "bedrock";
 }
 
+/** The plan a ChatGPT (Codex) login reads as while it's signed in with an OpenAI API key, not a ChatGPT plan. */
+export const CODEX_API_KEY_PLAN = "API key";
+
+/**
+ * A ChatGPT (Codex) login signed in with an OpenAI API key rather than a ChatGPT plan, as Codex's own
+ * CLI login can be. It's billed per use, though nothing marks it as an `api` account, so ZeroSub never
+ * moves work onto it by itself, with paid API fallback or without; it's used only when chosen. An
+ * added OpenAI API-key account reads as the same plan but is an `api` account, so it isn't one of these.
+ */
+export function onCodexApiKey(account: { family: Family; plan: string | null; auth: AuthKind }): boolean {
+  return account.family === "codex" && account.auth !== "api" && account.plan === CODEX_API_KEY_PLAN;
+}
+
 export const ApiKeyKindSchema = z.enum([
   /** `ANTHROPIC_API_KEY`, sent as `x-api-key`. */
   "api_key",
@@ -185,6 +204,9 @@ export type TrafficSwitches = z.infer<typeof TrafficSwitchesSchema>;
 
 /** Anthropic's own API, where a Claude API key goes when its base URL is left empty. */
 export const ANTHROPIC_API = "https://api.anthropic.com";
+
+/** How a ChatGPT (Codex) API-key account's identity starts: `api|openai|<hash>`. Its key always goes to OpenAI's API. */
+export const OPENAI_API_IDENTITY = "api|openai";
 
 /**
  * Whether a Claude API key with this base URL goes to Anthropic's own API: no base URL, or
@@ -394,6 +416,8 @@ export type PaceView = z.infer<typeof PaceViewSchema>;
 export const AccountViewSchema = z.object({
   ceilingHit: z.boolean().optional(),
   quotaCeilings: z.record(z.string(), z.number().int().min(1).max(99)).optional(),
+  /** The user's order among the family's accounts (see the server's `StoredAccount.priority`). Missing when unset. */
+  priority: z.number().int().min(1).max(9).optional(),
   codexFastUntil: z.iso.date().optional(),
   id: z.string(),
   family: FamilySchema,
@@ -416,6 +440,13 @@ export const AccountViewSchema = z.object({
   usage: UsageSchema.nullable(),
   agentCount: z.number(),
   home: z.string().nullable(),
+  /**
+   * A Claude account's homes in the config folders of Claude providers ZeroSub routes that have one
+   * of their own (`routeClaudeConfigDirs`, Linux only): `folder` is the provider's `CLAUDE_CONFIG_DIR`.
+   * A subscription account signs in in each once (`zerosub.login.start` with `scope`); until then
+   * those providers' agents don't use it. Missing for other accounts and from older servers.
+   */
+  scopeHomes: z.array(z.object({ folder: z.string(), signedIn: z.boolean() })).optional(),
   auth: AuthKindSchema.default("subscription"),
   /** An added Pi account's key (reduced to a hint) and base URL, and Pi's own login's while it keeps an Anthropic key. */
   api: ApiSummarySchema.nullable().default(null),
@@ -496,14 +527,21 @@ export const AgentRouteSchema = z.object({
    * provider limit there doesn't move it. Absent from servers that don't support the option.
    */
   allowLimited: z.boolean().optional(),
-  /** The agent started on this account because its weekly reset was near, and is still on it. */
-  selectionReason: z.literal("weekly_reset").optional(),
+  /**
+   * Why the agent started on this account, while it's still on it: `weekly_reset`, its weekly reset
+   * was near; `weekly_room`, more of its week would reset unused than any other account's.
+   */
+  selectionReason: z.enum(["weekly_reset", "weekly_room"]).optional(),
   /**
    * Whether the Account control can show in this agent's composer: its metadata holds its ID (see
    * `AGENT_METADATA_KEY`), or is being given it. False for an agent from before the control that
    * hasn't opened a session since, and for one that couldn't be given it: the account button stands in.
    */
   inComposer: z.boolean().optional(),
+  /** Where the agent's account button goes. Absent from servers before it was sent, and for an agent without a workspace. */
+  workspaceId: z.string().optional(),
+  /** The agent's Paseo provider, where that isn't named as `family` is. */
+  provider: z.string().optional(),
 });
 export type AgentRoute = z.infer<typeof AgentRouteSchema>;
 
@@ -532,6 +570,8 @@ export const LoginViewSchema = z.object({
   method: LoginMethodSchema,
   /** Set once the account exists (immediately when signing an existing account back in). */
   accountId: z.string().nullable(),
+  /** Signing a Claude account in for this config folder of a provider's own (see `AccountView.scopeHomes`). */
+  scope: z.string().optional(),
   step: LoginStepSchema,
   /** Link that completes by itself (browser callback) or the device-code page. */
   url: z.string().nullable(),
@@ -572,9 +612,15 @@ export const StateViewSchema = z.object({
   version: z.literal(1).default(1),
   accounts: z.array(AccountViewSchema),
   agents: z.array(AgentRouteSchema),
+  /** Names this list of agents. Sent back as `agentsSince`, the next answer has only what changed since. */
+  agentsSince: z.string().optional(),
+  /** Only when `agents` has just the rows changed since the list asked about: the agents no longer in it. */
+  agentsGone: z.array(z.string()).optional(),
   logins: z.array(LoginViewSchema),
   /** Paseo provider IDs (including custom profiles) that route through each family. */
   providers: z.record(z.string(), FamilySchema),
+  /** Antigravity is installed and can add accounts, even before a CLI login exists. */
+  antigravityAvailable: z.boolean().optional(),
   /** Live sessions can be reopened on another account without waiting for the next session start. */
   canReopen: z.boolean(),
   /**
@@ -582,6 +628,8 @@ export const StateViewSchema = z.object({
    * and daemons started over SSH, where only the code sign-in works.
    */
   browserSignIn: z.boolean().default(true),
+  /** Claude providers with a config folder of their own can be routed here (`routeClaudeConfigDirs`): Linux only. */
+  claudeConfigDirs: z.boolean().optional(),
   /** Directory with a `claude-<account>.sh` script per added Claude account, to put on `PATH`. */
   launchers: z.string().nullable().default(null),
   /** Directory with a `pi-<account>.sh` script per added Pi account, to put on `PATH`. */
