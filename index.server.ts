@@ -47,6 +47,7 @@ import {
 
 export default function contribute(server: PluginServerContext) {
   const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter(), pi: new PiAdapter(), grok: new GrokAdapter(), cursor: new CursorAdapter(), antigravity: new AntigravityAdapter(), muse: new MuseAdapter() });
+  useOwnConnection(server, service);
 
   const settings = server.registerSettings(preferences);
   const applySettings = (state: PluginSettingsState<typeof preferences.schema>) => {
@@ -187,6 +188,16 @@ export default function contribute(server: PluginServerContext) {
     stopSettings();
     await service.stop();
   };
+}
+
+/**
+ * Gives background work the plugin's own connection, which Paseo 0.23 and later have. The SDK's types
+ * ZeroSub builds with don't list it yet; an older Paseo has none, and there every handler gets a
+ * connection that lasts.
+ */
+export function useOwnConnection(server: PluginServerContext, service: Pick<Service, "useOwnConnection">): void {
+  const { paseo } = server as PluginServerContext & { paseo?: PluginHookContext["paseo"] };
+  if (paseo) service.useOwnConnection(paseo);
 }
 
 /**
