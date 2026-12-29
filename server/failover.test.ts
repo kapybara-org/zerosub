@@ -328,6 +328,40 @@ describe("a pin that allows a limited account", () => {
     expect((await store.read()).bindings[AGENT]).toBeUndefined();
   });
 
+  describe("with automatic switching off, an account at its quota maximum", () => {
+    /** Picks main, at 81% under its 80% maximum, for the agent: "moved", or why that was refused. */
+    const pick = async (checksPrompts: boolean) => {
+      const { service, store, paseo } = await setUp(
+        {
+          accounts: [{ ...account(MAIN, "main", "main"), quotaCeilings: { five_hour: 80 } }, account(HELLO, "hello", "managed")] as never,
+          defaults: { claude: HELLO, codex: null, pi: null },
+          sessions: { [AGENT]: { accountId: HELLO, family: "claude", openedAt: new Date().toISOString() } },
+        },
+        budget,
+        {
+          usage: () => ({
+            fetchedAt: new Date().toISOString(),
+            windows: [{ id: "five_hour", label: "5-hour", usedPercent: 81, resetsAt: inFuture() }],
+            error: null, cached: false, resets: null,
+          }),
+        },
+      );
+      service.setPreferences(preferences.schema.parse({ autoSwitch: false }));
+      if (checksPrompts) service.checksPrompts();
+      await service.refreshUsage(MAIN, true);
+      const outcome = await service.setAgentAccount(paseo as never, AGENT, MAIN).then(() => "moved", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      return { outcome, binding: (await store.read()).bindings[AGENT] };
+    };
+
+    it("is refused where Paseo checks prompts against it: every prompt there would be refused, a hand-off's too", async () => {
+      expect(await pick(true)).toEqual({ outcome: "main reached its quota maximum. Raise it in Accounts or pick another account.", binding: undefined });
+    });
+
+    it("is the user's to pick where Paseo doesn't", async () => {
+      expect(await pick(false)).toMatchObject({ outcome: "moved", binding: { accountId: MAIN, source: "user" } });
+    });
+  });
+
   it("leaves an agent pinned past its limit to move once its account reaches a quota maximum", async () => {
     const { service, store, notes, limitTurn } = await setUp(
       {
@@ -4710,6 +4744,129 @@ describe("aligning agents with their accounts", () => {
     expect(state.sessions[AGENT]?.accountId).toBe(HELLO);
     expect(state.bindings[AGENT]).toMatchObject({ accountId: HELLO, source: "auto" });
     expect(notes[0]).toMatchObject({ from: "marketing", to: "hello", reason: "limit", outcome: "switched" });
+  });
+
+  it("blocks prompts at the active account's quota maximum without spending a reset", async () => {
+    const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async () => ({ outcome: "reset", message: "reset", left: 0 }));
+    const resetsAt = inFuture();
+    const { service, store, paseo, reopened } = await setUp(onMarketing(), hit, {
+      claude: { redeemReset },
+      usage: () => ({
+        fetchedAt: new Date().toISOString(),
+        windows: [
+          { id: "five_hour", label: "5-hour", usedPercent: 80, resetsAt },
+          { id: "weekly_fable", label: "Weekly · Fable", usedPercent: 90, resetsAt },
+        ],
+        error: null, cached: false, resets: null,
+      }),
+    });
+    service.setPreferences(preferences.schema.parse({ autoSwitch: false, autoRedeem: true }));
+    const setMaximums = (fiveHour: number) => store.update((draft) => {
+      draft.accounts.find((entry) => entry.id === MAIN)!.quotaCeilings = { five_hour: fiveHour, weekly_fable: 85 };
+    });
+    await setMaximums(80);
+    await service.refreshUsage(MAIN, true);
+    const send = (model: string) => service.checkPromptQuota({ agentId: AGENT, provider: "claude", model }, { paseo } as never);
+    await expect(send("claude-sonnet")).rejects.toThrow("5-hour (80%)");
+    await setMaximums(81);
+    await expect(send("claude-sonnet")).resolves.toBeUndefined();
+    await expect(send("claude-fable-5-2")).rejects.toThrow("Weekly · Fable (85%)");
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(resetsAt) });
+    try {
+      await expect(send("claude-fable-5-2")).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(redeemReset).not.toHaveBeenCalled();
+    expect(reopened).toEqual([]);
+  });
+
+  it("ignores pre-reset prompt quota readings until a fresh reading arrives", async () => {
+    let fetchedAt = new Date(Date.now() - 1_000).toISOString();
+    const { service, store, paseo } = await setUp(onMarketing(), hit, {
+      claude: { redeemReset: async () => ({ outcome: "reset", message: "reset", left: 0 }) },
+      usage: () => ({
+        fetchedAt,
+        windows: [{ id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: inFuture() }],
+        error: null, cached: false, resets: null,
+      }),
+    });
+    service.setPreferences(preferences.schema.parse({ autoSwitch: false }));
+    await store.update((draft) => {
+      draft.accounts.find((entry) => entry.id === MAIN)!.quotaCeilings = { five_hour: 80 };
+    });
+    const send = () => service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo } as never);
+    await service.refreshUsage(MAIN, true);
+    await expect(send()).rejects.toThrow("5-hour (80%)");
+
+    expect(await redeemNow(service, paseo, MAIN)).toMatchObject({ outcome: "reset" });
+    await expect(send()).resolves.toBeUndefined();
+
+    fetchedAt = new Date(Date.now() + 1_000).toISOString();
+    await service.refreshUsage(MAIN, true);
+    await expect(send()).rejects.toThrow("5-hour (80%)");
+  });
+
+  it("refuses a prompt at a quota maximum even while the provider refuses prompts by itself", async () => {
+    const resetsAt = inFuture();
+    const { service, store, paseo, limitTurn } = await setUp(onMarketing(), hit, {
+      usage: () => ({
+        fetchedAt: new Date().toISOString(),
+        windows: [{ id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt }],
+        error: null, cached: false, resets: null,
+        // Spent for now, but the limit can be raised at any time, and the next reading may be minutes away.
+        extraUsage: { enabled: true, spend: 5_000, limit: 5_000, currency: "USD" },
+      }),
+    });
+    service.setPreferences(preferences.schema.parse({ autoSwitch: false }));
+    await store.update((draft) => {
+      draft.accounts.find((entry) => entry.id === MAIN)!.quotaCeilings = { five_hour: 80 };
+    });
+    await limitTurn();
+    expect((await store.read()).accounts.find((entry) => entry.id === MAIN)).toMatchObject({ limitedUntil: resetsAt, limitSource: "turn" });
+    await expect(service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo } as never)).rejects.toThrow("5-hour (80%)");
+  });
+
+  it("lets prompts through when ZeroSub can't read its registry to check them", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      // The registry's path is a folder, so reading it fails before it ever loaded.
+      const service = new Service(
+        { claude: claudeAdapter(hit), codex: claudeAdapter(hit), pi: absentPi() },
+        new StateStore(root),
+        { resolve: async () => ({ claude: "claude" as const }) } as unknown as FamilyResolver,
+      );
+      services.push(service);
+      await expect(service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo: fakePaseo().paseo } as never)).resolves.toBeUndefined();
+      expect(errors).toHaveBeenCalledWith(`[ZeroSub] could not check ${AGENT}'s prompt against its account's quota maximums; sending it`, expect.any(String));
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("lets a prompt through when checking it takes too long, before Paseo would refuse it for that", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const store = new StateStore(join(root, "state.json"));
+      await store.update((draft) => {
+        draft.accounts = [{ ...account(MAIN, "main", "main"), quotaCeilings: { five_hour: 80 } }] as never;
+      });
+      // Paseo's provider config, which says whose agent it is, doesn't answer.
+      const service = new Service(
+        { claude: claudeAdapter(hit), codex: claudeAdapter(hit), pi: absentPi() },
+        store,
+        { resolve: () => new Promise<never>(() => undefined) } as unknown as FamilyResolver,
+      );
+      services.push(service);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const check = service.checkPromptQuota({ agentId: AGENT, provider: "claude", model: null }, { paseo: fakePaseo().paseo } as never);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(check).resolves.toBeUndefined();
+      expect(errors).toHaveBeenCalledWith(`[ZeroSub] could not check ${AGENT}'s prompt against its account's quota maximums; sending it`, "that took too long");
+    } finally {
+      vi.useRealTimers();
+      errors.mockRestore();
+    }
   });
 
   it("queues a quota-cap switch as soon as usage arrives and moves the agent after its turn", async () => {

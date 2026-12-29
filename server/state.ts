@@ -244,6 +244,11 @@ export const WaitSchema = z.object({
   stoppedAt: z.string(),
   /** The model whose own window was full ("fable"), for a limit of one model's window. */
   scope: z.string().optional(),
+  /**
+   * When ZeroSub last refused it a prompt over a quota maximum since it stopped: Paseo keeps that
+   * prompt as the user's message, though it never reached the agent (see `Service.usedSince`).
+   */
+  refusedAt: z.string().optional(),
 });
 export type Wait = z.infer<typeof WaitSchema>;
 

@@ -1,4 +1,4 @@
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { AgentChanges } from "./server/agent-changes";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
@@ -91,6 +91,8 @@ export default function contribute(server: PluginServerContext) {
       return undefined;
     }
   });
+
+  checkPrompts(server, service);
 
   server.on("agent.turn_started", (event, context) => {
     void service.onTurnStarted(event.agent, context).catch(() => undefined);
@@ -185,4 +187,28 @@ export default function contribute(server: PluginServerContext) {
     stopSettings();
     await service.stop();
   };
+}
+
+/**
+ * Has Paseo check each prompt against the quota maximums before it goes out. Older daemons don't
+ * expose pre-send admission (getpaseo/paseo#10747): routing stays available on those hosts, and
+ * nothing a host does here keeps ZeroSub from loading.
+ */
+export function checkPrompts(server: PluginServerContext, service: Pick<Service, "checkPromptQuota" | "checksPrompts">): void {
+  const promptHooks = server as PluginServerContext & {
+    addHook?: (
+      name: "agent.prompt.before",
+      handler: (input: { request: Parameters<Service["checkPromptQuota"]>[0] }, context: PluginHookContext) => Promise<void>,
+    ) => () => void;
+  };
+  try {
+    if (promptHooks.addHook) {
+      promptHooks.addHook("agent.prompt.before", ({ request }, context) => service.checkPromptQuota(request, context));
+      service.checksPrompts();
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "Unknown lifecycle hook: agent.prompt.before") {
+      console.error("[ZeroSub] this Paseo can't check prompts against quota maximums", describe(error));
+    }
+  }
 }
