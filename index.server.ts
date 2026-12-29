@@ -1,4 +1,4 @@
-import type { PluginHandlerContext, PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { AgentChanges } from "./server/agent-changes";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
@@ -192,8 +192,8 @@ export default function contribute(server: PluginServerContext) {
 }
 
 /** What the caller of an RPC may do in Paseo, which 0.23 and later say; the SDK's types don't list it yet. */
-export function permissionsOf(context: PluginHandlerContext): readonly string[] | undefined {
-  return (context as PluginHandlerContext & { account?: { permissions?: readonly string[] } }).account?.permissions;
+export function permissionsOf(context: object): readonly string[] | undefined {
+  return (context as { account?: { permissions?: readonly string[] } }).account?.permissions;
 }
 
 /**
