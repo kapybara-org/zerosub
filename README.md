@@ -612,6 +612,7 @@ Call `zerosub.agents.move_before_limit` on the `zerosub` plugin to move one agen
 | `reload_failed` | yes | The reload failed. The agent stays where it was, and its binding is put back. |
 | `auto_switch_off` | no | Automatic switching is off in ZeroSub. |
 | `not_open` | no | The agent is closed, archived or gone. |
+| `not_allowed` | no | The caller's Paseo account may not change the agent (Paseo 0.23 and later). |
 | `unsupported_provider` | no | Its conversation can't move in place: Codex, Grok, Cursor and Antigravity agents, even one whose `zerosub.state` row says `movable` because it has no history yet. Only Claude and Pi agents move. |
 | `ineligible_target` | no | The account is missing, of another provider, an API key or paid stand-in (with or without paid API fallback), signed out, disabled, at its limit or at a quota maximum. Also returned when the account reached its limit while the agent reloaded, so routing kept the agent where it was. |
 | `user_pinned` | no | The agent is pinned by the user, by `zerosub.agents.account`, or by `metadata["zerosub.account"]` at creation (that request pins a portable agent too). Release it with `zerosub.agents.account` and `accountId: null` first. |

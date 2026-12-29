@@ -1,4 +1,4 @@
-import type { PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { AgentChanges } from "./server/agent-changes";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
@@ -149,24 +149,25 @@ export default function contribute(server: PluginServerContext) {
     await service.rename(accountId, label);
     return { ok: true as const };
   });
-  server.handle(removeAccount, async ({ accountId, signOut, archive }, { paseo }) => {
-    const { affected, moves, archived } = await service.remove(paseo, accountId, signOut === true, archive ?? []);
+  server.handle(removeAccount, async ({ accountId, signOut, archive }, context) => {
+    const { affected, moves, archived } = await service.remove(context.paseo, accountId, signOut === true, archive ?? [], permissionsOf(context));
     return { ok: true as const, movedAgents: affected, moves, archived };
   });
   server.handle(heldConversations, async ({ accountId }, { paseo }) => ({ conversations: await service.heldConversations(paseo, accountId) }));
   server.handle(setNextAgentAccount, ({ accountId, enabled }) => service.setNextAgent(accountId, enabled));
-  server.handle(setDefaultAccount, ({ accountId }, { paseo }) => service.setDefault(paseo, accountId));
+  server.handle(setDefaultAccount, ({ accountId }, context) => service.setDefault(context.paseo, accountId, permissionsOf(context)));
   server.handle(clearAccountLimit, async ({ accountId }) => {
     await service.clearLimit(accountId);
     return { ok: true as const };
   });
-  server.handle(redeemReset, ({ accountId, agentId }, { paseo }) => service.redeem(paseo, accountId, agentId));
-  server.handle(setAgentAccount, ({ agentId, accountId, allowLimited }, { paseo }) =>
-    service.setAgentAccount(paseo, agentId, accountId, { allowLimited: allowLimited === true }),
+  server.handle(redeemReset, ({ accountId, agentId }, context) => service.redeem(context.paseo, accountId, agentId, permissionsOf(context)));
+  server.handle(setAgentAccount, ({ agentId, accountId, allowLimited }, context) =>
+    service.setAgentAccount(context.paseo, agentId, accountId, { allowLimited: allowLimited === true, permissions: permissionsOf(context) }),
   );
-  server.handle(moveBeforeLimit, ({ agentId, accountId, stopBackgroundWork }, { paseo }) => service.moveBeforeLimit(paseo, agentId, accountId, { stopBackgroundWork }));
+  server.handle(moveBeforeLimit, ({ agentId, accountId, stopBackgroundWork }, context) =>
+    service.moveBeforeLimit(context.paseo, agentId, accountId, { stopBackgroundWork, permissions: permissionsOf(context) }));
   server.handle(forkAgent, ({ agentId, destination }, { paseo }) => service.forkAgent(paseo, agentId, destination));
-  server.handle(setAccountEnabled, ({ accountId, enabled }, { paseo }) => service.setAccountEnabled(paseo, accountId, enabled));
+  server.handle(setAccountEnabled, ({ accountId, enabled }, context) => service.setAccountEnabled(context.paseo, accountId, enabled, permissionsOf(context)));
   server.handle(addApiAccount, async (input) => ({ accountId: await service.addApiAccount(input) }));
   server.handle(updateApiAccount, async ({ accountId, ...input }) => {
     await service.updateApiAccount(accountId, input);
@@ -188,6 +189,11 @@ export default function contribute(server: PluginServerContext) {
     stopSettings();
     await service.stop();
   };
+}
+
+/** What the caller of an RPC may do in Paseo, which 0.23 and later say; the SDK's types don't list it yet. */
+export function permissionsOf(context: PluginHandlerContext): readonly string[] | undefined {
+  return (context as PluginHandlerContext & { account?: { permissions?: readonly string[] } }).account?.permissions;
 }
 
 /**

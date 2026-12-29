@@ -646,6 +646,12 @@ function requestedAccount(request: PluginSessionOpenRequest | AgentCreateRequest
   return typeof value === "string" && value ? value : undefined;
 }
 
+/** The permission Paseo asks for on every request that changes an agent. */
+const WRITE_PERMISSION = "workspace.write";
+
+/** The connection to change an agent on for a caller, or null when the caller may not change it (see `Service.reach`). */
+type Reach = (agentId: string) => Promise<PaseoApi | null>;
+
 export class Service {
   private readonly continuations: CodexContinuations;
   private paseo: PaseoApi | null = null;
@@ -859,6 +865,20 @@ export class Service {
     if (this.paseo) return;
     this.paseo = this.own ?? paseo;
     this.checkCodexSpeed();
+  }
+
+  /**
+   * Which connection an RPC's work on an agent runs on when it can outlast the answer. The caller's
+   * closes with the answer on Paseo 0.23 and later, and a reload cut off there counts as failed though
+   * Paseo finishes it. The plugin's own lasts, but may change any agent, so an agent gets it only once
+   * the caller's shows it, which it does only within the caller's scope, and only with the permission
+   * to change agents. An older Paseo gives every caller the plugin's.
+   */
+  private reach(caller: PaseoApi, permissions: readonly string[] | undefined): Reach {
+    const own = this.own;
+    if (!own || caller === own) return async () => caller;
+    if (!permissions?.includes(WRITE_PERMISSION)) return async () => null;
+    return async (agentId) => ((await findAgent(caller, agentId)) ? own : null);
   }
 
   async start(): Promise<void> {
@@ -3042,7 +3062,7 @@ export class Service {
    * carries on, show the result. A second request meanwhile is answered `pending` too, and one just
    * after a reset `already_used`; neither spends another.
    */
-  async redeem(paseo: PaseoApi, accountId: string, agentId?: string): Promise<RedeemResult> {
+  async redeem(paseo: PaseoApi, accountId: string, agentId?: string, permissions?: readonly string[]): Promise<RedeemResult> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const account = findAccount(await this.store.read(), accountId);
@@ -3053,18 +3073,20 @@ export class Service {
     if (this.redeeming.has(account.id)) {
       return pending(`A reset is already being used on ${account.label}. Its limits show here once it's done; don't use another.`);
     }
+    // Checked before the reset, which can outlast the answer.
+    const on = agentId ? await this.reach(paseo, permissions)(agentId) : null;
     const task = (async (): Promise<RedeemResult> => {
       const reply = await this.redeemOn(account, false);
       let continued = false;
-      if (reply.outcome === "reset" && agentId) {
-        continued = await this.continueAfterReset(paseo, agentId, account, reply.message).catch(() => false);
+      if (reply.outcome === "reset" && agentId && on) {
+        continued = await this.continueAfterReset(on, agentId, account, reply.message).catch(() => false);
       }
       return { ...reply, continued };
     })();
     task.catch((error: unknown) => log(`using a reset on ${account.label} failed`, error));
     if (await settles(task, replyBy - Date.now())) return task;
     return pending(
-      `Still using the reset on ${account.label}. Its limits show here once it's done${agentId && this.prefs.autoContinue ? ", and the agent carries on" : ""}; don't use another.`,
+      `Still using the reset on ${account.label}. Its limits show here once it's done${on && this.prefs.autoContinue ? ", and the agent carries on" : ""}; don't use another.`,
     );
   }
 
@@ -5063,18 +5085,22 @@ export class Service {
    * agents another move has and leaves ones in use a moment ago for later; with `expected`, it only
    * makes the moves it decided on, since whatever changed under it is for its next pass. `summary`
    * fills in as agents move, with the ones still to go in `pending`, for an answer that can't wait.
+   *
+   * With `reach`, an agent moves on the connection it gives, and one it gives none for is left out:
+   * asked right before each move, so what's left once the caller's connection closes is for
+   * alignment, or with `ahead`, for every agent first, for moves alignment doesn't make.
    */
   private async reconcile(
     paseo: PaseoApi,
     reason: SwitchRow["reason"] | null,
     agentIds?: readonly string[],
     fromLabels: ReadonlyMap<string, string> = new Map(),
-    options: { summary?: ReopenSummary; background?: boolean; expected?: ReadonlyMap<string, string> } = {},
+    options: { summary?: ReopenSummary; background?: boolean; expected?: ReadonlyMap<string, string>; reach?: Reach; ahead?: boolean } = {},
   ): Promise<ReopenSummary> {
     const summary = options.summary ?? emptySummary();
     const families = await this.families.resolve(paseo);
     const initial = await this.store.read();
-    const due: Array<{ agentId: string; family: Family }> = [];
+    let due: Array<{ agentId: string; family: Family }> = [];
     for (const agent of await this.liveAgents(paseo, agentIds)) {
       const family = families[agent.provider];
       if (!family) continue;
@@ -5082,6 +5108,13 @@ export class Service {
       const current = this.runningOn(initial, agent.id, family);
       const target = this.targetFor(initial, agent.id, family, current);
       if (target && target !== current && (current || this.onFolderLogin(initial, agent.id))) due.push({ agentId: agent.id, family });
+    }
+    // Looked up while the caller's connection is open: once it has closed, no agent passes any more.
+    const reached = new Map<string, PaseoApi | null>();
+    const { reach } = options;
+    if (reach && options.ahead) {
+      await Promise.all(due.map(async ({ agentId }) => reached.set(agentId, await reach(agentId))));
+      due = due.filter(({ agentId }) => reached.get(agentId));
     }
     summary.pending.push(...due.map(({ agentId }) => agentId));
     for (const { agentId, family } of due) {
@@ -5094,6 +5127,8 @@ export class Service {
         // Moved, or no longer wanted, meanwhile.
         if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) continue;
         if (options.expected && options.expected.get(agentId) !== target) continue;
+        const on = reach ? (reached.get(agentId) ?? (await reach(agentId))) : paseo;
+        if (!on) continue;
         const why = reason ?? this.driftReason(state, agentId, current, target, Date.now());
         const row: SwitchRow = {
           family,
@@ -5109,7 +5144,7 @@ export class Service {
           detail: null,
           at: new Date().toISOString(),
         };
-        const result = await this.reopenAgent(paseo, agentId, { row, background: options.background });
+        const result = await this.reopenAgent(on, agentId, { row, background: options.background });
         if (result.outcome === "reopened") summary.reopened.push(agentId);
         else if (result.outcome === "deferred") summary.deferred.push(agentId);
         else if (result.outcome === "failed") summary.failed.push({ agentId, error: result.error });
@@ -5122,7 +5157,7 @@ export class Service {
           this.alignedAt.set(agentId, { accountId: target, at: Date.now(), noted: true });
           if (noted) continue;
         }
-        await this.noteOutcome(paseo, agentId, row, result);
+        await this.noteOutcome(on, agentId, row, result);
       } finally {
         release?.();
         const index = summary.pending.indexOf(agentId);
@@ -5836,7 +5871,7 @@ export class Service {
   }
 
   /** Makes an account the default. Moving agents can outlast the RPC: see `answerBy`. */
-  async setDefault(paseo: PaseoApi, accountId: string): Promise<ReopenSummary> {
+  async setDefault(paseo: PaseoApi, accountId: string, permissions?: readonly string[]): Promise<ReopenSummary> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const account = findAccount(await this.store.read(), accountId);
@@ -5876,7 +5911,9 @@ export class Service {
     }
     if (agentIds?.length === 0) return emptySummary();
     const summary = emptySummary();
-    return this.answerBy(replyBy, this.reconcile(paseo, "default", agentIds, undefined, { summary }), summary);
+    // Nothing else finishes these moves: alignment leaves agents on an account that still works.
+    const options = { summary, reach: this.reach(paseo, permissions), ahead: true };
+    return this.answerBy(replyBy, this.reconcile(paseo, "default", agentIds, undefined, options), summary);
   }
 
   /**
@@ -5885,7 +5922,7 @@ export class Service {
    * and return when it's enabled again. ChatGPT conversations can't change accounts, so the ones
    * already on it stay there; `stayed` counts them.
    */
-  async setAccountEnabled(paseo: PaseoApi, accountId: string, enabled: boolean): Promise<ReopenSummary & { stayed: number }> {
+  async setAccountEnabled(paseo: PaseoApi, accountId: string, enabled: boolean, permissions?: readonly string[]): Promise<ReopenSummary & { stayed: number }> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const state = await this.store.read();
@@ -5939,7 +5976,9 @@ export class Service {
       ).length;
     }
     const summary = emptySummary();
-    const moved = await this.answerBy(replyBy, this.reconcile(paseo, enabled ? "enabled" : "disabled", undefined, undefined, { summary }), summary);
+    // Alignment moves agents off a disabled account by itself, but none back to an enabled one.
+    const options = { summary, reach: this.reach(paseo, permissions), ahead: enabled };
+    const moved = await this.answerBy(replyBy, this.reconcile(paseo, enabled ? "enabled" : "disabled", undefined, undefined, options), summary);
     return { ...moved, stayed };
   }
 
@@ -6048,7 +6087,7 @@ export class Service {
     paseo: PaseoApi,
     agentId: string,
     accountId: string | null,
-    options: { allowLimited?: boolean } = {},
+    options: { allowLimited?: boolean; permissions?: readonly string[] } = {},
   ): Promise<ReopenSummary> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     const allowLimited = options.allowLimited === true;
@@ -6090,6 +6129,8 @@ export class Service {
       // there would be refused, a ChatGPT hand-off's to its new tab too.
       throw new Error(`${target.label} reached its quota maximum. Raise it in Accounts or pick another account.`);
     }
+    const on = await this.reach(paseo, options.permissions)(agentId);
+    if (!on) throw new Error("Your Paseo account isn't allowed to change this agent.");
     // Someone picked its account (or pinned it past the limit): it's theirs to carry on now, not
     // ZeroSub's once an account has room (see `resumeWaiting`).
     await this.forgetWait(agentId);
@@ -6106,8 +6147,8 @@ export class Service {
         const from = findAccount(state, current)?.label ?? null;
         const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
           const original = findAccount(state, current);
-          if (family === "antigravity" && original && await this.switchAntigravityInPlace(paseo, agentId, original, target, "user")) {
-            await this.appendRow(paseo, agentId, {
+          if (family === "antigravity" && original && await this.switchAntigravityInPlace(on, agentId, original, target, "user")) {
+            await this.appendRow(on, agentId, {
               family, from, to: target.label, reason: "manual", resetsAt: null,
               continued: false, continuedIn: null, toFamily: null, toProvider: null,
               outcome: "switched", sameConversation: true, detail: null, at: new Date().toISOString(),
@@ -6115,14 +6156,14 @@ export class Service {
             return { ...emptySummary(), reopened: [agentId] };
           }
           const continuation = await this.continueElsewhere(
-            paseo,
+            on,
             agentId,
             target,
             `you moved the work to your ${FAMILY_LABEL[family]} account "${target.label}"`,
             undefined,
             "user",
           );
-          await this.appendRow(paseo, agentId, {
+          await this.appendRow(on, agentId, {
             family,
             from,
             to: target.label,
@@ -6142,7 +6183,7 @@ export class Service {
         // Creating the other tab outlasts the RPC: it finishes in the background, and says if it can't.
         handoff.catch(async (error: unknown) => {
           log(`could not continue ${agentId} on ${target.label}`, error);
-          await this.appendRow(paseo, agentId, {
+          await this.appendRow(on, agentId, {
             family,
             from,
             to: target.label,
@@ -6172,7 +6213,7 @@ export class Service {
       } else delete draft.bindings[agentId];
     });
     const summary = emptySummary();
-    return this.answerBy(replyBy, this.reconcile(paseo, "manual", [agentId], undefined, { summary }), summary);
+    return this.answerBy(replyBy, this.reconcile(on, "manual", [agentId], undefined, { summary }), summary);
   }
 
   async setQuotaCeiling(accountId: string, windowId: string, percent: number): Promise<void> {
@@ -6269,7 +6310,7 @@ export class Service {
     paseo: PaseoApi,
     agentId: string,
     accountId: string,
-    options: { stopBackgroundWork?: boolean } = {},
+    options: { stopBackgroundWork?: boolean; permissions?: readonly string[] } = {},
   ): Promise<MoveBeforeLimitReply> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
@@ -6285,6 +6326,8 @@ export class Service {
     if (!this.prefs.autoSwitch) return reply("refused", "auto_switch_off", "Automatic switching is off.");
     const info = await agentInfo(paseo, agentId);
     if (!info || info.archived || info.status === "closed") return reply("refused", "not_open", "The agent isn't open.");
+    const on = await this.reach(paseo, options.permissions)(agentId);
+    if (!on) return reply("refused", "not_allowed", "The caller isn't allowed to change this agent.");
     const family = (await this.families.resolve(paseo))[info.provider];
     if (!family || !this.adapters[family].portable) return reply("refused", "unsupported_provider", "This agent's conversation can't change accounts in place.");
     const state = await this.store.read();
@@ -6379,15 +6422,15 @@ export class Service {
       const move = (async (): Promise<MoveBeforeLimitReply> => {
         try {
           // Background work was dealt with above; a turn that starts now still holds the reload back.
-          const result = await this.reopenAgent(paseo, agentId, { unattended: !stopWork });
+          const result = await this.reopenAgent(on, agentId, { unattended: !stopWork });
           const after = await this.store.read();
           liveOn = this.runningOn(after, agentId, family) ?? liveOn;
           if (result.outcome === "deferred") {
             // Nothing is left waiting: the caller asks again.
             if (!hadDeferred) this.deferred.delete(agentId);
             await restore();
-            const latest = await agentInfo(paseo, agentId);
-            const left = latest && !busy(latest) ? await this.workingInBackground(paseo, latest) : null;
+            const latest = await agentInfo(on, agentId);
+            const left = latest && !busy(latest) ? await this.workingInBackground(on, latest) : null;
             return left ? waitWork(left.jobs, stopped) : waitTurn(stopped);
           }
           if (result.outcome === "reopened" && liveOn === current) {
@@ -6401,7 +6444,7 @@ export class Service {
             this.notePlacement(liveOn ?? target.id, Date.now());
             // The plugin that moved it carries it on, so ZeroSub doesn't as well (see `resumeWaiting`).
             await this.forgetWait(agentId);
-            await this.appendRow(paseo, agentId, await this.landed(row, agentId));
+            await this.appendRow(on, agentId, await this.landed(row, agentId));
             if (liveOn === target.id) return reply("moved", null, null, { stopped: ended });
             const there = findAccount(after, liveOn)?.label ?? liveOn;
             return reply("refused", "landed_elsewhere", `It reopened on ${there ?? "another account"} instead: ${target.label} couldn't take it by then.`, { stopped: ended });
@@ -6410,7 +6453,7 @@ export class Service {
             // The reload may yet open: the binding stays, and the row says the move is still to come.
             // The plugin that moved it carries it on then, as one that landed (see above).
             await this.forgetWait(agentId);
-            await this.noteOutcome(paseo, agentId, row, result);
+            await this.noteOutcome(on, agentId, row, result);
             return reply("pending", null, "The reload is taking a while. The agent's timeline and zerosub.state say where it lands.", { stopped: ended });
           }
           await restore();
@@ -6554,6 +6597,7 @@ export class Service {
     accountId: string,
     signOut = false,
     archive: readonly string[] = [],
+    permissions?: readonly string[],
   ): Promise<{ affected: number; moves: ReopenSummary; archived: number }> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
@@ -6620,7 +6664,8 @@ export class Service {
     // Idle agents move now and busy ones after their turn. The home is signed out and deleted by the
     // cleanup pass only once nothing runs on it any more.
     const summary = emptySummary();
-    const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
+    const options = { summary, reach: this.reach(paseo, permissions) };
+    const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), options), summary);
     // Not on the caller's connection, which may close before it's done.
     void this.cleanUpHomes(this.paseo ?? paseo).catch((error: unknown) => log("cleanup failed", error));
     return { affected: affected.length, moves, archived: archived.length };
