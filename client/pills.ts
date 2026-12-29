@@ -654,13 +654,17 @@ export function accountName(state: StateView, account: AccountView, now: number)
 }
 
 /**
- * The windows that stop the whole account, as a full "Weekly · Opus" doesn't, as they stand at
- * `now`. None for a signed-out account, whose last reading may be long gone.
+ * Account-wide windows, or Gemini windows for Antigravity, evaluated at `now`.
+ * Signed-out accounts omit stale readings.
  */
 function shownWindows(account: AccountView, now: number): { name: string; percent: number; resetsAt: string | null }[] {
   if (account.status === "signed_out" || !account.usage) return [];
-  return account.usage.windows.filter(capsAccount).map((usageWindow) => ({
-    name: shortWindowLabel(usageWindow.label),
+  const antigravity = account.family === "antigravity";
+  const windows = account.usage.windows.filter((usageWindow) =>
+    antigravity ? usageWindow.id.startsWith("agy-gemini-") : capsAccount(usageWindow),
+  );
+  return windows.map((usageWindow) => ({
+    name: shortWindowLabel(antigravity ? usageWindow.label.split(" · ")[0]! : usageWindow.label),
     // Past its reset, a window starts again from nothing; the next reading says how much since.
     percent: usageWindow.resetsAt && Date.parse(usageWindow.resetsAt) <= now ? 0 : usageWindow.usedPercent,
     resetsAt: usageWindow.resetsAt,

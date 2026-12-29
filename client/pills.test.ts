@@ -5,7 +5,7 @@ import { preferences } from "../shared/preferences";
 import { setAgentAccount } from "../shared/rpc";
 import type { MenuEntry } from "./account-menu";
 import { forgetControlsShown, setControlShown } from "./control-visibility";
-import { agentMenu, contributePills } from "./pills";
+import { agentMenu, contributePills, usageLine } from "./pills";
 import { resetPopover } from "./reset-confirm";
 import type { StoreSnapshot, ZeroSubStore } from "./store";
 
@@ -756,4 +756,22 @@ describe("the account button's menu, opened from the Account control", () => {
     expect(rpc).toHaveBeenCalledWith(setAgentAccount, { agentId: AGENT, accountId: "home" });
     await vi.waitFor(() => expect(store.refresh).toHaveBeenCalled());
   });
+});
+
+it("summarizes Gemini quota for Antigravity", () => {
+  const current = account("agy", {
+    family: "antigravity",
+    usage: {
+      fetchedAt: "2026-12-01T00:00:00Z",
+      windows: [
+        { id: "agy-claude-and-gpt-weekly", label: "Weekly · Claude and GPT Models", usedPercent: 100, resetsAt: null },
+        { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 24, resetsAt: null },
+      ],
+      error: null,
+      cached: false,
+      resets: null,
+      credits: null,
+    },
+  });
+  expect(usageLine(current, Date.parse("2026-12-01T00:00:00Z"))).toBe("7d 24%");
 });
