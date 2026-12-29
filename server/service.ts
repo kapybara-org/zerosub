@@ -5753,8 +5753,14 @@ export class Service {
     if (!known || known.toLowerCase() === "default") this.agentModels.set(agentId, scope);
   }
 
+  /**
+   * The open agents, read again after `AGENT_LIST_MS`. Paseo 0.23 and later list a caller only the
+   * agents in its scope, so the list kept is the plugin's own, and a caller's is read each time. On an
+   * older Paseo every connection is the plugin's.
+   */
   private cachedAgents(paseo: PaseoApi): Promise<AgentInfo[]> {
-    if (this.agentCache && Date.now() - this.agentCache.at < AGENT_LIST_MS) return this.agentCache.agents;
+    const kept = !this.own || paseo === this.own;
+    if (kept && this.agentCache && Date.now() - this.agentCache.at < AGENT_LIST_MS) return this.agentCache.agents;
     const agents = listAgents(paseo, false).then((result) => {
       for (const agent of result.agents) {
         this.agentModes.set(agent.id, agent.modeId);
@@ -5762,6 +5768,7 @@ export class Service {
       }
       return result.agents;
     });
+    if (!kept) return agents;
     this.agentCache = { at: Date.now(), agents };
     agents.catch(() => {
       this.agentCache = null;
