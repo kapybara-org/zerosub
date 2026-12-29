@@ -3,6 +3,8 @@ import type { AgentRoute, StateView } from "../shared/model";
 
 /** How many agents that left the list are remembered; an app older than the oldest gets the whole list. */
 const MAX_GONE = 5_000;
+/** How many callers' lists are kept; one dropped gets every row at its next poll. */
+const MAX_CALLERS = 32;
 
 /**
  * Turns whole `zerosub.state` answers into what changed since the one an app already has. `agents`
@@ -67,5 +69,28 @@ export class AgentChanges {
     if (id !== this.id || !revision || rest.length > 0 || !/^\d+$/.test(revision)) return null;
     const from = Number(revision);
     return from >= this.oldest && from <= this.revision ? from : null;
+  }
+}
+
+/**
+ * Each caller's own changes. Callers can be shown different agents (Paseo 0.23 and later keep each to
+ * its scope), and in one list for all of them, every agent that one isn't shown would count as gone
+ * and be named to it.
+ */
+export class ChangesByCaller {
+  private readonly callers = new Map<string, AgentChanges>();
+
+  constructor(private readonly maxCallers = MAX_CALLERS) {}
+
+  answer(caller: string, view: StateView, since?: string): StateView {
+    const changes = this.callers.get(caller) ?? new AgentChanges();
+    // The caller heard from longest ago is dropped first.
+    this.callers.delete(caller);
+    this.callers.set(caller, changes);
+    for (const oldest of this.callers.keys()) {
+      if (this.callers.size <= this.maxCallers) break;
+      this.callers.delete(oldest);
+    }
+    return changes.answer(view, since);
   }
 }

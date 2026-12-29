@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { routeOf, withEveryAgent } from "../client/agent-routes";
 import type { AgentRoute, StateView } from "../shared/model";
-import { AgentChanges } from "./agent-changes";
+import { callerOf } from "../index.server";
+import { AgentChanges, ChangesByCaller } from "./agent-changes";
 
 const row = (n: number, overrides: Partial<AgentRoute> = {}): AgentRoute => ({
   agentId: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
@@ -89,5 +90,36 @@ describe("only the agents that changed", () => {
     expect(withEveryAgent(first, idle).agents).toBe(first.agents);
     const busy = changes.answer(view([row(0, { pinned: true }), ...agents.slice(1)]), first.agentsSince);
     expect(size(busy)).toBeLessThan(600);
+  });
+});
+
+describe("callers that are shown different agents", () => {
+  it("never hear of an agent only another caller is shown", () => {
+    const changes = new ChangesByCaller();
+    const all = changes.answer("owner", view(rows(3)));
+    const some = changes.answer("limited", view([row(0)]));
+    expect(ids(some)).toEqual([row(0).agentId]);
+    changes.answer("owner", view(rows(4)), all.agentsSince);
+    const next = changes.answer("limited", view([row(0)]), some.agentsSince);
+    expect(next.agents).toEqual([]);
+    expect(next.agentsGone).toEqual([]);
+  });
+
+  it("get every row again once their list was dropped, or when they name another caller's", () => {
+    const changes = new ChangesByCaller(2);
+    const first = changes.answer("a", view(rows(2)));
+    changes.answer("b", view(rows(2)));
+    expect(changes.answer("a", view(rows(2)), first.agentsSince).agents).toEqual([]);
+    changes.answer("c", view(rows(2))); // Drops b, heard from longest ago.
+    expect(changes.answer("a", view(rows(2)), first.agentsSince).agents).toEqual([]);
+    const foreign = changes.answer("b", view(rows(2)), first.agentsSince);
+    expect(foreign.agents).toHaveLength(2);
+    expect(foreign.agentsGone).toBeUndefined();
+  });
+
+  it("are told apart by account and session, where Paseo names them", () => {
+    const of = (id?: string, sessionId?: string) => callerOf({ paseo: {}, ...(id ? { account: { id }, origin: { sessionId } } : {}) } as never);
+    expect(new Set([of(), of("a", "1"), of("a", "2"), of("b", "1")]).size).toBe(4);
+    expect(of("a", "1")).toBe(of("a", "1"));
   });
 });

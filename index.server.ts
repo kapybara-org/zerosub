@@ -1,5 +1,5 @@
-import type { PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
-import { AgentChanges } from "./server/agent-changes";
+import type { PluginHandlerContext, PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import { ChangesByCaller } from "./server/agent-changes";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
 import { CodexAdapter } from "./server/codex";
@@ -123,9 +123,9 @@ export default function contribute(server: PluginServerContext) {
     console.error("[ZeroSub] this Paseo doesn't report closed agents", describe(error));
   }
 
-  const changes = new AgentChanges();
-  server.handle(getState, async ({ refreshUsage, accountId, agentsSince }, { paseo }) =>
-    changes.answer(await service.view(paseo, refreshUsage, accountId), agentsSince));
+  const changes = new ChangesByCaller();
+  server.handle(getState, async ({ refreshUsage, accountId, agentsSince }, context) =>
+    changes.answer(callerOf(context), await service.view(context.paseo, refreshUsage, accountId), agentsSince));
   server.handle(startLogin, ({ family, method, accountId, proxy, shareSessions, scope }) => service.startLogin(family, method, accountId, proxy, shareSessions, scope));
   server.handle(submitLoginCode, ({ loginId, code }) => service.submitCode(loginId, code));
   server.handle(cancelLogin, ({ loginId }) => service.cancelLogin(loginId));
@@ -228,4 +228,13 @@ export function checkPrompts(server: PluginServerContext, service: Pick<Service,
       console.error("[ZeroSub] this Paseo can't check prompts against quota maximums", describe(error));
     }
   }
+}
+
+/**
+ * Who calls an RPC, down to the session, whose scope can be narrower than its account's. Paseo 0.23
+ * and later say, though the SDK's types don't list it yet; an older one shows everyone the same agents.
+ */
+export function callerOf(context: PluginHandlerContext): string {
+  const { account, origin } = context as PluginHandlerContext & { account?: { id?: string }; origin?: { sessionId?: string } };
+  return JSON.stringify([account?.id ?? null, origin?.sessionId ?? null]);
 }
