@@ -172,6 +172,26 @@ function fakePaseo(listed: (agentId: string) => boolean) {
   return { paseo, agents, agent, add, sent, notes, timelines, deliver, checkPrompts };
 }
 
+/** `paseo` as Paseo 0.23 gives it to an RPC handler: once closed, every call on it fails, on handles from it too. */
+function closing<T extends object>(paseo: T): { paseo: T; close: () => void } {
+  let closed = false;
+  const wrap = <V extends object>(target: V): V =>
+    new Proxy(target, {
+      get(object, key) {
+        const value = Reflect.get(object, key) as unknown;
+        if (typeof value === "function") {
+          return (...args: unknown[]) => {
+            if (key === "ref") return wrap(value.apply(object, args) as object);
+            if (closed) return Promise.reject(new Error("Caller-scoped context.paseo cannot be used after its handler returned; use the current handler's context.paseo or server.paseo."));
+            return value.apply(object, args) as unknown;
+          };
+        }
+        return value && typeof value === "object" ? wrap(value) : value;
+      },
+    });
+  return { paseo: wrap(paseo), close: () => void (closed = true) };
+}
+
 interface SetUpOptions {
   /** The preferences as saved; "Continue agents when a limit resets" is on unless they say otherwise. */
   prefs?: Record<string, unknown>;
@@ -340,6 +360,20 @@ describe("continuing agents when a limit resets", () => {
 
     it("is carried on by the 30-second upkeep", async () => {
       const t = await setUp();
+      await t.turn(AGENT);
+      await t.reset(WORK);
+      await (t.service as unknown as { tick(): Promise<void> }).tick();
+      await vi.waitFor(() => expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]));
+      await vi.waitFor(async () => expect(await t.waits()).toEqual({}));
+    });
+
+    it("is carried on by the 30-second upkeep on Paseo 0.23, whose app calls get a connection that closes as they return", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const t = await setUp();
+      t.service.useOwnConnection(t.paseo as never);
+      const call = closing(t.paseo);
+      await t.service.view(call.paseo as never); // The app asks first, before any agent does anything.
+      call.close();
       await t.turn(AGENT);
       await t.reset(WORK);
       await (t.service as unknown as { tick(): Promise<void> }).tick();

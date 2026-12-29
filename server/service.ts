@@ -649,6 +649,8 @@ function requestedAccount(request: PluginSessionOpenRequest | AgentCreateRequest
 export class Service {
   private readonly continuations: CodexContinuations;
   private paseo: PaseoApi | null = null;
+  /** The plugin's own connection, where Paseo gives it one (see `useOwnConnection`). */
+  private own: PaseoApi | null = null;
   private prefs: Preferences = DEFAULT_PREFERENCES;
   private syncingCodexSpeed = false;
   private codexSpeedRescan = false;
@@ -841,10 +843,21 @@ export class Service {
     if (routingChanged && this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
   }
 
-  /** Remember the plugin's SDK connection for background work (cleanup, failover). */
+  /**
+   * Has background work run on the plugin's own connection (`server.paseo`, Paseo 0.23 and later).
+   * That Paseo closes the one an RPC handler gets once the handler returns, so it can't be kept.
+   */
+  useOwnConnection(paseo: PaseoApi): void {
+    this.own = paseo;
+  }
+
+  /**
+   * Remember a connection for background work (cleanup, failover): the plugin's own, or on an older
+   * Paseo, where every handler gets the plugin's, the one given.
+   */
   attach(paseo: PaseoApi): void {
     if (this.paseo) return;
-    this.paseo = paseo;
+    this.paseo = this.own ?? paseo;
     this.checkCodexSpeed();
   }
 
@@ -5479,7 +5492,8 @@ export class Service {
         void this.ensureFamily("antigravity").catch(() => undefined);
       }
     }
-    void this.prune(paseo).catch(() => undefined);
+    // Not on the caller's connection, which may close before it's done.
+    void this.prune(this.paseo ?? paseo).catch(() => undefined);
     const state = await this.store.read();
     const families = await this.families.resolve(paseo);
     const agents = await this.cachedAgents(paseo);
@@ -6607,7 +6621,8 @@ export class Service {
     // cleanup pass only once nothing runs on it any more.
     const summary = emptySummary();
     const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
-    void this.cleanUpHomes(paseo).catch((error: unknown) => log("cleanup failed", error));
+    // Not on the caller's connection, which may close before it's done.
+    void this.cleanUpHomes(this.paseo ?? paseo).catch((error: unknown) => log("cleanup failed", error));
     return { affected: affected.length, moves, archived: archived.length };
   }
 
