@@ -8327,13 +8327,25 @@ type AgentSnapshot = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][
 
 function toAgentInfo(agent: AgentSnapshot): AgentInfo {
   const { metadata, controls, options } = agent as CodexSpeedState;
+  // Agent-spawned workers (e.g. subagents messaged by another agent rather than a human) have
+  // `lastUserMessageAt: null` even while running or after completing turns, so also check turn/usage state.
+  const turnState = agent as {
+    activeTurn?: { turnId?: string } | null;
+    lastSettledTurnId?: string | null;
+    lastUsage?: { contextWindowUsedTokens?: number | null } | null;
+  };
   return {
     id: agent.id,
     provider: agent.provider,
     workspaceId: agent.workspaceId ?? null,
     status: agent.status,
     archived: Boolean(agent.archivedAt),
-    hasHistory: Boolean(agent.lastUserMessageAt),
+    hasHistory: Boolean(
+      agent.lastUserMessageAt ||
+      turnState.activeTurn ||
+      turnState.lastSettledTurnId ||
+      (turnState.lastUsage?.contextWindowUsedTokens ?? 0) > 0,
+    ),
     title: agent.title ?? null,
     continuedFrom: agent.labels?.[CONTINUED_FROM_LABEL] ?? null,
     parentId: agent.labels?.[PARENT_LABEL]?.trim() || null,

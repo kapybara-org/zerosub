@@ -371,6 +371,33 @@ describe("a session that opens without ZeroSub's answer", () => {
     await opening;
     expect((await store.read()).bindings[AGENT]).toMatchObject({ accountId: CODEX_WORK, source: "thread" });
   });
+
+  it("leaves an agent-spawned thread with turns or token usage pinned where its history is when it opens unrouted", async () => {
+    for (const signal of [
+      { lastSettledTurnId: "acp:turn-1" },
+      { activeTurn: { turnId: "acp:turn-2", startedAt: EARLIER } },
+      { lastUsage: { contextWindowUsedTokens: 4096 } },
+    ]) {
+      const held = gate();
+      const { store, open } = await setUp(
+        {
+          accounts: codexAccounts(),
+          defaults: { claude: null, codex: CODEX_MAIN, pi: null },
+          bindings: { [AGENT]: { accountId: CODEX_WORK, source: "thread", at: EARLIER } },
+          sessions: { [AGENT]: { accountId: CODEX_WORK, family: "codex", openedAt: EARLIER } },
+        },
+        [{ ...live(AGENT, "codex"), lastUserMessageAt: null, ...signal }],
+        { env: held.wait },
+      );
+      const late = new AbortController();
+      const opening = open(AGENT, "refresh", late.signal);
+      await held.reached;
+      late.abort();
+      held.release();
+      await opening;
+      expect((await store.read()).bindings[AGENT]).toMatchObject({ accountId: CODEX_WORK, source: "thread" });
+    }
+  });
 });
 
 describe("closed agents", () => {
