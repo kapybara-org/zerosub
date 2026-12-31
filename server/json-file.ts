@@ -42,12 +42,32 @@ export async function writeJsonAtomic(path: string, value: unknown, { mode = 0o6
     } finally {
       await file.close();
     }
-    await rename(temporary, path);
+    await renameAtomic(temporary, path);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
   }
   if (durable) await syncDirectory(directory);
+}
+
+/** Retries transient Windows EPERM/EBUSY/EACCES locks (e.g. AV scans or concurrent readers) during atomic replacement. */
+async function renameAtomic(from: string, to: string): Promise<void> {
+  if (process.platform !== "win32") {
+    await rename(from, to);
+    return;
+  }
+  const delays = [25, 50, 75, 100, 150, 200, 250, 300, 400, 500, 500, 500];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const delay = delays[attempt];
+      if (delay === undefined || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
 }
 
 /** Makes a rename in `directory` durable. Where a directory can't be opened or synced, it's skipped. */
