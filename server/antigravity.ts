@@ -163,20 +163,31 @@ export function antigravityConversationId(sessionId: string): string | null {
   }
 }
 
-async function snapshotSqlite(src: string, backup: string): Promise<boolean> {
-  // Prefer Node's built-in node:sqlite (Node 22.5+/24) so in-place switching does not require
-  // an external `sqlite3` binary on the host, falling back to the CLI when unavailable.
+async function loadNodeSqlite(): Promise<typeof import("node:sqlite") | null> {
   try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(src, { readOnly: true, timeout: 5_000 });
-    try {
-      db.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`);
-      return true;
-    } finally {
-      db.close();
-    }
+    return await import("node:sqlite");
   } catch {
-    // Fall back to external sqlite3 CLI.
+    return null;
+  }
+}
+
+async function snapshotSqlite(src: string, backup: string): Promise<boolean> {
+  // Prefer Node's built-in node:sqlite (unflagged since Node 22.13 / 24) so in-place switching does
+  // not require an external `sqlite3` CLI, falling back to the CLI when unavailable or busy.
+  const sqlite = await loadNodeSqlite();
+  if (sqlite) {
+    try {
+      const db = new sqlite.DatabaseSync(src, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 1000;");
+        db.prepare("VACUUM INTO ?").run(backup);
+        return true;
+      } finally {
+        db.close();
+      }
+    } catch {
+      await rm(backup, { force: true }).catch(() => undefined);
+    }
   }
   const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
   return result.code === 0;
@@ -184,21 +195,26 @@ async function snapshotSqlite(src: string, backup: string): Promise<boolean> {
 
 /**
  * Releases orphaned WAL/SHM sidecars left behind when a previous agy session exited abruptly.
- * Returns false if any reader or writer currently holds the database open.
+ * Returns false if any reader, writer, or idle WAL connection currently holds the database open.
  */
 async function releaseOrphanedWal(dest: string): Promise<boolean> {
-  try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(dest, { timeout: 0 });
+  const sqlite = await loadNodeSqlite();
+  if (sqlite) {
     try {
-      db.exec("BEGIN EXCLUSIVE; COMMIT; PRAGMA journal_mode = DELETE;");
-      return true;
-    } finally {
-      db.close();
+      const db = new sqlite.DatabaseSync(dest);
+      try {
+        db.exec("PRAGMA busy_timeout = 0;");
+        const row = db.prepare("PRAGMA journal_mode = DELETE").get() as { journal_mode?: string } | undefined;
+        return row?.journal_mode?.toLowerCase() === "delete";
+      } finally {
+        db.close();
+      }
+    } catch {
+      return false;
     }
-  } catch {
-    return false;
   }
+  const result = await run("sqlite3", ["-cmd", ".timeout 0", dest, "PRAGMA journal_mode = DELETE;"], { timeoutMs: 5_000 });
+  return result.code === 0 && !result.timedOut && result.stdout.trim().toLowerCase() === "delete";
 }
 
 /** Snapshot a single conversation without sharing either login's profile. */
@@ -212,17 +228,15 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   if (!source?.isFile()) return false;
   const existing = await conversationFile(dest);
   const wal = await conversationFile(src + "-wal");
-  const freshness = Math.max(source.mtimeMs, wal?.mtimeMs ?? 0);
+  const freshness = Math.max(source.mtimeMs, wal && wal.size > 0 ? wal.mtimeMs : 0);
+  if (await conversationFile(dest + "-journal")) return false;
+  let destFreshness = 0;
   if (existing) {
     const existingWal = await conversationFile(dest + "-wal");
-    const destFreshness = Math.max(existing.mtimeMs, existingWal && existingWal.size > 0 ? existingWal.mtimeMs : 0);
+    destFreshness = Math.max(existing.mtimeMs, existingWal && existingWal.size > 0 ? existingWal.mtimeMs : 0);
     if (!existing.isFile() || destFreshness > freshness) return false;
-  }
-  let baseline = existing;
-  if (await conversationInUse(dest)) {
-    if (!existing || !(await releaseOrphanedWal(dest)) || (await conversationInUse(dest))) return false;
-    baseline = await conversationFile(dest);
-    if (!baseline?.isFile()) return false;
+  } else if (await conversationInUse(dest)) {
+    return false;
   }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = await mkdtemp(join(directory, ".zerosub-"));
@@ -231,17 +245,32 @@ export async function copyAntigravityConversation(id: string, from: string | nul
     if (!(await snapshotSqlite(src, backup))) return false;
     await chmod(backup, 0o600);
     await utimes(backup, source.atime, new Date(Math.floor(freshness)));
-    if (await conversationInUse(dest)) return false;
-    if (baseline) {
-      const latest = await lstat(dest);
-      if (latest.ino !== baseline.ino || latest.mtimeMs !== baseline.mtimeMs) return false;
-      await rename(backup, dest);
+    if (await conversationFile(dest + "-journal")) return false;
+    if (existing) {
+      const latest = await conversationFile(dest);
+      if (!latest?.isFile() || latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
+      let releasedWal = false;
+      if (await conversationInUse(dest)) {
+        if (!(await releaseOrphanedWal(dest))) return false;
+        releasedWal = true;
+        if (await conversationInUse(dest)) {
+          await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
+          return false;
+        }
+      }
+      try {
+        await rename(backup, dest);
+      } catch (error) {
+        if (releasedWal) await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
+        throw error;
+      }
     } else {
+      if (await conversationInUse(dest)) return false;
       await link(backup, dest);
     }
     return true;
   } finally {
-    await rm(temporary, { recursive: true, force: true });
+    await rm(temporary, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
   }
 }
 

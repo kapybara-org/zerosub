@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -148,6 +148,8 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
   });
 });
 
+const hasNodeSqlite = await import("node:sqlite").then(() => true, () => false);
+
 describe("Antigravity accounts", () => {
   it("reads the native conversation ID from Paseo's versioned persistence token", () => {
     const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
@@ -194,20 +196,26 @@ describe("Antigravity accounts", () => {
         expect(await copyAntigravityConversation(id, from, to)).toBe(false);
         const older = new Date(Date.now() - 1000);
         await utimes(db(to), older, older);
-        // An actively open destination must be refused, while orphaned WAL/SHM sidecars from a
-        // previously switched-off session are cleaned up so A -> B -> A round-trips succeed.
-        const destLock = spawn("sqlite3", ["-batch", db(to)]);
-        const destExited = once(destLock, "exit");
+        // An idle open WAL connection on dest (not just an active write transaction) must be refused.
+        execFileSync("sqlite3", [db(to), "PRAGMA journal_mode=WAL;"]);
+        await utimes(db(to), older, older);
+        const destHolder = spawn("sqlite3", ["-batch", db(to)]);
+        const destExited = once(destHolder, "exit");
         try {
-          const locked = once(destLock.stdout, "data");
-          destLock.stdin.write("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; SELECT 'locked';\n");
-          expect(String((await locked)[0])).toContain("locked");
+          const opened = once(destHolder.stdout, "data");
+          destHolder.stdin.write("SELECT count(*) FROM history;\n");
+          expect(String((await opened)[0]).trim()).toBe("2");
           expect(await copyAntigravityConversation(id, from, to)).toBe(false);
         } finally {
-          destLock.stdin.end();
+          destHolder.stdin.end();
           await destExited;
         }
-        // Simulate an orphaned 0-byte -wal left behind after a process exited without checkpointing.
+        // A rollback journal on dest is never cleaned up.
+        await utimes(db(to), older, older);
+        await writeFile(db(to) + "-journal", "fixture");
+        expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        await rm(db(to) + "-journal", { force: true });
+        // An orphaned 0-byte -wal left behind after a process exited without checkpointing is recovered.
         await utimes(db(to), older, older);
         await writeFile(db(to) + "-wal", "");
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
@@ -217,7 +225,7 @@ describe("Antigravity accounts", () => {
     },
   );
 
-  it.skipIf(process.platform !== "linux")("snapshots a conversation via built-in node:sqlite without the sqlite3 CLI", async () => {
+  it.skipIf(process.platform !== "linux" || !hasNodeSqlite)("snapshots and recovers orphaned WAL via built-in node:sqlite without the sqlite3 CLI", async () => {
     vi.mocked(run).mockClear().mockResolvedValue({ code: null, stdout: "", stderr: "spawn sqlite3 ENOENT", timedOut: false });
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-node-sqlite-"));
     try {
@@ -231,6 +239,26 @@ describe("Antigravity accounts", () => {
       const srcDb = new DatabaseSync(dbPath(from));
       try {
         srcDb.exec("PRAGMA journal_mode=WAL; CREATE TABLE history (message); INSERT INTO history VALUES ('via node:sqlite');");
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
+        // Simulate realistic orphaned non-empty -wal/-shm sidecars older than src -> recovers and updates.
+        const walCopy = join(root, "wal-src.db");
+        const w = new DatabaseSync(walCopy);
+        try {
+          w.exec("PRAGMA journal_mode=WAL; CREATE TABLE history (message); INSERT INTO history VALUES ('older');");
+          await copyFile(walCopy, dbPath(to));
+          await copyFile(walCopy + "-wal", dbPath(to) + "-wal");
+          await copyFile(walCopy + "-shm", dbPath(to) + "-shm");
+        } finally {
+          w.close();
+        }
+        // Newer non-empty orphaned -wal on dest must be refused.
+        const future = new Date(Date.now() + 5000);
+        await utimes(dbPath(to) + "-wal", future, future);
+        expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        // Older non-empty orphaned -wal on dest is recovered and replaced with src.
+        const past = new Date(Date.now() - 5000);
+        await utimes(dbPath(to), past, past);
+        await utimes(dbPath(to) + "-wal", past, past);
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
       } finally {
         srcDb.close();
