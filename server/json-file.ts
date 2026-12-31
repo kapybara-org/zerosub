@@ -44,22 +44,32 @@ export async function writeJsonAtomic(path: string, value: unknown, { mode = 0o6
     }
     await renameAtomic(temporary, path);
   } catch (error) {
-    await rm(temporary, { force: true });
+    await rm(temporary, { force: true, maxRetries: 3 }).catch(() => undefined);
     throw error;
   }
   if (durable) await syncDirectory(directory);
 }
 
+export interface RenameAtomicOptions {
+  platform?: NodeJS.Platform;
+  delays?: readonly number[];
+  renameFn?: (from: string, to: string) => Promise<void>;
+}
+
+const WINDOWS_RENAME_DELAYS = [25, 50, 75, 100, 150, 200, 250, 300, 400, 500, 500, 500] as const;
+
 /** Retries transient Windows EPERM/EBUSY/EACCES locks (e.g. AV scans or concurrent readers) during atomic replacement. */
-async function renameAtomic(from: string, to: string): Promise<void> {
-  if (process.platform !== "win32") {
-    await rename(from, to);
+export async function renameAtomic(from: string, to: string, options: RenameAtomicOptions = {}): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const doRename = options.renameFn ?? rename;
+  if (platform !== "win32") {
+    await doRename(from, to);
     return;
   }
-  const delays = [25, 50, 75, 100, 150, 200, 250, 300, 400, 500, 500, 500];
+  const delays = options.delays ?? WINDOWS_RENAME_DELAYS;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await rename(from, to);
+      await doRename(from, to);
       return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;

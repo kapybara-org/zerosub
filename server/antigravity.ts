@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, utimes } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
-import { readJson, writeJsonAtomic } from "./json-file";
+import { readJson, renameAtomic, writeJsonAtomic } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
@@ -59,18 +59,21 @@ async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Pr
   if (process.platform === "win32") {
     // cmdkey /list reports stored credential targets without reading secrets.
     const result = await run("cmdkey", ["/list"], { env, timeoutMs: 3_000 });
-    return result.code === 0 && !result.timedOut && !/gemini:antigravity(?:-unified)?(?![\w-])/i.test(result.stdout);
+    return result.code === 0 && !result.timedOut && !/(?:^|[=\s])gemini:antigravity(?:-unified)?(?![\w-])/i.test(result.stdout);
   }
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
-  const result = await run("gdbus", [
-    "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
-    "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
-  ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
-  // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
-  // LC_ALL=C keeps gdbus's own messages untranslated.
-  if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
-  return result.code === 0 && !result.timedOut && result.stdout.trim() === "(@ao [], @ao [])";
+  for (const username of ["antigravity-unified", "antigravity"]) {
+    const result = await run("gdbus", [
+      "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
+      "--method", "org.freedesktop.Secret.Service.SearchItems", `{'service': 'gemini', 'username': '${username}'}`,
+    ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
+    // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
+    // LC_ALL=C keeps gdbus's own messages untranslated.
+    if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
+    if (result.code !== 0 || result.timedOut || result.stdout.trim() !== "(@ao [], @ao [])") return false;
+  }
+  return true;
 }
 
 /**
@@ -139,16 +142,17 @@ export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<
   if (usesTokenFile(env)) {
     for (const file of tokenFiles(env)) {
       const token = await readFile(file, "utf8").catch(() => null);
-      const email = token ? antigravityEmail(token) : null;
-      if (email) return email;
+      if (token !== null && token.trim() !== "") return antigravityEmail(token);
     }
     return null;
   }
+  // On Windows without forced file storage, agy stores its CLI login in Windows Credential Manager,
+  // whose secret payload ZeroSub does not read (so duplicate-account pausing applies only to file-backed tokens).
   if (process.platform === "win32") return null;
   for (const username of ["antigravity-unified", "antigravity"]) {
     const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", username], { env, timeoutMs: 3_000 });
-    const email = secret.code === 0 ? antigravityEmail(secret.stdout) : null;
-    if (email) return email;
+    if (secret.code === null || secret.timedOut) return null;
+    if (secret.code === 0 && secret.stdout.trim() !== "") return antigravityEmail(secret.stdout);
   }
   return null;
 }
@@ -215,13 +219,13 @@ export async function copyAntigravityConversation(id: string, from: string | nul
     if (existing) {
       const latest = await lstat(dest);
       if (latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
-      await rename(backup, dest);
+      await renameAtomic(backup, dest);
     } else {
       await link(backup, dest);
     }
     return true;
   } finally {
-    await rm(temporary, { recursive: true, force: true });
+    await rm(temporary, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
   }
 }
 
@@ -380,7 +384,7 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
 
   constructor(command: string, env: NodeJS.ProcessEnv) {
     super();
-    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let output = "";
     const read = (chunk: string) => {
       output = (output + chunk).slice(-8192);
@@ -391,7 +395,10 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
     this.child.stderr.setEncoding("utf8").on("data", read);
     this.child.stdin.on("error", () => undefined);
     this.finished = new Promise((resolve) => {
-      this.child.once("error", () => resolve({ ok: false, message: "Could not start Antigravity sign-in." }));
+      this.child.once("error", () => {
+        this.ended = true;
+        resolve({ ok: false, message: "Could not start Antigravity sign-in." });
+      });
       this.child.once("close", (code) => {
         this.ended = true;
         resolve({ ok: code === 0, message: code === 0 ? null : "Antigravity sign-in did not finish. Start again for a fresh link." });

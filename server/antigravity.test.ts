@@ -71,8 +71,10 @@ describe.skipIf(!supported)("Antigravity identity checks", () => {
 
   it.skipIf(process.platform !== "win32").each([
     ["empty", { code: 0, stdout: "Currently stored credentials:\r\n\r\n* NONE *\r\n", stderr: "", timedOut: false }, false],
+    ["unrelated targets", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-other\r\n    Target: foo-gemini:antigravity\r\n", stderr: "", timedOut: false }, false],
     ["unified entry", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-unified\r\n", stderr: "", timedOut: false }, true],
     ["legacy entry", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity\r\n", stderr: "", timedOut: false }, true],
+    ["timed out", { code: null, stdout: "", stderr: "", timedOut: true }, true],
     ["unavailable", { code: 1, stdout: "", stderr: "error", timedOut: false }, true],
   ] as const)("checks Windows Credential Manager when it is %s", async (_label, store, indeterminate) => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-wincred-"));
@@ -106,6 +108,29 @@ describe.skipIf(!supported)("Antigravity identity checks", () => {
     try {
       await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
       expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("checks both antigravity-unified and legacy antigravity in the desktop keyring", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-unified-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({
+      HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture",
+    });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command, args) => {
+      if (command === "agy") return failure;
+      const query = args.at(-1) ?? "";
+      return query.includes("antigravity-unified")
+        ? { code: 0, stdout: "([objectpath '/unified'], @ao [])", stderr: "", timedOut: false }
+        : { code: 0, stdout: "(@ao [], @ao [])", stderr: "", timedOut: false };
+    });
+    try {
+      await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      expect(run).toHaveBeenCalledWith("gdbus", expect.arrayContaining([expect.stringContaining("antigravity-unified")]), expect.any(Object));
     } finally {
       await rm(home, { recursive: true });
     }
@@ -327,6 +352,12 @@ describe("Antigravity accounts", () => {
     expect(builtInOff.custom).toBe("antigravity");
 
     expect(acpCommand("antigravity", base)).toBe("/home/me/.local/bin/agy");
+    expect(acpCommand("antigravity", { extends: "acp", command: ["C:/Users/me/AppData/Local/agy/bin/agy.exe", "acp", "--disable-telemetry"] }))
+      .toBe("C:/Users/me/AppData/Local/agy/bin/agy.exe");
+    if (process.platform === "win32") {
+      expect(acpCommand("antigravity", { extends: "acp", command: ["C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe", "acp", "--disable-telemetry"] }))
+        .toBe("C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe");
+    }
     expect(acpCommand("antigravity", { extends: "acp", command: ["cursor-agent", "acp"] })).toBeNull();
     expect(acpCommand("cursor", base)).toBeNull();
     expect(acpCommand("grok", base)).toBeNull();
@@ -410,7 +441,9 @@ describe("Antigravity accounts", () => {
       if (process.platform !== "win32") expect((await stat(join(home, "zerosub-gateway.json"))).mode & 0o777).toBe(0o600);
       expect(await adapter.api(home)).toEqual({ baseUrl, keyHint: "-key" });
       expect(await adapter.env(home)).toMatchObject({
-        HOME: home, AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
+        HOME: home,
+        ...(process.platform === "win32" ? { USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" } : {}),
+        AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
         AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai", GOOGLE_GEMINI_BASE_URL: "",
         HTTPS_PROXY: proxy,
       });
@@ -483,6 +516,12 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it("handles missing login binaries cleanly without leaving cancel timers behind", async () => {
+    const login = new AntigravityLogin(join(tmpdir(), "zerosub-nonexistent-agy-binary"), process.env);
+    await expect(login.finished).resolves.toEqual({ ok: false, message: "Could not start Antigravity sign-in." });
+    login.cancel();
+  });
+
   it.skipIf(process.platform !== "linux")("passes the pasted code to the official login process", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-login-"));
     const command = join(home, "agy");
@@ -522,6 +561,42 @@ describe("Antigravity accounts", () => {
       await expect(signedInAntigravityEmail(desktop)).resolves.toBe("desktop@example.test");
       await expect(signedInAntigravityEmail({ ...desktop, SSH_CONNECTION: "fixture" })).resolves.toBe("file@example.test");
       await expect(signedInAntigravityEmail({ ...env, GEMINI_API_KEY: "fixture" })).resolves.toBeNull();
+      // Unified token takes precedence over a stale legacy token file, including for enterprise auth.
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"enterprise","id_token_email":"corp@example.test"}');
+      await expect(signedInAntigravityEmail(env)).resolves.toBeNull();
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"consumer","id_token_email":"unified@example.test"}');
+      await expect(signedInAntigravityEmail(env)).resolves.toBe("unified@example.test");
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("respects unified keyring precedence and bails on secret-tool errors", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-secret-tool-"));
+    const desktop = { HOME: home, DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" };
+    try {
+      // Enterprise unified entry must not fall through to a stale legacy consumer entry.
+      vi.mocked(run).mockClear().mockImplementation(async (_cmd, args) =>
+        args.includes("antigravity-unified")
+          ? { code: 0, stdout: '{"auth_method":"enterprise","id_token_email":"corp@example.test"}', stderr: "", timedOut: false }
+          : { code: 0, stdout: '{"auth_method":"consumer","id_token_email":"stale@example.test"}', stderr: "", timedOut: false },
+      );
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
+
+      // Missing unified entry falls back to legacy entry.
+      vi.mocked(run).mockClear().mockImplementation(async (_cmd, args) =>
+        args.includes("antigravity-unified")
+          ? { code: 1, stdout: "", stderr: "", timedOut: false }
+          : { code: 0, stdout: '{"auth_method":"consumer","id_token_email":"legacy@example.test"}', stderr: "", timedOut: false },
+      );
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBe("legacy@example.test");
+      expect(run).toHaveBeenCalledTimes(2);
+
+      // Timeout or spawn error bails on the first call without doubling latency.
+      vi.mocked(run).mockClear().mockResolvedValue({ code: null, stdout: "", stderr: "", timedOut: true });
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
     } finally {
       await rm(home, { recursive: true });
     }
@@ -532,6 +607,11 @@ describe("Antigravity accounts", () => {
     const dir = join(home, ".gemini", "antigravity-cli");
     try {
       await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "antigravity-oauth-token"), '{"auth_method":"consumer","id_token_email":"legacy@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBe("legacy@example.test");
+      // Enterprise unified token must not fall back to a stale legacy consumer token.
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"enterprise","id_token_email":"corp@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBeNull();
       await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"consumer","id_token_email":"unified@example.test"}');
       await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBe("unified@example.test");
       await expect(signedInAntigravityEmail({ USERPROFILE: home })).resolves.toBeNull();
