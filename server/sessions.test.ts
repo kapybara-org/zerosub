@@ -74,6 +74,14 @@ interface Agent {
   status: string;
   archivedAt: string | null;
   lastUserMessageAt: string | null;
+  activeTurn?: { turnId?: string; startedAt?: string | null } | null;
+  lastSettledTurnId?: string | null;
+  lastUsage?: {
+    contextWindowMaxTokens?: number | null;
+    contextWindowUsedTokens?: number | null;
+    inputTokens?: number | null;
+    outputTokens?: number | null;
+  } | null;
 }
 
 interface Options {
@@ -376,8 +384,11 @@ describe("a session that opens without ZeroSub's answer", () => {
     for (const signal of [
       { lastSettledTurnId: "acp:turn-1" },
       { activeTurn: { turnId: "acp:turn-2", startedAt: EARLIER } },
+      { status: "running" },
       { lastUsage: { contextWindowUsedTokens: 4096 } },
-    ]) {
+      { lastUsage: { inputTokens: 128 } },
+      { lastUsage: { outputTokens: 64 } },
+    ] satisfies Array<Partial<Agent>>) {
       const held = gate();
       const { store, open } = await setUp(
         {
@@ -395,7 +406,40 @@ describe("a session that opens without ZeroSub's answer", () => {
       late.abort();
       held.release();
       await opening;
-      expect((await store.read()).bindings[AGENT]).toMatchObject({ accountId: CODEX_WORK, source: "thread" });
+      const state = await store.read();
+      expect(state.sessions[AGENT]).toBeUndefined();
+      expect(state.bindings[AGENT]).toMatchObject({ accountId: CODEX_WORK, source: "thread" });
+    }
+  });
+
+  it("still pins an untouched thread with zero usage or empty turn markers to the CLI login on unrouted refresh", async () => {
+    for (const empty of [
+      { lastUsage: { contextWindowUsedTokens: 0 } },
+      { lastUsage: { contextWindowMaxTokens: 200_000 } },
+      { activeTurn: null, lastSettledTurnId: null },
+      { lastSettledTurnId: "   " },
+      { activeTurn: {} },
+    ] satisfies Array<Partial<Agent>>) {
+      const held = gate();
+      const { store, open } = await setUp(
+        {
+          accounts: codexAccounts(),
+          defaults: { claude: null, codex: CODEX_MAIN, pi: null },
+          bindings: { [AGENT]: { accountId: CODEX_WORK, source: "thread", at: EARLIER } },
+          sessions: { [AGENT]: { accountId: CODEX_WORK, family: "codex", openedAt: EARLIER } },
+        },
+        [{ ...live(AGENT, "codex"), lastUserMessageAt: null, ...empty }],
+        { env: held.wait },
+      );
+      const late = new AbortController();
+      const opening = open(AGENT, "refresh", late.signal);
+      await held.reached;
+      late.abort();
+      held.release();
+      await opening;
+      const state = await store.read();
+      expect(state.sessions[AGENT]).toBeUndefined();
+      expect(state.bindings[AGENT]).toMatchObject({ accountId: CODEX_MAIN, source: "thread" });
     }
   });
 });
@@ -724,5 +768,35 @@ describe("ChatGPT threads with history", () => {
     expect((await service.alignSessions(paseo)).reopened).toEqual([]);
     expect(reopened).toEqual([]);
     expect((await store.read()).bindings[AGENT]).toMatchObject({ accountId: CODEX_MAIN, source: "thread" });
+  });
+
+  it("recognizes agent-spawned turns during alignment and reopen", async () => {
+    // Unrouted agent-spawned thread moves back to its bound account.
+    const moved = await setUp(
+      {
+        accounts: codexAccounts(),
+        defaults: { claude: null, codex: CODEX_MAIN, pi: null },
+        bindings: { [AGENT]: { accountId: CODEX_WORK, source: "thread", at: EARLIER } },
+        sessions: {},
+      },
+      [{ ...live(AGENT, "codex"), lastUserMessageAt: null, lastSettledTurnId: "acp:turn-1" }],
+    );
+    expect((await moved.service.alignSessions(moved.paseo)).reopened).toEqual([AGENT]);
+    expect(moved.reopened).toEqual([AGENT]);
+    expect((await moved.store.read()).sessions[AGENT]?.accountId).toBe(CODEX_WORK);
+
+    // Agent-spawned thread that gained a turn while waiting to move stays pinned where it ran.
+    const pinned = await setUp(
+      {
+        accounts: codexAccounts(),
+        defaults: { claude: null, codex: CODEX_MAIN, pi: null },
+        bindings: { [AGENT]: { accountId: CODEX_WORK, source: "thread", at: EARLIER } },
+        sessions: { [AGENT]: { accountId: CODEX_MAIN, family: "codex", openedAt: EARLIER } },
+      },
+      [{ ...live(AGENT, "codex"), lastUserMessageAt: null, lastUsage: { inputTokens: 256 } }],
+    );
+    expect((await pinned.service.alignSessions(pinned.paseo)).reopened).toEqual([]);
+    expect(pinned.reopened).toEqual([]);
+    expect((await pinned.store.read()).bindings[AGENT]).toMatchObject({ accountId: CODEX_MAIN, source: "thread" });
   });
 });

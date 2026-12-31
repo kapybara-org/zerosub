@@ -307,7 +307,7 @@ interface AgentInfo {
   workspaceId: string | null;
   status: string;
   archived: boolean;
-  /** The conversation has started (so a Codex thread already holds account-bound reasoning). */
+  /** The conversation has started (human or agent-spawned turn), so a non-portable thread holds account-bound history. */
   hasHistory: boolean;
   title: string | null;
   /** The agent this one carries on from, when ZeroSub started it as a continuation. */
@@ -4720,7 +4720,9 @@ export class Service {
     });
     if (!copied) return false;
     const current = await snapshot(paseo, agentId);
-    if (!current || !ready(current) || current.status === "closed" || current.lastUserMessageAt !== before.lastUserMessageAt) {
+    const settledTurn = (snap: AgentSnapshot) => (snap as { lastSettledTurnId?: string | null }).lastSettledTurnId ?? null;
+    if (!current || !ready(current) || current.status === "closed" ||
+        current.lastUserMessageAt !== before.lastUserMessageAt || settledTurn(current) !== settledTurn(before)) {
       throw new Error("The original chat changed during the switch. Try again when it is idle.");
     }
     let previous: Binding | undefined;
@@ -8325,15 +8327,31 @@ export function suggestLabel(account: StoredAccount, state: StoredState): string
 
 type AgentSnapshot = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
 
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function toAgentInfo(agent: AgentSnapshot): AgentInfo {
   const { metadata, controls, options } = agent as CodexSpeedState;
-  // Agent-spawned workers (e.g. subagents messaged by another agent rather than a human) have
-  // `lastUserMessageAt: null` even while running or after completing turns, so also check turn/usage state.
+  // Agent-spawned workers (messaged by another agent rather than a human) keep
+  // `lastUserMessageAt: null` even while running or after completing turns. Checking `status ===
+  // "running"` (covers the pre-turn_started window after `send_agent_prompt`), `activeTurn.turnId`,
+  // token usage, and `lastSettledTurnId` (the only persisted turn marker on stored snapshots when
+  // `lastUserMessageAt` is null — trading off the rare synthetic ID set on an error outside a turn
+  // against stranding active subagents on the wrong account) recognizes those threads as started.
   const turnState = agent as {
-    activeTurn?: { turnId?: string } | null;
-    lastSettledTurnId?: string | null;
-    lastUsage?: { contextWindowUsedTokens?: number | null } | null;
+    activeTurn?: { turnId?: unknown } | null;
+    lastSettledTurnId?: unknown;
+    lastUsage?: {
+      contextWindowUsedTokens?: number | null;
+      inputTokens?: number | null;
+      outputTokens?: number | null;
+    } | null;
   };
+  const usedTokens =
+    (turnState.lastUsage?.contextWindowUsedTokens ?? 0) > 0 ||
+    (turnState.lastUsage?.inputTokens ?? 0) > 0 ||
+    (turnState.lastUsage?.outputTokens ?? 0) > 0;
   return {
     id: agent.id,
     provider: agent.provider,
@@ -8342,9 +8360,10 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
     archived: Boolean(agent.archivedAt),
     hasHistory: Boolean(
       agent.lastUserMessageAt ||
-      turnState.activeTurn ||
-      turnState.lastSettledTurnId ||
-      (turnState.lastUsage?.contextWindowUsedTokens ?? 0) > 0,
+      agent.status === "running" ||
+      hasNonEmptyString(turnState.activeTurn?.turnId) ||
+      hasNonEmptyString(turnState.lastSettledTurnId) ||
+      usedTokens,
     ),
     title: agent.title ?? null,
     continuedFrom: agent.labels?.[CONTINUED_FROM_LABEL] ?? null,
