@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
-import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
 import { detectAntigravityLimit } from "./limits";
@@ -593,5 +593,69 @@ describe("Antigravity accounts", () => {
       { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0.5, resetsAt: null },
     ]);
     expect(parseAntigravityUsage("<error>")).toEqual([]);
+  });
+
+  it("shares ~/.gemini/config and ~/.agents into isolated homes, upgrades untouched default stubs, and preserves user customizations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-shared-config-"));
+    try {
+      const mainHome = join(root, "main");
+      const mainConfig = join(mainHome, ".gemini", "config");
+      const mainAgents = join(mainHome, ".agents", "skills", "custom-skill");
+      await mkdir(join(mainConfig, "skills", "paseo"), { recursive: true });
+      await mkdir(mainAgents, { recursive: true });
+      await writeFile(join(mainConfig, "mcp_config.json"), JSON.stringify({ mcpServers: { hvmcp: { command: "hvmcp" } } }));
+      await writeFile(join(mainConfig, "config.json"), JSON.stringify({ userSettings: { verboseConversationSteps: true } }));
+      await writeFile(join(mainAgents, "SKILL.md"), "# custom");
+
+      // Fresh isolated home gets linked directly to main's .gemini/config and .agents.
+      const fresh = join(root, "fresh");
+      await syncAntigravitySharedConfig(fresh, mainHome);
+      expect((await lstat(join(fresh, ".gemini", "config"))).isSymbolicLink()).toBe(true);
+      expect(await realpath(join(fresh, ".gemini", "config"))).toBe(await realpath(mainConfig));
+      expect(JSON.parse(await readFile(join(fresh, ".gemini", "config", "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { hvmcp: { command: "hvmcp" } },
+      });
+      expect((await lstat(join(fresh, ".agents"))).isSymbolicLink()).toBe(true);
+      expect(await readFile(join(fresh, ".agents", "skills", "custom-skill", "SKILL.md"), "utf8")).toBe("# custom");
+
+      // Removing the isolated home must not touch main's shared directories.
+      await rm(fresh, { recursive: true, force: true });
+      expect(JSON.parse(await readFile(join(mainConfig, "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { hvmcp: { command: "hvmcp" } },
+      });
+      expect(await readFile(join(mainAgents, "SKILL.md"), "utf8")).toBe("# custom");
+
+      // An existing home with agy's untouched default/empty stubs (0-byte mcp_config.json, default config.json) is upgraded to a link.
+      const legacy = join(root, "legacy");
+      const legacyConfig = join(legacy, ".gemini", "config");
+      await mkdir(join(legacyConfig, "plugins"), { recursive: true });
+      await mkdir(join(legacyConfig, "projects"), { recursive: true });
+      await writeFile(join(legacyConfig, ".migrated"), "");
+      await writeFile(join(legacyConfig, "mcp_config.json"), "");
+      await writeFile(join(legacyConfig, "config.json"), JSON.stringify({ plugins: { swarm: { enabled: true } } }));
+      await writeFile(join(legacyConfig, "projects", "default-cli-project.json"), JSON.stringify({
+        id: "default-cli-project",
+        name: "CLI Project",
+        projectResources: {},
+      }));
+      await syncAntigravitySharedConfig(legacy, mainHome);
+      expect((await lstat(legacyConfig)).isSymbolicLink()).toBe(true);
+      expect(JSON.parse(await readFile(join(legacyConfig, "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { hvmcp: { command: "hvmcp" } },
+      });
+
+      // An existing home with real user customizations inside .gemini/config is never overwritten.
+      const custom = join(root, "custom");
+      const customConfig = join(custom, ".gemini", "config");
+      await mkdir(customConfig, { recursive: true });
+      await writeFile(join(customConfig, "mcp_config.json"), JSON.stringify({ mcpServers: { localOnly: { command: "foo" } } }));
+      await syncAntigravitySharedConfig(custom, mainHome);
+      expect((await lstat(customConfig)).isSymbolicLink()).toBe(false);
+      expect(JSON.parse(await readFile(join(customConfig, "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { localOnly: { command: "foo" } },
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

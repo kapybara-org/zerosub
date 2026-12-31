@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, utimes } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
@@ -215,6 +215,133 @@ async function conversationInUse(path: string): Promise<boolean> {
   return false;
 }
 
+async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
+  const entries = await readdir(dir).catch(() => null);
+  if (!entries) return false;
+  for (const name of entries) {
+    const entryPath = join(dir, name);
+    const info = await lstat(entryPath).catch(() => null);
+    if (!info || info.isSymbolicLink()) return false;
+    if (name === ".migrated") {
+      if (!info.isFile() || info.size !== 0) return false;
+    } else if (name === "mcp_config.json") {
+      if (!info.isFile()) return false;
+      const raw = (await readFile(entryPath, "utf8").catch(() => null))?.trim();
+      if (raw === undefined) return false;
+      if (raw !== "") {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          const keys = Object.keys(parsed as Record<string, unknown>);
+          if (keys.length === 0) continue;
+          const servers = (parsed as Record<string, unknown>).mcpServers;
+          if (keys.length !== 1 || keys[0] !== "mcpServers" || !servers || typeof servers !== "object" || Array.isArray(servers) || Object.keys(servers as Record<string, unknown>).length !== 0) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+    } else if (name === "config.json") {
+      if (!info.isFile()) return false;
+      const raw = (await readFile(entryPath, "utf8").catch(() => null))?.trim();
+      if (raw === undefined) return false;
+      if (raw !== "") {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          const obj = parsed as Record<string, unknown>;
+          const keys = Object.keys(obj);
+          if (keys.length === 0) continue;
+          if (keys.length !== 1 || keys[0] !== "plugins") return false;
+          const plugins = obj.plugins;
+          if (!plugins || typeof plugins !== "object" || Array.isArray(plugins)) return false;
+          const pluginKeys = Object.keys(plugins as Record<string, unknown>);
+          if (pluginKeys.length === 0) continue;
+          const swarm = (plugins as Record<string, unknown>).swarm;
+          if (pluginKeys.length !== 1 || pluginKeys[0] !== "swarm" || !swarm || typeof swarm !== "object" || Array.isArray(swarm)) return false;
+          const swarmObj = swarm as Record<string, unknown>;
+          const swarmKeys = Object.keys(swarmObj);
+          if (swarmKeys.length !== 1 || swarmKeys[0] !== "enabled" || typeof swarmObj.enabled !== "boolean") return false;
+        } catch {
+          return false;
+        }
+      }
+    } else if (name === "plugins") {
+      if (!info.isDirectory()) return false;
+      const children = await readdir(entryPath).catch(() => null);
+      if (!children || children.length !== 0) return false;
+    } else if (name === "projects") {
+      if (!info.isDirectory()) return false;
+      const children = await readdir(entryPath).catch(() => null);
+      if (!children) return false;
+      for (const child of children) {
+        if (child !== "default-cli-project.json") return false;
+        const projectPath = join(entryPath, child);
+        const projectStat = await lstat(projectPath).catch(() => null);
+        if (!projectStat || projectStat.isSymbolicLink() || !projectStat.isFile()) return false;
+        try {
+          const parsed = JSON.parse(await readFile(projectPath, "utf8")) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          const obj = parsed as Record<string, unknown>;
+          const keys = Object.keys(obj).sort();
+          if (keys.join(",") !== "id,name,projectResources") return false;
+          if (obj.id !== "default-cli-project" || obj.name !== "CLI Project") return false;
+          const resources = obj.projectResources;
+          if (!resources || typeof resources !== "object" || Array.isArray(resources) || Object.keys(resources as Record<string, unknown>).length !== 0) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function linkSharedDirectory(targetDir: string, linkPath: string, replaceIfDefault?: (dir: string) => Promise<boolean>): Promise<void> {
+  const target = await realpath(targetDir).catch(() => resolve(targetDir));
+  const current = await lstat(linkPath).catch(() => null);
+  if (current) {
+    if (current.isSymbolicLink()) {
+      const raw = await readlink(linkPath).catch(() => null);
+      if (raw !== null && resolve(dirname(linkPath), raw) === resolve(target)) return;
+      await unlink(linkPath);
+    } else if (current.isDirectory() && replaceIfDefault && (await replaceIfDefault(linkPath))) {
+      await rm(linkPath, { recursive: true, force: true });
+    } else {
+      return;
+    }
+  }
+  try {
+    await symlink(target, linkPath, process.platform === "win32" ? "junction" : undefined);
+  } catch (error) {
+    console.warn(`[ZeroSub] could not share ${targetDir} with ${linkPath}`, error instanceof Error ? error.message : error);
+  }
+}
+
+/**
+ * Shares user-level Antigravity customizations (`~/.gemini/config`, holding `mcp_config.json`,
+ * `config.json`, `skills/`, `plugins/`, `hooks.json`, and `projects/`, plus `~/.agents` if present)
+ * into a managed account home while keeping per-account auth and state under `~/.gemini/antigravity-cli`
+ * isolated. On Windows, directory junctions work without Administrator or Developer Mode privileges.
+ */
+export async function syncAntigravitySharedConfig(home: string, mainHome: string = homedir()): Promise<void> {
+  if (resolve(home) === resolve(mainHome)) return;
+  const mainConfig = join(mainHome, ".gemini", "config");
+  await mkdir(mainConfig, { recursive: true, mode: 0o700 });
+  await mkdir(join(home, ".gemini"), { recursive: true, mode: 0o700 });
+  await linkSharedDirectory(mainConfig, join(home, ".gemini", "config"), isUntouchedDefaultAgyConfig);
+
+  const mainAgents = join(mainHome, ".agents");
+  if ((await stat(mainAgents).catch(() => null))?.isDirectory()) {
+    await linkSharedDirectory(mainAgents, join(home, ".agents"));
+  }
+}
+
 export class AntigravityAdapter implements FamilyAdapter {
   readonly family = "antigravity" as const;
   readonly portable = false;
@@ -290,9 +417,13 @@ export class AntigravityAdapter implements FamilyAdapter {
     return { ok, detail: ok ? null : "Install an agy version with ACP terminal sign-in (1.5 or later)." };
   }
 
-  async prepareHome(home: string): Promise<void> {
+  async prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
     if (process.platform !== "linux") throw new Error(unsupported);
-    await mkdir(home, { recursive: true, mode: 0o700 });
+    await withHome(home, async () => {
+      await stillWanted(wanted);
+      await mkdir(home, { recursive: true, mode: 0o700 });
+      await syncAntigravitySharedConfig(home);
+    });
   }
 
   async identity(home: string | null): Promise<Identity> {
