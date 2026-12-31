@@ -215,6 +215,22 @@ async function conversationInUse(path: string): Promise<boolean> {
   return false;
 }
 
+const MAX_DEFAULT_CONFIG_BYTES = 4096;
+
+function normalizePathForCompare(path: string): string {
+  let normalized = path;
+  if (process.platform === "win32") {
+    if (normalized.startsWith("\\\\?\\UNC\\")) normalized = `\\\\${normalized.slice("\\\\?\\UNC\\".length)}`;
+    else if (normalized.startsWith("\\\\?\\")) normalized = normalized.slice("\\\\?\\".length);
+  }
+  const resolved = resolve(normalized);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  return normalizePathForCompare(await realpath(path).catch(() => resolve(path)));
+}
+
 async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
   const entries = await readdir(dir).catch(() => null);
   if (!entries) return false;
@@ -225,7 +241,7 @@ async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
     if (name === ".migrated") {
       if (!info.isFile() || info.size !== 0) return false;
     } else if (name === "mcp_config.json") {
-      if (!info.isFile()) return false;
+      if (!info.isFile() || info.size > MAX_DEFAULT_CONFIG_BYTES) return false;
       const raw = (await readFile(entryPath, "utf8").catch(() => null))?.trim();
       if (raw === undefined) return false;
       if (raw !== "") {
@@ -243,7 +259,7 @@ async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
         }
       }
     } else if (name === "config.json") {
-      if (!info.isFile()) return false;
+      if (!info.isFile() || info.size > MAX_DEFAULT_CONFIG_BYTES) return false;
       const raw = (await readFile(entryPath, "utf8").catch(() => null))?.trim();
       if (raw === undefined) return false;
       if (raw !== "") {
@@ -262,12 +278,13 @@ async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
           if (pluginKeys.length !== 1 || pluginKeys[0] !== "swarm" || !swarm || typeof swarm !== "object" || Array.isArray(swarm)) return false;
           const swarmObj = swarm as Record<string, unknown>;
           const swarmKeys = Object.keys(swarmObj);
-          if (swarmKeys.length !== 1 || swarmKeys[0] !== "enabled" || typeof swarmObj.enabled !== "boolean") return false;
+          // agy seeds `{"plugins":{"swarm":{"enabled":true}}}` by default; explicit `false` is a user edit.
+          if (swarmKeys.length !== 1 || swarmKeys[0] !== "enabled" || swarmObj.enabled !== true) return false;
         } catch {
           return false;
         }
       }
-    } else if (name === "plugins") {
+    } else if (name === "plugins" || name === "sidecars" || name === "skills") {
       if (!info.isDirectory()) return false;
       const children = await readdir(entryPath).catch(() => null);
       if (!children || children.length !== 0) return false;
@@ -279,7 +296,7 @@ async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
         if (child !== "default-cli-project.json") return false;
         const projectPath = join(entryPath, child);
         const projectStat = await lstat(projectPath).catch(() => null);
-        if (!projectStat || projectStat.isSymbolicLink() || !projectStat.isFile()) return false;
+        if (!projectStat || projectStat.isSymbolicLink() || !projectStat.isFile() || projectStat.size > MAX_DEFAULT_CONFIG_BYTES) return false;
         try {
           const parsed = JSON.parse(await readFile(projectPath, "utf8")) as unknown;
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
@@ -304,19 +321,29 @@ async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
 
 async function linkSharedDirectory(targetDir: string, linkPath: string, replaceIfDefault?: (dir: string) => Promise<boolean>): Promise<void> {
   const target = await realpath(targetDir).catch(() => resolve(targetDir));
+  const targetNorm = normalizePathForCompare(target);
   const current = await lstat(linkPath).catch(() => null);
-  if (current) {
-    if (current.isSymbolicLink()) {
-      const raw = await readlink(linkPath).catch(() => null);
-      if (raw !== null && resolve(dirname(linkPath), raw) === resolve(target)) return;
-      await unlink(linkPath);
-    } else if (current.isDirectory() && replaceIfDefault && (await replaceIfDefault(linkPath))) {
-      await rm(linkPath, { recursive: true, force: true });
-    } else {
-      return;
-    }
-  }
   try {
+    if (current) {
+      if (current.isSymbolicLink()) {
+        const raw = await readlink(linkPath).catch(() => null);
+        const resolvedLink = await realpath(linkPath).catch(() => null);
+        if (
+          (raw !== null && normalizePathForCompare(resolve(dirname(linkPath), raw)) === targetNorm) ||
+          (resolvedLink !== null && normalizePathForCompare(resolvedLink) === targetNorm)
+        ) {
+          return;
+        }
+        await unlink(linkPath);
+      } else if (current.isDirectory()) {
+        const currentReal = await realpath(linkPath).catch(() => null);
+        if (currentReal && normalizePathForCompare(currentReal) === targetNorm) return;
+        if (!replaceIfDefault || !(await replaceIfDefault(linkPath))) return;
+        await rm(linkPath, { recursive: true, force: true });
+      } else {
+        return;
+      }
+    }
     await symlink(target, linkPath, process.platform === "win32" ? "junction" : undefined);
   } catch (error) {
     console.warn(`[ZeroSub] could not share ${targetDir} with ${linkPath}`, error instanceof Error ? error.message : error);
@@ -330,15 +357,50 @@ async function linkSharedDirectory(targetDir: string, linkPath: string, replaceI
  * isolated. On Windows, directory junctions work without Administrator or Developer Mode privileges.
  */
 export async function syncAntigravitySharedConfig(home: string, mainHome: string = homedir()): Promise<void> {
-  if (resolve(home) === resolve(mainHome)) return;
-  const mainConfig = join(mainHome, ".gemini", "config");
-  await mkdir(mainConfig, { recursive: true, mode: 0o700 });
-  await mkdir(join(home, ".gemini"), { recursive: true, mode: 0o700 });
-  await linkSharedDirectory(mainConfig, join(home, ".gemini", "config"), isUntouchedDefaultAgyConfig);
+  if ((await canonicalPath(home)) === (await canonicalPath(mainHome))) return;
+
+  const mainGemini = join(mainHome, ".gemini");
+  const mainConfig = join(mainGemini, "config");
+  const mainConfigEntry = await lstat(mainConfig).catch(() => null);
+  let mainConfigReady = false;
+  if (mainConfigEntry) {
+    if ((await stat(mainConfig).catch(() => null))?.isDirectory()) {
+      mainConfigReady = true;
+    } else {
+      console.warn(`[ZeroSub] skipping Antigravity config share: ${mainConfig} is not an accessible directory`);
+    }
+  } else {
+    try {
+      await mkdir(mainConfig, { recursive: true, mode: 0o700 });
+      mainConfigReady = true;
+    } catch (error) {
+      console.warn(`[ZeroSub] skipping Antigravity config share: could not create ${mainConfig}`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  if (mainConfigReady) {
+    const homeGemini = join(home, ".gemini");
+    const homeGeminiEntry = await lstat(homeGemini).catch(() => null);
+    if (!homeGeminiEntry) {
+      await mkdir(homeGemini, { recursive: true, mode: 0o700 }).catch((error: unknown) => {
+        console.warn(`[ZeroSub] could not create ${homeGemini}`, error instanceof Error ? error.message : error);
+      });
+    }
+    const homeGeminiAfter = await lstat(homeGemini).catch(() => null);
+    if (homeGeminiAfter && !homeGeminiAfter.isSymbolicLink() && homeGeminiAfter.isDirectory()) {
+      await linkSharedDirectory(mainConfig, join(homeGemini, "config"), isUntouchedDefaultAgyConfig);
+    }
+  }
 
   const mainAgents = join(mainHome, ".agents");
+  const agentsLink = join(home, ".agents");
   if ((await stat(mainAgents).catch(() => null))?.isDirectory()) {
-    await linkSharedDirectory(mainAgents, join(home, ".agents"));
+    await linkSharedDirectory(mainAgents, agentsLink);
+  } else {
+    const currentAgents = await lstat(agentsLink).catch(() => null);
+    if (currentAgents?.isSymbolicLink() && !(await stat(agentsLink).catch(() => null))) {
+      await unlink(agentsLink).catch(() => undefined);
+    }
   }
 }
 
@@ -420,7 +482,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   async prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
     if (process.platform !== "linux") throw new Error(unsupported);
     await withHome(home, async () => {
-      await stillWanted(wanted);
+      if (wanted && !(await wanted())) return;
       await mkdir(home, { recursive: true, mode: 0o700 });
       await syncAntigravitySharedConfig(home);
     });
