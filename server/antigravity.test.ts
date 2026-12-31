@@ -194,13 +194,58 @@ describe("Antigravity accounts", () => {
         expect(await copyAntigravityConversation(id, from, to)).toBe(false);
         const older = new Date(Date.now() - 1000);
         await utimes(db(to), older, older);
+        // An actively open destination must be refused, while orphaned WAL/SHM sidecars from a
+        // previously switched-off session are cleaned up so A -> B -> A round-trips succeed.
+        const destLock = spawn("sqlite3", ["-batch", db(to)]);
+        const destExited = once(destLock, "exit");
+        try {
+          const locked = once(destLock.stdout, "data");
+          destLock.stdin.write("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; SELECT 'locked';\n");
+          expect(String((await locked)[0])).toContain("locked");
+          expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        } finally {
+          destLock.stdin.end();
+          await destExited;
+        }
+        // Simulate an orphaned 0-byte -wal left behind after a process exited without checkpointing.
+        await utimes(db(to), older, older);
         await writeFile(db(to) + "-wal", "");
-        expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
       } finally {
         await rm(root, { recursive: true, force: true });
       }
     },
   );
+
+  it.skipIf(process.platform !== "linux")("snapshots a conversation via built-in node:sqlite without the sqlite3 CLI", async () => {
+    vi.mocked(run).mockClear().mockResolvedValue({ code: null, stdout: "", stderr: "spawn sqlite3 ENOENT", timedOut: false });
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-node-sqlite-"));
+    try {
+      const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
+      const from = join(root, "from");
+      const to = join(root, "to");
+      const directory = (home: string) => join(home, ".gemini", "antigravity-cli", "conversations");
+      const dbPath = (home: string) => join(directory(home), `${id}.db`);
+      await mkdir(directory(from), { recursive: true });
+      const { DatabaseSync } = await import("node:sqlite");
+      const srcDb = new DatabaseSync(dbPath(from));
+      try {
+        srcDb.exec("PRAGMA journal_mode=WAL; CREATE TABLE history (message); INSERT INTO history VALUES ('via node:sqlite');");
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
+      } finally {
+        srcDb.close();
+      }
+      expect(run).not.toHaveBeenCalled();
+      const dstDb = new DatabaseSync(dbPath(to), { readOnly: true });
+      try {
+        expect(dstDb.prepare("SELECT message FROM history").all()).toEqual([{ message: "via node:sqlite" }]);
+      } finally {
+        dstDb.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("recognizes the CLI's individual quota reply and reads its reset countdown", () => {
     const hit = detectAntigravityLimit({

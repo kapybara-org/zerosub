@@ -163,6 +163,44 @@ export function antigravityConversationId(sessionId: string): string | null {
   }
 }
 
+async function snapshotSqlite(src: string, backup: string): Promise<boolean> {
+  // Prefer Node's built-in node:sqlite (Node 22.5+/24) so in-place switching does not require
+  // an external `sqlite3` binary on the host, falling back to the CLI when unavailable.
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(src, { readOnly: true, timeout: 5_000 });
+    try {
+      db.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`);
+      return true;
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Fall back to external sqlite3 CLI.
+  }
+  const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
+  return result.code === 0;
+}
+
+/**
+ * Releases orphaned WAL/SHM sidecars left behind when a previous agy session exited abruptly.
+ * Returns false if any reader or writer currently holds the database open.
+ */
+async function releaseOrphanedWal(dest: string): Promise<boolean> {
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dest, { timeout: 0 });
+    try {
+      db.exec("BEGIN EXCLUSIVE; COMMIT; PRAGMA journal_mode = DELETE;");
+      return true;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** Snapshot a single conversation without sharing either login's profile. */
 export async function copyAntigravityConversation(id: string, from: string | null, to: string | null): Promise<boolean> {
   if (process.platform !== "linux" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
@@ -175,20 +213,28 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   const existing = await conversationFile(dest);
   const wal = await conversationFile(src + "-wal");
   const freshness = Math.max(source.mtimeMs, wal?.mtimeMs ?? 0);
-  if (existing && (!existing.isFile() || existing.mtimeMs > freshness)) return false;
-  if (await conversationInUse(dest)) return false;
+  if (existing) {
+    const existingWal = await conversationFile(dest + "-wal");
+    const destFreshness = Math.max(existing.mtimeMs, existingWal && existingWal.size > 0 ? existingWal.mtimeMs : 0);
+    if (!existing.isFile() || destFreshness > freshness) return false;
+  }
+  let baseline = existing;
+  if (await conversationInUse(dest)) {
+    if (!existing || !(await releaseOrphanedWal(dest)) || (await conversationInUse(dest))) return false;
+    baseline = await conversationFile(dest);
+    if (!baseline?.isFile()) return false;
+  }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = await mkdtemp(join(directory, ".zerosub-"));
   try {
     const backup = join(temporary, "conversation.db");
-    const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
-    if (result.code !== 0) return false;
+    if (!(await snapshotSqlite(src, backup))) return false;
     await chmod(backup, 0o600);
     await utimes(backup, source.atime, new Date(Math.floor(freshness)));
     if (await conversationInUse(dest)) return false;
-    if (existing) {
+    if (baseline) {
       const latest = await lstat(dest);
-      if (latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
+      if (latest.ino !== baseline.ino || latest.mtimeMs !== baseline.mtimeMs) return false;
       await rename(backup, dest);
     } else {
       await link(backup, dest);
