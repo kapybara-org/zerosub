@@ -15,35 +15,52 @@ import { readJson, writeJsonAtomic } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
-const unsupported = "Isolated Antigravity accounts are supported on Linux.";
+const unsupported = "Isolated Antigravity accounts are supported on Linux and Windows.";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
 /** Where agy renews a sign-in. */
 const tokenHost = "oauth2.googleapis.com";
+
+function supportedPlatform(): boolean {
+  return process.platform === "linux" || process.platform === "win32";
+}
+
+function homeDir(env: NodeJS.ProcessEnv): string {
+  return (process.platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+}
 
 function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
   const flag = env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
   return flag === "1" || flag === "true";
 }
 
-/** agy uses its file when told to, in SSH sessions, and on Linux hosts without a D-Bus session bus. */
+/** agy uses its file when told to, and on Linux in SSH sessions or without a D-Bus session bus. */
 function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  if (process.platform === "win32") return forcesTokenFile(env);
   return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) || !env.DBUS_SESSION_BUS_ADDRESS;
 }
 
-function tokenFile(env: NodeJS.ProcessEnv): string {
-  return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+function tokenFiles(env: NodeJS.ProcessEnv): string[] {
+  const configDir = join(homeDir(env), ".gemini", "antigravity-cli");
+  return [join(configDir, "antigravity-oauth-token-unified"), join(configDir, "antigravity-oauth-token")];
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
 async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
-  try {
-    await lstat(tokenFile(env));
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  for (const file of tokenFiles(env)) {
+    try {
+      await lstat(file);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
   }
   if (isolated || usesTokenFile(env)) return true;
+  if (process.platform === "win32") {
+    // cmdkey /list reports stored credential targets without reading secrets.
+    const result = await run("cmdkey", ["/list"], { env, timeoutMs: 3_000 });
+    return result.code === 0 && !result.timedOut && !/gemini:antigravity(?:-unified)?(?![\w-])/i.test(result.stdout);
+  }
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
   const result = await run("gdbus", [
@@ -115,16 +132,25 @@ export function antigravityEmail(raw: string): string | null {
 
 export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
-  const configDir = join(env.HOME || homedir(), ".gemini", "antigravity-cli");
+  const configDir = join(homeDir(env), ".gemini", "antigravity-cli");
   const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // With a desktop keyring, a token file may belong to a different Google account.
   if (usesTokenFile(env)) {
-    const token = await readFile(tokenFile(env), "utf8").catch(() => null);
-    return token ? antigravityEmail(token) : null;
+    for (const file of tokenFiles(env)) {
+      const token = await readFile(file, "utf8").catch(() => null);
+      const email = token ? antigravityEmail(token) : null;
+      if (email) return email;
+    }
+    return null;
   }
-  const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
-  return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
+  if (process.platform === "win32") return null;
+  for (const username of ["antigravity-unified", "antigravity"]) {
+    const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", username], { env, timeoutMs: 3_000 });
+    const email = secret.code === 0 ? antigravityEmail(secret.stdout) : null;
+    if (email) return email;
+  }
+  return null;
 }
 
 export function parseAntigravityUsage(output: string): UsageWindow[] {
@@ -165,7 +191,7 @@ export function antigravityConversationId(sessionId: string): string | null {
 
 /** Snapshot a single conversation without sharing either login's profile. */
 export async function copyAntigravityConversation(id: string, from: string | null, to: string | null): Promise<boolean> {
-  if (process.platform !== "linux" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
+  if (!supportedPlatform() || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
   if ((from ?? homedir()) === (to ?? homedir())) return false;
   const directory = join(to ?? homedir(), ".gemini", "antigravity-cli", "conversations");
   const src = join(from ?? homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`);
@@ -222,9 +248,12 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return {};
-    if (process.platform !== "linux") throw new Error(unsupported);
-    // Linux agy uses an account-specific token file in SSH mode instead of the shared desktop keyring.
-    const env: Record<string, string> = { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
+    if (!supportedPlatform()) throw new Error(unsupported);
+    // Linux agy uses an account-specific token file in SSH mode; Windows agy uses file storage when
+    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set and resolves its home directory from USERPROFILE.
+    const env: Record<string, string> = process.platform === "win32"
+      ? { USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) }
+      : { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
     const gateway = await readGateway(home);
     if (!gateway?.key || !gateway.baseUrl) return env;
     env.AGY_LLM_GATEWAY_URL = gateway.baseUrl;
@@ -249,7 +278,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     if (!home) throw new Error("Add a separate Antigravity account to use a gateway.");
     if (config.keyKind !== "api_key") throw new Error("Enter a gateway API key.");
     const baseUrl = normalizeAntigravityGatewayUrl(config.baseUrl);
@@ -272,7 +301,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setProxy(home: string | null, proxy: string | null, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     if (!home) throw new Error("Set a proxy on an Antigravity gateway account.");
     await withHome(home, async () => {
       await stillWanted(wanted);
@@ -283,7 +312,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async available(): Promise<{ ok: boolean; detail: string | null }> {
-    if (process.platform !== "linux") return { ok: false, detail: unsupported };
+    if (!supportedPlatform()) return { ok: false, detail: unsupported };
     const command = await antigravityBinary();
     const result = await run(command, ["acp", "--help"], { timeoutMs: 10_000 }).catch(() => null);
     const ok = result?.code === 0 && /--login\b/.test(`${result.stdout}\n${result.stderr}`);
@@ -291,7 +320,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async prepareHome(home: string): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     await mkdir(home, { recursive: true, mode: 0o700 });
   }
 
