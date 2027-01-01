@@ -181,12 +181,20 @@ async function moveFolder(from: string, to: string): Promise<boolean> {
   return true;
 }
 
-/** Deletes a folder whose top level may link into main: the links go first, never followed. */
-async function removeTree(folder: string): Promise<void> {
+/** Unlinks symlinks inside real subdirectories without ever descending into link targets. */
+async function unlinkLinksInTree(folder: string): Promise<void> {
   for (const name of await readdir(folder).catch(() => [] as string[])) {
     const path = join(folder, name);
-    if ((await lstat(path).catch(() => null))?.isSymbolicLink()) await unlink(path).catch(() => undefined);
+    const info = await lstat(path).catch(() => null);
+    if (!info) continue;
+    if (info.isSymbolicLink()) await unlink(path).catch(() => undefined);
+    else if (info.isDirectory()) await unlinkLinksInTree(path);
   }
+}
+
+/** Deletes a folder whose entries may link into main: links go first, never followed. */
+async function removeTree(folder: string): Promise<void> {
+  await unlinkLinksInTree(folder);
   await rm(folder, { recursive: true, force: true });
 }
 
