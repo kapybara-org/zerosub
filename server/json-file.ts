@@ -42,12 +42,42 @@ export async function writeJsonAtomic(path: string, value: unknown, { mode = 0o6
     } finally {
       await file.close();
     }
-    await rename(temporary, path);
+    await renameAtomic(temporary, path);
   } catch (error) {
-    await rm(temporary, { force: true });
+    await rm(temporary, { force: true, maxRetries: 3 }).catch(() => undefined);
     throw error;
   }
   if (durable) await syncDirectory(directory);
+}
+
+export interface RenameAtomicOptions {
+  platform?: NodeJS.Platform;
+  delays?: readonly number[];
+  renameFn?: (from: string, to: string) => Promise<void>;
+}
+
+const WINDOWS_RENAME_DELAYS = [25, 50, 75, 100, 150, 200, 250, 300, 400, 500, 500, 500] as const;
+
+/** Retries transient Windows EPERM/EBUSY/EACCES locks (e.g. AV scans or concurrent readers) during atomic replacement. */
+export async function renameAtomic(from: string, to: string, options: RenameAtomicOptions = {}): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const doRename = options.renameFn ?? rename;
+  if (platform !== "win32") {
+    await doRename(from, to);
+    return;
+  }
+  const delays = options.delays ?? WINDOWS_RENAME_DELAYS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await doRename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const delay = delays[attempt];
+      if (delay === undefined || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
 }
 
 /** Makes a rename in `directory` durable. Where a directory can't be opened or synced, it's skipped. */
