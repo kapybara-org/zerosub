@@ -199,6 +199,23 @@ describe("archiving the conversations that keep a ChatGPT account, then removing
     await expect(service.heldConversations(paseo as never, "codex-gone")).rejects.toThrow("That account no longer exists.");
   });
 
+  it("treats agent-spawned threads with turns or token usage as holding the account, but not untouched zero-usage ones", async () => {
+    const spawned = { ...agent(NAMED, "Worker", false), lastSettledTurnId: "acp:turn-1" };
+    const zeroUsage = { ...agent(UNSTARTED, "Idle empty", false), lastSettledTurnId: null, lastUsage: { contextWindowUsedTokens: 0 } };
+    const { service, paseo } = await setUp(
+      {
+        accounts: accounts(),
+        bindings: {
+          [NAMED]: { accountId: WORK, source: "thread", at: "2026-11-30T18:00:00Z" },
+          [UNSTARTED]: { accountId: WORK, source: "thread", at: "2026-11-30T18:00:00Z" },
+        },
+        sessions: {},
+      },
+      [spawned, zeroUsage],
+    );
+    expect(await service.heldConversations(paseo as never, WORK)).toEqual([{ agentId: NAMED, title: "Worker" }]);
+  });
+
   it("archives the ones it's asked to that keep it, then removes the account; it never touches any other", async () => {
     const { service, paseo, store, archived } = await setUp(state(), four());
     // Asked about all four, it archives only the two that keep the account.
