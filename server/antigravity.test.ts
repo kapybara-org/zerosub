@@ -541,6 +541,9 @@ describe("Antigravity accounts", () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-route-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    // Added homes link main's ~/.gemini/config: the test's own, never the real one.
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
     const store = new StateStore();
     const service = new Service({
       claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: new AntigravityAdapter(),
@@ -569,6 +572,8 @@ describe("Antigravity accounts", () => {
       expect(state.bindings["test-steer"]).toMatchObject({ accountId: id, source: "user" });
       expect(state.nextAgent.antigravity).toBeNull();
       expect(JSON.stringify(state)).not.toContain(gateway.key);
+      const home = state.accounts.find((account) => account.id === id)!.home!;
+      expect(await realpath(join(home, ".gemini", "config"))).toBe(await realpath(join(root, ".gemini", "config")));
       await store.update((draft) => {
         const gatewayAccount = draft.accounts.find((account) => account.id === id)!;
         draft.accounts.push({
@@ -773,6 +778,8 @@ describe("Antigravity accounts", () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-unchecked-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
     const store = new StateStore();
     const adapter = new AntigravityAdapter();
     vi.spyOn(adapter, "available").mockResolvedValue({ ok: true, detail: null });

@@ -27,9 +27,13 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "zerosub-continuations-"));
   previousLaunchers = process.env.ZEROSUB_LAUNCHER_DIR;
   process.env.ZEROSUB_LAUNCHER_DIR = join(dir, "launchers");
+  // Added Antigravity homes link main's ~/.gemini/config: the test's own, never the real one.
+  vi.stubEnv("HOME", join(dir, "me"));
+  vi.stubEnv("USERPROFILE", join(dir, "me"));
 });
 afterEach(async () => {
   await Promise.all(services.splice(0).map((service) => service.stop()));
+  vi.unstubAllEnvs();
   if (previousLaunchers === undefined) delete process.env.ZEROSUB_LAUNCHER_DIR;
   else process.env.ZEROSUB_LAUNCHER_DIR = previousLaunchers;
   // Retried: a write the test set off in the background can still be landing in it.
