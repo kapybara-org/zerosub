@@ -264,7 +264,9 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   if (existing) {
     const existingWal = await conversationFile(dest + "-wal");
     destFreshness = Math.max(existing.mtimeMs, existingWal && existingWal.size > 0 ? existingWal.mtimeMs : 0);
-    if (!existing.isFile() || destFreshness > freshness) return false;
+    // utimes() writes millisecond precision (Math.floor), so compare at ms granularity so an
+    // immediate reverse switch (A -> B -> A) with no intervening turn is not rejected on sub-ms truncation.
+    if (!existing.isFile() || Math.floor(destFreshness) > Math.floor(freshness)) return false;
   } else if (await conversationInUse(dest)) {
     return false;
   }

@@ -4704,16 +4704,34 @@ export class Service {
     );
   }
 
+  private nonPortableOwner(state: StoredState, agentId: string, family: Family): string | undefined {
+    const binding = state.bindings[agentId];
+    return binding?.source === "thread"
+      ? binding.accountId
+      : state.sessions[agentId]?.accountId ?? binding?.accountId ?? this.runningOn(state, agentId, family);
+  }
+
   private async switchAntigravityInPlace(
     paseo: PaseoApi, agentId: string, from: StoredAccount, to: StoredAccount, source: "auto" | "user",
-  ): Promise<boolean> {
+  ): Promise<"reopened" | "closed" | false> {
     const initial = await snapshot(paseo, agentId);
-    if (!initial || initial.archivedAt || initial.status === "closed") return false;
+    if (!initial || initial.archivedAt || (source === "auto" && initial.status === "closed")) return false;
     const before = await waitForSource(paseo, initial, source);
-    const sessionId = before.runtimeInfo?.sessionId;
-    if (!sessionId || before.status === "closed") return false;
-    const nativeId = antigravityConversationId(sessionId);
+    if (source === "auto" && before.status === "closed") return false;
+    const nativeIdOf = (snap: AgentSnapshot | undefined): string | null => {
+      if (!snap) return null;
+      const runtimeRaw = snap.runtimeInfo?.sessionId?.trim() || null;
+      const runtimeId = runtimeRaw ? antigravityConversationId(runtimeRaw) : null;
+      const persistence = (snap as { persistence?: { provider?: string | null; sessionId?: string | null } | null }).persistence;
+      const persistedRaw = persistence?.provider === snap.provider ? (persistence.sessionId?.trim() || null) : null;
+      const persistedId = persistedRaw ? antigravityConversationId(persistedRaw) : null;
+      if (runtimeRaw && persistedRaw && (!runtimeId || !persistedId || runtimeId !== persistedId)) return null;
+      // Paseo resumes closed agents from persistence; live/error agents must report runtimeInfo.
+      return snap.status === "closed" ? persistedId : runtimeId;
+    };
+    const nativeId = nativeIdOf(before);
     if (!nativeId) return false;
+    const priorSession = (await this.store.read()).sessions[agentId];
     const copied = await copyAntigravityConversation(nativeId, this.homeNow(from), this.homeNow(to)).catch((error: unknown) => {
       log(`could not snapshot Antigravity conversation for ${agentId}`, error);
       return false;
@@ -4721,29 +4739,45 @@ export class Service {
     if (!copied) return false;
     const current = await snapshot(paseo, agentId);
     const settledTurn = (snap: AgentSnapshot) => (snap as { lastSettledTurnId?: string | null }).lastSettledTurnId ?? null;
-    if (!current || !ready(current) || current.status === "closed" ||
+    if (!current || !ready(current) || nativeIdOf(current) !== nativeId ||
         current.lastUserMessageAt !== before.lastUserMessageAt || settledTurn(current) !== settledTurn(before)) {
       throw new Error("The original chat changed during the switch. Try again when it is idle.");
     }
+    const closed = current.status === "closed";
+    if (source === "auto" && closed) return false;
     let previous: Binding | undefined;
     const switched: Binding = { accountId: to.id, source, at: new Date().toISOString() };
     await this.store.update((draft) => {
+      if (closed) {
+        // Reject if Paseo started reopening this closed agent between snapshot() and store.update().
+        const session = draft.sessions[agentId];
+        if ([...this.routing.values()].includes(agentId) || (session && session.openedAt !== priorSession?.openedAt)) {
+          throw new Error("The original chat changed during the switch. Try again when it is idle.");
+        }
+      }
       const target = findAccount(draft, to.id);
-      if (!target?.signedIn || target.disabled || target.identity !== to.identity ||
-          this.runningOn(draft, agentId, "antigravity") !== from.id) {
+      const owner = closed
+        ? this.nonPortableOwner(draft, agentId, "antigravity")
+        : this.runningOn(draft, agentId, "antigravity");
+      if (!target?.signedIn || target.disabled || target.identity !== to.identity || owner !== from.id) {
         throw new Error("The Antigravity account changed during the switch. Check Accounts and try again.");
       }
       previous = draft.bindings[agentId];
       draft.bindings[agentId] = switched;
+      if (closed) delete draft.sessions[agentId];
     });
+    if (closed) {
+      this.deferred.delete(agentId);
+      return "closed";
+    }
     let result: ReopenResult | undefined;
     let landed = false;
     try {
       result = await this.reopenAgent(paseo, agentId, { settle: source === "auto", sameConversation: true });
       const after = result.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
-      landed = after?.runtimeInfo?.sessionId === sessionId &&
+      landed = nativeIdOf(after) === nativeId &&
         (await this.store.read()).sessions[agentId]?.accountId === to.id;
-      if (landed) return true;
+      if (landed) return "reopened";
     } finally {
       if (!landed) {
         this.deferred.delete(agentId);
@@ -4760,7 +4794,7 @@ export class Service {
       const restored = await this.reopenAgent(paseo, agentId, { sameConversation: true });
       const original = restored.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
       if (restored.outcome === "deferred") this.deferred.delete(agentId);
-      if (original?.runtimeInfo?.sessionId !== sessionId || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
+      if (nativeIdOf(original) !== nativeId || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
         throw new Error("Paseo could not restore the original Antigravity session. Check that tab before retrying.");
       }
     }
@@ -6149,20 +6183,20 @@ export class Service {
         throw new Error("This agent is working right now. Wait for its turn to finish, then switch.");
       }
       if (info.hasHistory) {
-        const binding = state.bindings[agentId];
-        const current = binding?.source === "thread" ? binding.accountId : state.sessions[agentId]?.accountId ?? binding?.accountId ?? this.runningOn(state, agentId, family);
+        const current = this.nonPortableOwner(state, agentId, family);
         if (current === target.id) return emptySummary();
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
         const from = findAccount(state, current)?.label ?? null;
         const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
           const original = findAccount(state, current);
-          if (family === "antigravity" && original && await this.switchAntigravityInPlace(on, agentId, original, target, "user")) {
+          const switched = family === "antigravity" && original ? await this.switchAntigravityInPlace(on, agentId, original, target, "user") : false;
+          if (switched) {
             await this.appendRow(on, agentId, {
               family, from, to: target.label, reason: "manual", resetsAt: null,
               continued: false, continuedIn: null, toFamily: null, toProvider: null,
               outcome: "switched", sameConversation: true, detail: null, at: new Date().toISOString(),
             });
-            return { ...emptySummary(), reopened: [agentId] };
+            return switched === "reopened" ? { ...emptySummary(), reopened: [agentId] } : emptySummary();
           }
           const continuation = await this.continueElsewhere(
             on,
