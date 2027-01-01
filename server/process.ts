@@ -34,6 +34,7 @@ export function run(
         env: options.env ?? process.env,
         cwd: options.cwd,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
     } catch (error) {
       resolve({ code: null, stdout, stderr: error instanceof Error ? error.message : String(error), timedOut });

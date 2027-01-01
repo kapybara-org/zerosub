@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, utimes } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -11,49 +11,69 @@ import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
-import { readJson, writeJsonAtomic } from "./json-file";
+import { readJson, renameAtomic, writeJsonAtomic } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
-const unsupported = "Isolated Antigravity accounts are supported on Linux.";
+const unsupported = "Isolated Antigravity accounts are supported on Linux and Windows.";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
 /** Where agy renews a sign-in. */
 const tokenHost = "oauth2.googleapis.com";
+
+function supportedPlatform(): boolean {
+  return process.platform === "linux" || process.platform === "win32";
+}
+
+function homeDir(env: NodeJS.ProcessEnv): string {
+  return (process.platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+}
 
 function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
   const flag = env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
   return flag === "1" || flag === "true";
 }
 
-/** agy uses its file when told to, in SSH sessions, and on Linux hosts without a D-Bus session bus. */
+/** agy uses its file when told to, and on Linux in SSH sessions or without a D-Bus session bus. */
 function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  if (process.platform === "win32") return forcesTokenFile(env);
   return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) || !env.DBUS_SESSION_BUS_ADDRESS;
 }
 
-function tokenFile(env: NodeJS.ProcessEnv): string {
-  return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+function tokenFiles(env: NodeJS.ProcessEnv): string[] {
+  const configDir = join(homeDir(env), ".gemini", "antigravity-cli");
+  return [join(configDir, "antigravity-oauth-token-unified"), join(configDir, "antigravity-oauth-token")];
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
 async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
-  try {
-    await lstat(tokenFile(env));
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  for (const file of tokenFiles(env)) {
+    try {
+      await lstat(file);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
   }
   if (isolated || usesTokenFile(env)) return true;
+  if (process.platform === "win32") {
+    // cmdkey /list reports stored credential targets without reading secrets.
+    const result = await run("cmdkey", ["/list"], { env, timeoutMs: 3_000 });
+    return result.code === 0 && !result.timedOut && !/(?:^|[=\s])gemini:antigravity(?:-unified)?(?![\w-])/i.test(result.stdout);
+  }
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
-  const result = await run("gdbus", [
-    "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
-    "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
-  ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
-  // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
-  // LC_ALL=C keeps gdbus's own messages untranslated.
-  if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
-  return result.code === 0 && !result.timedOut && result.stdout.trim() === "(@ao [], @ao [])";
+  for (const username of ["antigravity-unified", "antigravity"]) {
+    const result = await run("gdbus", [
+      "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
+      "--method", "org.freedesktop.Secret.Service.SearchItems", `{'service': 'gemini', 'username': '${username}'}`,
+    ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
+    // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
+    // LC_ALL=C keeps gdbus's own messages untranslated.
+    if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
+    if (result.code !== 0 || result.timedOut || result.stdout.trim() !== "(@ao [], @ao [])") return false;
+  }
+  return true;
 }
 
 /**
@@ -115,16 +135,26 @@ export function antigravityEmail(raw: string): string | null {
 
 export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
-  const configDir = join(env.HOME || homedir(), ".gemini", "antigravity-cli");
+  const configDir = join(homeDir(env), ".gemini", "antigravity-cli");
   const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // With a desktop keyring, a token file may belong to a different Google account.
   if (usesTokenFile(env)) {
-    const token = await readFile(tokenFile(env), "utf8").catch(() => null);
-    return token ? antigravityEmail(token) : null;
+    for (const file of tokenFiles(env)) {
+      const token = await readFile(file, "utf8").catch(() => null);
+      if (token !== null && token.trim() !== "") return antigravityEmail(token);
+    }
+    return null;
   }
-  const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
-  return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
+  // On Windows without forced file storage, agy stores its CLI login in Windows Credential Manager,
+  // whose secret payload ZeroSub does not read (so duplicate-account pausing applies only to file-backed tokens).
+  if (process.platform === "win32") return null;
+  for (const username of ["antigravity-unified", "antigravity"]) {
+    const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", username], { env, timeoutMs: 3_000 });
+    if (secret.code === null || secret.timedOut) return null;
+    if (secret.code === 0 && secret.stdout.trim() !== "") return antigravityEmail(secret.stdout);
+  }
+  return null;
 }
 
 export function parseAntigravityUsage(output: string): UsageWindow[] {
@@ -219,7 +249,7 @@ async function releaseOrphanedWal(dest: string): Promise<boolean> {
 
 /** Snapshot a single conversation without sharing either login's profile. */
 export async function copyAntigravityConversation(id: string, from: string | null, to: string | null): Promise<boolean> {
-  if (process.platform !== "linux" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
+  if (!supportedPlatform() || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
   if ((from ?? homedir()) === (to ?? homedir())) return false;
   const directory = join(to ?? homedir(), ".gemini", "antigravity-cli", "conversations");
   const src = join(from ?? homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`);
@@ -259,7 +289,7 @@ export async function copyAntigravityConversation(id: string, from: string | nul
         }
       }
       try {
-        await rename(backup, dest);
+        await renameAtomic(backup, dest);
       } catch (error) {
         if (releasedWal) await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
         throw error;
@@ -297,9 +327,12 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return {};
-    if (process.platform !== "linux") throw new Error(unsupported);
-    // Linux agy uses an account-specific token file in SSH mode instead of the shared desktop keyring.
-    const env: Record<string, string> = { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
+    if (!supportedPlatform()) throw new Error(unsupported);
+    // Linux agy uses an account-specific token file in SSH mode; Windows agy uses file storage when
+    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set and resolves its home directory from USERPROFILE.
+    const env: Record<string, string> = process.platform === "win32"
+      ? { USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) }
+      : { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
     const gateway = await readGateway(home);
     if (!gateway?.key || !gateway.baseUrl) return env;
     env.AGY_LLM_GATEWAY_URL = gateway.baseUrl;
@@ -324,7 +357,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     if (!home) throw new Error("Add a separate Antigravity account to use a gateway.");
     if (config.keyKind !== "api_key") throw new Error("Enter a gateway API key.");
     const baseUrl = normalizeAntigravityGatewayUrl(config.baseUrl);
@@ -347,7 +380,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setProxy(home: string | null, proxy: string | null, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     if (!home) throw new Error("Set a proxy on an Antigravity gateway account.");
     await withHome(home, async () => {
       await stillWanted(wanted);
@@ -358,7 +391,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async available(): Promise<{ ok: boolean; detail: string | null }> {
-    if (process.platform !== "linux") return { ok: false, detail: unsupported };
+    if (!supportedPlatform()) return { ok: false, detail: unsupported };
     const command = await antigravityBinary();
     const result = await run(command, ["acp", "--help"], { timeoutMs: 10_000 }).catch(() => null);
     const ok = result?.code === 0 && /--login\b/.test(`${result.stdout}\n${result.stderr}`);
@@ -366,7 +399,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async prepareHome(home: string): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     await mkdir(home, { recursive: true, mode: 0o700 });
   }
 
@@ -426,7 +459,7 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
 
   constructor(command: string, env: NodeJS.ProcessEnv) {
     super();
-    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let output = "";
     const read = (chunk: string) => {
       output = (output + chunk).slice(-8192);
@@ -437,7 +470,10 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
     this.child.stderr.setEncoding("utf8").on("data", read);
     this.child.stdin.on("error", () => undefined);
     this.finished = new Promise((resolve) => {
-      this.child.once("error", () => resolve({ ok: false, message: "Could not start Antigravity sign-in." }));
+      this.child.once("error", () => {
+        this.ended = true;
+        resolve({ ok: false, message: "Could not start Antigravity sign-in." });
+      });
       this.child.once("close", (code) => {
         this.ended = true;
         resolve({ ok: code === 0, message: code === 0 ? null : "Antigravity sign-in did not finish. Start again for a fresh link." });

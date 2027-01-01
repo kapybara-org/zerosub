@@ -35,13 +35,15 @@ function googleAnswers(answers: boolean): void {
   });
 }
 
-describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () => {
+const supported = process.platform === "linux" || process.platform === "win32";
+
+describe.skipIf(!supported)("Antigravity identity checks", () => {
   const prompt = "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.";
   const failure = { code: 1, stdout: "", stderr: prompt, timedOut: false };
 
   beforeEach(() => googleAnswers(false));
 
-  it("only takes the sign-in prompt as signed out when the SSH token file is absent or Google answers", async () => {
+  it("only takes the sign-in prompt as signed out when the token file is absent or Google answers", async () => {
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const adapter = new AntigravityAdapter();
@@ -50,7 +52,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
       const directory = join(home, ".gemini", "antigravity-cli");
       await mkdir(directory, { recursive: true });
-      await writeFile(join(directory, "antigravity-oauth-token"), JSON.stringify({
+      await writeFile(join(directory, "antigravity-oauth-token-unified"), JSON.stringify({
         auth_method: "consumer",
         token: { refresh_token: "fixture", expiry: "2000-01-01T00:00:00Z" },
       }));
@@ -67,7 +69,74 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     }
   });
 
-  it.each([
+  it.skipIf(process.platform !== "win32").each([
+    ["empty", { code: 0, stdout: "Currently stored credentials:\r\n\r\n* NONE *\r\n", stderr: "", timedOut: false }, false],
+    ["unrelated targets", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-other\r\n    Target: foo-gemini:antigravity\r\n", stderr: "", timedOut: false }, false],
+    ["unified entry", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-unified\r\n", stderr: "", timedOut: false }, true],
+    ["legacy entry", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity\r\n", stderr: "", timedOut: false }, true],
+    ["timed out", { code: null, stdout: "", stderr: "", timedOut: true }, true],
+    ["unavailable", { code: 1, stdout: "", stderr: "error", timedOut: false }, true],
+  ] as const)("checks Windows Credential Manager when it is %s", async (_label, store, indeterminate) => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-wincred-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({ USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : store);
+    try {
+      if (indeterminate) await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      else {
+        await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+        const directory = join(home, ".gemini", "antigravity-cli");
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
+        await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      }
+      expect(run).toHaveBeenCalledWith("cmdkey", ["/list"], expect.any(Object));
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("skips Windows Credential Manager when file token storage is forced", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-win-file-only-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({ USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : {
+      code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-unified\r\n", stderr: "", timedOut: false,
+    });
+    try {
+      await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("checks both antigravity-unified and legacy antigravity in the desktop keyring", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-unified-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({
+      HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture",
+    });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command, args) => {
+      if (command === "agy") return failure;
+      const query = args.at(-1) ?? "";
+      return query.includes("antigravity-unified")
+        ? { code: 0, stdout: "([objectpath '/unified'], @ao [])", stderr: "", timedOut: false }
+        : { code: 0, stdout: "(@ao [], @ao [])", stderr: "", timedOut: false };
+    });
+    try {
+      await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      expect(run).toHaveBeenCalledWith("gdbus", expect.arrayContaining([expect.stringContaining("antigravity-unified")]), expect.any(Object));
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux").each([
     ["empty", { code: 0, stdout: "(@ao [], @ao [])\n", stderr: "", timedOut: false }, false],
     ["unlocked entry", { code: 0, stdout: "([objectpath '/item'], @ao [])", stderr: "", timedOut: false }, true],
     ["locked entry", { code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false }, true],
@@ -102,7 +171,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     }
   });
 
-  it.each([
+  it.skipIf(process.platform !== "linux").each([
     ["explicitly selects file storage", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }],
     ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
     // Not "could not check": that would list a CLI login that was never signed in ahead of a gateway.
@@ -127,7 +196,11 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-proxy-"));
     const adapter = new AntigravityAdapter();
     const proxy = { https_proxy: "", HTTPS_PROXY: "http://127.0.0.1:7890", no_proxy: "", NO_PROXY: "" };
-    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "paseo", ...proxy });
+    vi.spyOn(adapter, "env").mockResolvedValue(
+      process.platform === "win32"
+        ? { USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...proxy }
+        : { HOME: home, SSH_CONNECTION: "paseo", ...proxy },
+    );
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const tunnel = { destroy: vi.fn() };
@@ -158,7 +231,7 @@ describe("Antigravity accounts", () => {
     expect(antigravityConversationId("plugin:invalid")).toBeNull();
     expect(antigravityConversationId('plugin:{"version":2,"data":{"conversationId":"unknown"}}')).toBeNull();
   });
-  it.skipIf(process.platform !== "linux" || spawnSync("sqlite3", ["-version"]).status !== 0)(
+  it.skipIf(!supported || spawnSync("sqlite3", ["-version"]).status !== 0)(
     "snapshots one conversation and refuses a newer or open destination",
     async () => {
       const { run: realRun } = await vi.importActual<typeof import("./process")>("./process");
@@ -173,7 +246,7 @@ describe("Antigravity accounts", () => {
         await mkdir(directory(from), { recursive: true });
         execFileSync("sqlite3", [db(from), "CREATE TABLE history (message); INSERT INTO history VALUES ('first');"]);
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-        expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\n");
+        expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" }).replaceAll("\r\n", "\n")).toBe("first\n");
         // An untouched installed snapshot must not look newer than its own source.
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
         execFileSync("sqlite3", [db(from), "PRAGMA journal_mode=WAL;"]);
@@ -186,7 +259,7 @@ describe("Antigravity accounts", () => {
           const stale = new Date(Date.now() - 10000);
           await utimes(db(from), stale, stale);
           expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-          expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\nfrom WAL\n");
+          expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" }).replaceAll("\r\n", "\n")).toBe("first\nfrom WAL\n");
         } finally {
           writer.stdin.end();
           await exited;
@@ -352,6 +425,12 @@ describe("Antigravity accounts", () => {
     expect(builtInOff.custom).toBe("antigravity");
 
     expect(acpCommand("antigravity", base)).toBe("/home/me/.local/bin/agy");
+    expect(acpCommand("antigravity", { extends: "acp", command: ["C:/Users/me/AppData/Local/agy/bin/agy.exe", "acp", "--disable-telemetry"] }))
+      .toBe("C:/Users/me/AppData/Local/agy/bin/agy.exe");
+    if (process.platform === "win32") {
+      expect(acpCommand("antigravity", { extends: "acp", command: ["C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe", "acp", "--disable-telemetry"] }))
+        .toBe("C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe");
+    }
     expect(acpCommand("antigravity", { extends: "acp", command: ["cursor-agent", "acp"] })).toBeNull();
     expect(acpCommand("cursor", base)).toBeNull();
     expect(acpCommand("grok", base)).toBeNull();
@@ -401,16 +480,24 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("keeps the CLI environment and isolates the added sign-in", async () => {
+  it.skipIf(!supported)("keeps the CLI environment and isolates the added sign-in", async () => {
     const adapter = new AntigravityAdapter();
     expect(await adapter.env(null)).toEqual({});
-    expect(await adapter.env("/isolated")).toMatchObject({
-      HOME: "/isolated", SSH_CONNECTION: "paseo", GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
-      AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
-    });
+    expect(await adapter.env("/isolated")).toMatchObject(
+      process.platform === "win32"
+        ? {
+            USERPROFILE: "/isolated", HOME: "/isolated", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+            GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
+            AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
+          }
+        : {
+            HOME: "/isolated", SSH_CONNECTION: "paseo", GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
+            AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
+          },
+    );
   });
 
-  it.skipIf(process.platform !== "linux")("launches a gateway account with its own credentials and proxy", async () => {
+  it.skipIf(!supported)("launches a gateway account with its own credentials and proxy", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-gateway-"));
     const adapter = new AntigravityAdapter();
     const baseUrl = "https://gateway.example.test";
@@ -424,10 +511,12 @@ describe("Antigravity accounts", () => {
       await expect(adapter.setApi(home, { ...config, baseUrl: "http://127.evil.test" })).rejects.toThrow("https://");
       await adapter.setApi(home, config);
       await adapter.setProxy(home, proxy);
-      expect((await stat(join(home, "zerosub-gateway.json"))).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") expect((await stat(join(home, "zerosub-gateway.json"))).mode & 0o777).toBe(0o600);
       expect(await adapter.api(home)).toEqual({ baseUrl, keyHint: "-key" });
       expect(await adapter.env(home)).toMatchObject({
-        HOME: home, AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
+        HOME: home,
+        ...(process.platform === "win32" ? { USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" } : {}),
+        AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
         AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai", GOOGLE_GEMINI_BASE_URL: "",
         HTTPS_PROXY: proxy,
       });
@@ -447,7 +536,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("routes the next Paseo agent through the account picked in ZeroSub", async () => {
+  it.skipIf(!supported)("routes the next Paseo agent through the account picked in ZeroSub", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-route-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -500,6 +589,12 @@ describe("Antigravity accounts", () => {
     }
   });
 
+  it("handles missing login binaries cleanly without leaving cancel timers behind", async () => {
+    const login = new AntigravityLogin(join(tmpdir(), "zerosub-nonexistent-agy-binary"), process.env);
+    await expect(login.finished).resolves.toEqual({ ok: false, message: "Could not start Antigravity sign-in." });
+    login.cancel();
+  });
+
   it.skipIf(process.platform !== "linux")("passes the pasted code to the official login process", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-login-"));
     const command = join(home, "agy");
@@ -539,12 +634,67 @@ describe("Antigravity accounts", () => {
       await expect(signedInAntigravityEmail(desktop)).resolves.toBe("desktop@example.test");
       await expect(signedInAntigravityEmail({ ...desktop, SSH_CONNECTION: "fixture" })).resolves.toBe("file@example.test");
       await expect(signedInAntigravityEmail({ ...env, GEMINI_API_KEY: "fixture" })).resolves.toBeNull();
+      // Unified token takes precedence over a stale legacy token file, including for enterprise auth.
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"enterprise","id_token_email":"corp@example.test"}');
+      await expect(signedInAntigravityEmail(env)).resolves.toBeNull();
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"consumer","id_token_email":"unified@example.test"}');
+      await expect(signedInAntigravityEmail(env)).resolves.toBe("unified@example.test");
     } finally {
       await rm(home, { recursive: true });
     }
   });
 
-  it.skipIf(process.platform !== "linux")("discovers a real CLI sign-in and pauses it when the same account is already used", async () => {
+  it.skipIf(process.platform !== "linux")("respects unified keyring precedence and bails on secret-tool errors", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-secret-tool-"));
+    const desktop = { HOME: home, DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" };
+    try {
+      // Enterprise unified entry must not fall through to a stale legacy consumer entry.
+      vi.mocked(run).mockClear().mockImplementation(async (_cmd, args) =>
+        args.includes("antigravity-unified")
+          ? { code: 0, stdout: '{"auth_method":"enterprise","id_token_email":"corp@example.test"}', stderr: "", timedOut: false }
+          : { code: 0, stdout: '{"auth_method":"consumer","id_token_email":"stale@example.test"}', stderr: "", timedOut: false },
+      );
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
+
+      // Missing unified entry falls back to legacy entry.
+      vi.mocked(run).mockClear().mockImplementation(async (_cmd, args) =>
+        args.includes("antigravity-unified")
+          ? { code: 1, stdout: "", stderr: "", timedOut: false }
+          : { code: 0, stdout: '{"auth_method":"consumer","id_token_email":"legacy@example.test"}', stderr: "", timedOut: false },
+      );
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBe("legacy@example.test");
+      expect(run).toHaveBeenCalledTimes(2);
+
+      // Timeout or spawn error bails on the first call without doubling latency.
+      vi.mocked(run).mockClear().mockResolvedValue({ code: null, stdout: "", stderr: "", timedOut: true });
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("reads the Windows file-backed token only when file token storage is forced", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-win-email-"));
+    const dir = join(home, ".gemini", "antigravity-cli");
+    try {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "antigravity-oauth-token"), '{"auth_method":"consumer","id_token_email":"legacy@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBe("legacy@example.test");
+      // Enterprise unified token must not fall back to a stale legacy consumer token.
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"enterprise","id_token_email":"corp@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBeNull();
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"consumer","id_token_email":"unified@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBe("unified@example.test");
+      await expect(signedInAntigravityEmail({ USERPROFILE: home })).resolves.toBeNull();
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", GEMINI_API_KEY: "fixture" })).resolves.toBeNull();
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(!supported)("discovers a real CLI sign-in and pauses it when the same account is already used", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-cli-discovery-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -618,7 +768,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
+  it.skipIf(!supported)("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-unchecked-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
