@@ -53,12 +53,18 @@ export class Reopener {
   async reopen(agentId: string, paseo?: ReopenHost | null): Promise<{ ok: true } | { ok: false; error: string; timedOut: boolean }> {
     const reload = hostReload(paseo, agentId);
     if (reload) {
-      try {
-        await reload();
-        return { ok: true };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return { ok: false, error: message || "Reload failed.", timedOut: STOPPED_WAITING.test(message) };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await reload();
+          return { ok: true };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (attempt === 0 && WINDOWS_TASKKILL_RACE.test(message)) {
+            await new Promise((done) => setTimeout(done, 250));
+            continue;
+          }
+          return { ok: false, error: message || "Reload failed.", timedOut: STOPPED_WAITING.test(message) };
+        }
       }
     }
     const cli = await this.locate();
@@ -68,20 +74,27 @@ export class Reopener {
     const viaCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cli);
     const file = viaCmd ? (process.env.ComSpec ?? "cmd.exe") : cli;
     const argv = viaCmd ? ["/d", "/s", "/c", `"${[cli, ...args].map((part) => `"${part}"`).join(" ")}"`] : args;
-    return new Promise((resolve) => {
-      execFile(
-        file,
-        argv,
-        { timeout: 90_000, maxBuffer: 1024 * 1024, env: process.env, windowsVerbatimArguments: viaCmd },
-        (error, _stdout, stderr) => {
-          if (!error) return resolve({ ok: true });
-          const detail = `${stderr || error.message}`.trim().split("\n").slice(-3).join(" ");
-          // The CLI gives up on the daemon's answer by itself after a minute, which says as little.
-          const timedOut = error.killed === true || STOPPED_WAITING.test(`${stderr}\n${error.message}`);
-          resolve({ ok: false, error: explainFailure(detail), timedOut });
-        },
-      );
-    });
+    const runOnce = () =>
+      new Promise<{ ok: true } | { ok: false; error: string; timedOut: boolean }>((resolve) => {
+        execFile(
+          file,
+          argv,
+          { timeout: 90_000, maxBuffer: 1024 * 1024, env: process.env, windowsVerbatimArguments: viaCmd },
+          (error, _stdout, stderr) => {
+            if (!error) return resolve({ ok: true });
+            const detail = `${stderr || error.message}`.trim().split("\n").slice(-3).join(" ");
+            // The CLI gives up on the daemon's answer by itself after a minute, which says as little.
+            const timedOut = error.killed === true || STOPPED_WAITING.test(`${stderr}\n${error.message}`);
+            resolve({ ok: false, error: explainFailure(detail), timedOut });
+          },
+        );
+      });
+    const first = await runOnce();
+    if (!first.ok && !first.timedOut && WINDOWS_TASKKILL_RACE.test(first.error)) {
+      await new Promise((done) => setTimeout(done, 250));
+      return runOnce();
+    }
+    return first;
   }
 }
 
@@ -90,6 +103,14 @@ export class Reopener {
  * (60000ms)", or on newer Paseo versions "No response to refresh_agent_request after 60000ms".
  */
 const STOPPED_WAITING = /Timeout waiting for message|No response to \S+ after \d+ ?ms|DAEMON_REQUEST_TIMEOUT/;
+
+/**
+ * On Windows, Paseo's ACP teardown runs `taskkill.exe /PID <pid> /T /F`. When a child process
+ * exits on its own while the tree is being killed, taskkill exits non-zero ("There is no running
+ * instance of the task") even though the parent session has already stopped. Retrying once starts
+ * the replacement session cleanly.
+ */
+const WINDOWS_TASKKILL_RACE = /taskkill(?:\.exe)?\b[\s\S]*There is no running instance of the task/i;
 
 function explainFailure(detail: string): string {
   if (/transport closed|cannot connect|cannot reach|password|unauthori[sz]ed|DAEMON_NOT_RUNNING/i.test(detail)) {

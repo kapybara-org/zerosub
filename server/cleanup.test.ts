@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -359,4 +359,62 @@ describe("cleaning up homes", () => {
     await vi.waitFor(async () => expect((await store.read()).accounts.some((entry) => entry.home === secondHome)).toBe(true));
     expect((await store.read()).cleanup).toEqual({});
   }, 15_000);
+});
+
+describe("cleaning up a removed Antigravity account's home", () => {
+  it.skipIf(!(process.platform === "linux" || process.platform === "win32"))(
+    "deletes its sign-in at once, and its folder only once its conversations are moved off it",
+    async () => {
+      const removed = home("antigravity-aaaaaaaaaaaa");
+      const stays = home("antigravity-bbbbbbbbbbbb");
+      const agy = (...parts: string[]) => join(removed, ".gemini", "antigravity-cli", ...parts);
+      await mkdir(agy("conversations"), { recursive: true });
+      await mkdir(join(stays, ".gemini", "antigravity-cli"), { recursive: true });
+      await writeFile(agy("antigravity-oauth-token"), "refresh-token");
+      // A conversation SQLite can't read (left by a crash, say) can't be moved to the account that stays.
+      const unreadable = agy("conversations", "11111111-2222-3333-4444-555555555555.db");
+      await writeFile(unreadable, "not a database ".repeat(40));
+      const store = new StateStore(join(root, "zerosub", "state.json"));
+      await store.update((draft) => {
+        draft.accounts = [{ id: "antigravity-bbbbbbbbbbbb", family: "antigravity", label: "stays", kind: "managed", home: stays, signedIn: true, createdAt: "2026-10-01T00:00:00Z" }] as never;
+        draft.cleanup[removed] = { family: "antigravity", accountId: "antigravity-aaaaaaaaaaaa", why: "removed", at: "x" };
+      });
+      const loggedOut: string[] = [];
+      const antigravity: FamilyAdapter = {
+        ...absentPi(),
+        family: "antigravity",
+        portable: false,
+        identity: async () => ({ signedIn: true, email: null, plan: null, organization: null, identity: null }),
+        logout: async (path: string) => void loggedOut.push(path),
+      };
+      const paseo = {
+        agents: {
+          list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+          ref: () => ({ refresh: async () => null }),
+        },
+      } as never;
+      const service = new Service(
+        { claude: { ...absentPi(), family: "claude" }, codex: { ...absentPi(), family: "codex" }, pi: absentPi(), antigravity },
+        store,
+        { resolve: async () => ({ antigravity: "antigravity" as const }) } as unknown as FamilyResolver,
+        { locate: async () => null } as unknown as Reopener,
+      );
+      services.push(service);
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+      await service.cleanUpHomes(paseo);
+      // The account is gone, so its sign-in is too; what the conversation holds stays where it is.
+      expect(await exists(agy("antigravity-oauth-token"))).toBe(false);
+      expect(await exists(unreadable)).toBe(true);
+      expect(Object.keys((await store.read()).cleanup)).toEqual([removed]);
+
+      // Once nothing is left to move (the file is dealt with), a later pass deletes the folder.
+      await rm(unreadable);
+      await service.cleanUpHomes(paseo);
+      expect(await exists(removed)).toBe(false);
+      expect((await store.read()).cleanup).toEqual({});
+      expect(loggedOut).toEqual([removed]);
+    },
+  );
 });

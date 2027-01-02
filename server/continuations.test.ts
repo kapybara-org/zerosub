@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
@@ -178,6 +178,237 @@ it.each(["manual", "automatic", "rollback"] as const)("handles an Antigravity sa
   }
 });
 
+it("switches a closed Antigravity chat in place using persistence.sessionId, clears stale session, and handles A -> B -> A", async () => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  const root = t.agents.get("root")!;
+  const sessionId = "5b243ec0-4580-4ba0-a155-a76508a2543a";
+  root.status = "closed";
+  root.runtimeInfo = undefined;
+  (root as { persistence?: { provider: string; sessionId: string } }).persistence = {
+    provider: "antigravity",
+    sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId } })}`,
+  };
+  await t.store.update((draft) => {
+    draft.bindings.root = { accountId: "b", source: "auto", at: "now" };
+    // Stale session entry left behind before onAgentClosed arrived should be cleared on closed switch.
+    draft.sessions.root = { accountId: "b", family: "antigravity", openedAt: "earlier" };
+  });
+  const convDir = join(dir, "b", ".gemini", "antigravity-cli", "conversations");
+  await mkdir(convDir, { recursive: true });
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(join(convDir, `${sessionId}.db`));
+  try {
+    db.exec("CREATE TABLE history (msg); INSERT INTO history VALUES ('saved');");
+  } finally {
+    db.close();
+  }
+  const reload = vi.fn();
+  const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+  const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+    ...ref(id),
+    reload,
+  } as ReturnType<typeof ref>));
+  try {
+    // B -> A while closed (real copyAntigravityConversation + SQLite snapshot)
+    const first = await service.setAgentAccount(t.paseo, "root", "a");
+    expect(first.reopened).toEqual([]);
+    expect(first.continuedIn).toBeNull();
+    expect(reload).not.toHaveBeenCalled();
+    expect(t.created).toHaveLength(0);
+    let state = await t.store.read();
+    expect(state.bindings.root).toMatchObject({ accountId: "a", source: "user" });
+    expect(state.sessions.root).toBeUndefined();
+    expect(t.notes.at(-1)?.row).toMatchObject({ family: "antigravity", outcome: "switched", sameConversation: true });
+
+    // Immediate reverse A -> B while still closed (guards against sub-ms mtime truncation)
+    const back = await service.setAgentAccount(t.paseo, "root", "b");
+    expect(back.reopened).toEqual([]);
+    expect(back.continuedIn).toBeNull();
+    expect(reload).not.toHaveBeenCalled();
+    expect(t.created).toHaveLength(0);
+    state = await t.store.read();
+    expect(state.bindings.root).toMatchObject({ accountId: "b", source: "user" });
+    expect(state.sessions.root).toBeUndefined();
+  } finally {
+    refs.mockRestore();
+  }
+});
+
+it("guards closed Antigravity switches against reopen races, provider mismatches, owner changes, and mid-copy transitions", async () => {
+  const sessionId = "6c354fd1-5691-4cb1-b266-b87619b3654b";
+  const wrapped = `plugin:${JSON.stringify({ version: 1, data: { sessionId } })}`;
+
+  // 1. Closed agent on antigravity-main with no binding/session switches cleanly.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    await t.store.update((draft) => {
+      draft.accounts[0]!.id = "antigravity-main";
+      draft.accounts[0]!.kind = "main";
+      draft.accounts[0]!.home = null;
+      draft.defaults.antigravity = "antigravity-main";
+      delete draft.bindings.root;
+      delete draft.sessions.root;
+    });
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockResolvedValue(true);
+    try {
+      const res = await service.setAgentAccount(t.paseo, "root", "b");
+      expect(res.continuedIn).toBeNull();
+      expect(copy).toHaveBeenCalledWith(sessionId, null, join(dir, "b"));
+      expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user" });
+    } finally {
+      copy.mockRestore();
+    }
+  }
+
+  // 2. Idle -> closed mid-copy (raw UUID in runtimeInfo -> wrapped in persistence) succeeds without reload.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.runtimeInfo = { provider: "antigravity", sessionId };
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockImplementation(async () => {
+      root.status = "closed";
+      root.runtimeInfo = undefined;
+      return true;
+    });
+    try {
+      const res = await service.setAgentAccount(t.paseo, "root", "b");
+      expect(res.reopened).toEqual([]);
+      expect(res.continuedIn).toBeNull();
+      expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user" });
+      expect((await t.store.read()).sessions.root).toBeUndefined();
+    } finally {
+      copy.mockRestore();
+    }
+  }
+
+  // 3. Newly opened live session between snapshot() and store.update() is rejected without deleting it.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    await t.store.update((draft) => {
+      delete draft.sessions.root;
+    });
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockImplementation(async () => {
+      await t.store.update((draft) => {
+        draft.sessions.root = { accountId: "a", family: "antigravity", openedAt: "fresh-live-open" };
+      });
+      return true;
+    });
+    try {
+      await expect(service.setAgentAccount(t.paseo, "root", "b")).rejects.toThrow(/original chat changed/i);
+      const state = await t.store.read();
+      expect(state.sessions.root?.openedAt).toBe("fresh-live-open");
+      expect(state.bindings.root?.accountId).toBe("a");
+    } finally {
+      copy.mockRestore();
+    }
+  }
+
+  // 4. persistence.provider mismatch (e.g. Claude UUID) refuses in-place copy and falls back safely.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "claude", sessionId };
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockResolvedValue(true);
+    try {
+      const res = await service.setAgentAccount(t.paseo, "root", "b");
+      expect(copy).not.toHaveBeenCalled();
+      expect(res.continuedIn).not.toBeNull();
+    } finally {
+      copy.mockRestore();
+    }
+  }
+
+  // 5. source === "auto" closing mid-copy does not switch the closed tab in place or wake it via carryOn.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.runtimeInfo = { provider: "antigravity", sessionId };
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockImplementation(async () => {
+      root.status = "closed";
+      root.runtimeInfo = undefined;
+      return true;
+    });
+    try {
+      await service.onTurnEnded({
+        agent: root, turnId: "quota-turn", timeline: [],
+        outcome: { kind: "failed", error: { message: "The quota has been exceeded." } },
+      } as never, { paseo: t.paseo } as never);
+      expect(t.sent.some((m) => m.id === "root")).toBe(false);
+      expect((await t.store.read()).bindings.root?.accountId).toBe("a");
+    } finally {
+      copy.mockRestore();
+    }
+  }
+
+  // 6. Error-status agent without runtimeInfo (e.g. after a failed Windows taskkill reload) recovers via persistence.sessionId + reload retry.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "error";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    let reloadCalls = 0;
+    const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+    const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id),
+      reload: async () => {
+        reloadCalls += 1;
+        if (reloadCalls === 1) {
+          throw new Error("Command failed: taskkill.exe /PID 71264 /T /F\nERROR: The process with PID 57592 (child process of PID 71264) could not be terminated.\r\nReason: There is no running instance of the task.");
+        }
+        root.status = "idle";
+        root.runtimeInfo = { provider: "antigravity", sessionId };
+        await service.onSessionOpen({ provider: "antigravity", agentId: root.id, workspaceId: "workspace-1", cwd: root.cwd, reason: "refresh", purpose: "interactive", env: {} }, { paseo: t.paseo } as never);
+      },
+    } as ReturnType<typeof ref>));
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockResolvedValue(true);
+    try {
+      const res = await service.setAgentAccount(t.paseo, "root", "b");
+      expect(reloadCalls).toBe(2);
+      expect(res.reopened).toEqual(["root"]);
+      expect(res.continuedIn).toBeNull();
+      expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user" });
+      expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+    } finally {
+      refs.mockRestore();
+      copy.mockRestore();
+    }
+  }
+});
+
 it("continues an Antigravity chat on the selected account without changing its original binding", async () => {
   const t = await setup("antigravity");
   const result = await t.service().setAgentAccount(t.paseo, "root", "b");
@@ -222,6 +453,240 @@ it("automatically continues an Antigravity chat after its model hits a quota", a
   expect(state.accounts[0]?.limitedUntil).toBeNull();
   expect(state.bindings[t.created[0]!.agentId!]?.accountId).toBe("b");
   expect(t.notes.at(-1)?.row).toMatchObject({ reason: "limit", outcome: "continued" });
+});
+
+it("scopes an Antigravity Gemini quota hit to the Gemini pool, reads its reset from usage, and keeps Claude/GPT models usable", async () => {
+  const t = await setup("antigravity");
+  const root = t.agents.get("root")!;
+  root.model = "gemini-4-neon";
+  const futureWeek = new Date(Date.now() + 5 * 86_400_000).toISOString();
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({
+    fetchedAt: new Date().toISOString(),
+    windows: [
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 100, resetsAt: futureWeek, minutes: 10_080 },
+      { id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 10, resetsAt: null, minutes: 300 },
+      { id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 0, resetsAt: null, minutes: 10_080 },
+    ],
+    cached: false, resets: null, error: null,
+  });
+  const service = t.service(adapter);
+  await service.onTurnEnded({
+    agent: root, turnId: "quota-turn", timeline: [],
+    outcome: { kind: "failed", error: { message: "The quota has been exceeded." } },
+  } as never, { paseo: t.paseo } as never);
+  const state = await t.store.read();
+  expect(state.accounts[0]?.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "turn" });
+  expect(state.accounts[0]?.modelLimits["gemini-4-neon"]).toBeUndefined();
+  // Another Gemini model is refused on account A, while a Claude/GPT model can switch to A.
+  const otherGemini = { ...root, id: "other-gemini", model: "gemini-helium", lastUserMessageAt: null };
+  const claudeAgent = { ...root, id: "other-claude", model: "claude-opus-5-5-high", lastUserMessageAt: null };
+  t.agents.set(otherGemini.id, otherGemini);
+  t.agents.set(claudeAgent.id, claudeAgent);
+  await expect(service.setAgentAccount(t.paseo, otherGemini.id, "a")).rejects.toThrow("reached its Gemini limit");
+  await expect(service.setAgentAccount(t.paseo, claudeAgent.id, "a")).resolves.toBeDefined();
+});
+
+const hasNodeSqlite = await import("node:sqlite").then(() => true, () => false);
+
+it.skipIf(!(process.platform === "linux" || process.platform === "win32") || !hasNodeSqlite)("transfers Antigravity conversations on closed resume, default change, disable, follow-default, and account removal", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sessionId = "99999999-8888-7777-6666-555555555555";
+  const wrapped = `plugin:${JSON.stringify({ version: 1, data: { sessionId } })}`;
+  const seedConversation = async (home: string, id: string, note: string) => {
+    const convDir = join(home, ".gemini", "antigravity-cli", "conversations");
+    const brainDir = join(home, ".gemini", "antigravity-cli", "brain", id);
+    await mkdir(convDir, { recursive: true });
+    await mkdir(brainDir, { recursive: true });
+    const db = new DatabaseSync(join(convDir, `${id}.db`));
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS history (msg); INSERT INTO history VALUES ('${note}');`);
+    } finally {
+      db.close();
+    }
+    await writeFile(join(brainDir, "artifact.md"), note);
+  };
+
+  // 1. Closed Antigravity agent waking up while its account is at its Gemini limit snapshots DB + brain onto B directly on open.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.model = "gemini-4-neon";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    await seedConversation(join(dir, "a"), sessionId, "from-a");
+    await t.store.update((draft) => {
+      draft.accounts[0]!.modelLimits = { gemini: { until: new Date(Date.now() + 3_600_000).toISOString(), at: new Date().toISOString(), source: "turn" } };
+      delete draft.sessions.root;
+    });
+    const opened = await service.onSessionOpen({
+      agentId: "root", workspaceId: "workspace-1", provider: "antigravity", cwd: dir, reason: "resume", purpose: "interactive", env: {},
+    }, { paseo: t.paseo } as never);
+    expect(opened?.env?.HOME).toBe(join(dir, "b"));
+    expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "auto" });
+    expect(await readFile(join(dir, "b", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("from-a");
+  }
+
+  // 2. Closed default-following Antigravity agent (no binding/session) switches in place and can be manually pinned to its current account.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    await seedConversation(join(dir, "a"), sessionId, "default-following");
+    await t.store.update((draft) => {
+      delete draft.bindings.root;
+      delete draft.sessions.root;
+    });
+    // Pinning an unbound closed agent to its current default account (A) writes a user pin without allowLimited.
+    const pinnedSame = await service.setAgentAccount(t.paseo, "root", "a");
+    expect(pinnedSame.continuedIn).toBeNull();
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "a", source: "user" });
+    expect((await t.store.read()).bindings.root?.allowLimited).toBeUndefined();
+
+    // Clearing the pin and switching while closed + unbound (even with antigravity-main present) copies DB + brain to B in place.
+    await t.store.update((draft) => {
+      delete draft.bindings.root;
+      draft.accounts.unshift(StoredAccountSchema.parse({
+        id: "antigravity-main", family: "antigravity", label: "CLI", kind: "main", home: null,
+        identity: "antigravity|cli", email: "cli@example.invalid", createdAt: "2026-10-01T00:00:00Z",
+      }));
+    });
+    const movedClosed = await service.setAgentAccount(t.paseo, "root", "b");
+    expect(movedClosed.continuedIn).toBeNull();
+    expect(t.created).toHaveLength(0);
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user" });
+    expect(await readFile(join(dir, "b", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("default-following");
+
+    // Switching that closed pinned agent (on B) onto antigravity-main copies DB + brain to CLI home (HOME=join(dir, "me")).
+    const movedToMain = await service.setAgentAccount(t.paseo, "root", "antigravity-main");
+    expect(movedToMain.continuedIn).toBeNull();
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "antigravity-main", source: "user" });
+    expect(await readFile(join(dir, "me", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("default-following");
+  }
+
+  // 3. setDefault moves legacy thread-pinned Antigravity agents when moveAgentsOnDefaultChange is true, and respects user pins + disable/remove.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "idle";
+    root.runtimeInfo = { provider: "antigravity", sessionId };
+    await seedConversation(join(dir, "a"), sessionId, "before-default");
+    const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+    const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id),
+      async reload() {
+        const agentId = typeof id === "string" ? id : id.id;
+        await service.onSessionOpen({ agentId, workspaceId: "workspace-1", provider: "antigravity", cwd: dir, reason: "refresh", purpose: "interactive", env: {} }, { paseo: t.paseo } as never);
+      },
+    } as ReturnType<typeof ref>));
+    try {
+      // root starts with legacy source: "thread" on A; making B default releases it and moves root in place to B.
+      const moved = await service.setDefault(t.paseo, "b");
+      expect(moved.reopened).toEqual(["root"]);
+      expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+      expect((await t.store.read()).bindings.root).toBeUndefined();
+      expect(await readFile(join(dir, "b", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("before-default");
+
+      // Disabling B moves root back to A with stayed === 0.
+      const disabled = await service.setAccountEnabled(t.paseo, "b", false);
+      expect(disabled.stayed).toBe(0);
+      expect(disabled.reopened).toEqual(["root"]);
+      expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+
+      // Re-enable B, pin root with allowLimited on B, then clear pin ("Follow default" with A default).
+      await service.setAccountEnabled(t.paseo, "b", true);
+      await service.setAgentAccount(t.paseo, "root", "b", { allowLimited: true });
+      expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user", allowLimited: true });
+      await service.setDefault(t.paseo, "a");
+      expect((await t.store.read()).sessions.root?.accountId).toBe("b"); // user-pinned stays on B
+      const followed = await service.setAgentAccount(t.paseo, "root", null);
+      expect(followed.reopened).toEqual(["root"]);
+      expect((await t.store.read()).bindings.root).toBeUndefined();
+      expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+
+      // Removing managed account B losslessly migrates a closed conversation stored only in B into A.
+      const closedId = "22222222-3333-4444-5555-666666666666";
+      await seedConversation(join(dir, "b"), closedId, "saved-before-remove");
+      await service.remove(t.paseo, "b");
+      expect(await readFile(join(dir, "a", ".gemini", "antigravity-cli", "brain", closedId, "artifact.md"), "utf8")).toBe("saved-before-remove");
+
+      // Removing the last signed-in Antigravity account (even with a signed-out sibling) refuses when an unbound closed agent has history.
+      root.status = "closed";
+      await t.store.update((draft) => {
+        draft.accounts = draft.accounts.map((entry) => entry.id === "a" ? entry : { ...entry, signedIn: false });
+        delete draft.bindings.root;
+        delete draft.sessions.root;
+      });
+      expect(await service.heldConversations(t.paseo, "a")).toEqual([{ agentId: "root", title: root.title }]);
+      await expect(service.remove(t.paseo, "a")).rejects.toThrow(/conversation/i);
+    } finally {
+      refs.mockRestore();
+    }
+  }
+});
+
+it("keeps Antigravity chats pinned to a gateway on it when the default changes", async () => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  t.agents.get("root")!.status = "closed";
+  t.addAgent("gateway-chat", { status: "closed" });
+  await t.store.update((draft) => {
+    draft.accounts.find((account) => account.id === "c")!.auth = "api";
+    draft.bindings["gateway-chat"] = { accountId: "c", source: "thread", at: "now" };
+  });
+  await service.setDefault(t.paseo, "b");
+  const { bindings } = await t.store.read();
+  // A sign-in's old pin is let go of, so its chat follows the new default; a gateway's chat stays there.
+  expect(bindings.root).toBeUndefined();
+  expect(bindings["gateway-chat"]).toMatchObject({ accountId: "c", source: "thread" });
+});
+
+it("waits to move an Antigravity agent whose turn started while its conversation was being copied", async () => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  const root = t.agents.get("root")!;
+  root.runtimeInfo = { provider: "antigravity", sessionId: "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b" };
+  // A message is sent while the conversation is copied to the new default, before the reload.
+  const copy = vi.spyOn(antigravity, "ensureAntigravityConversation").mockImplementation(async () => {
+    root.status = "running";
+    return { ok: true, copied: true };
+  });
+  const reloadedWhile: string[] = [];
+  const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+  const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+    ...ref(id),
+    async reload() {
+      reloadedWhile.push(root.status);
+    },
+  } as ReturnType<typeof ref>));
+  try {
+    const moved = await service.setDefault(t.paseo, "b");
+    expect(copy).toHaveBeenCalled();
+    // Reloading now would cancel the turn that just started: the move waits for it instead.
+    expect(reloadedWhile).toEqual([]);
+    expect(moved.reopened).toEqual([]);
+    expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+  } finally {
+    refs.mockRestore();
+    copy.mockRestore();
+  }
 });
 
 describe("Codex account continuations", () => {

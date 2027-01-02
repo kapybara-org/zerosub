@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
-import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, forgetAntigravitySignIn, migrateAllAntigravityConversations, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
 import { removeHome } from "./homes";
@@ -344,6 +344,145 @@ describe("Antigravity accounts", () => {
       } finally {
         dstDb.close();
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supported || !hasNodeSqlite)("syncs brain/<id>/ on conversation copy, finds freshest home via ensureAntigravityConversation, and migrates all conversations losslessly", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-brain-transfer-"));
+    try {
+      const id1 = "11111111-2222-3333-4444-555555555555";
+      const id2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const homeA = join(root, "a");
+      const homeB = join(root, "b");
+      const homeC = join(root, "c");
+      const conv = (home: string, id: string) => join(home, ".gemini", "antigravity-cli", "conversations", `${id}.db`);
+      const brain = (home: string, id: string, ...parts: string[]) => join(home, ".gemini", "antigravity-cli", "brain", id, ...parts);
+      const { DatabaseSync } = await import("node:sqlite");
+      await mkdir(join(homeA, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
+      await mkdir(brain(homeA, id1, "scratch"), { recursive: true });
+      await mkdir(brain(homeA, id1, ".user_uploaded"), { recursive: true });
+      await mkdir(brain(homeA, id1, ".system_generated", "steps", "1"), { recursive: true });
+      await writeFile(brain(homeA, id1, "plan.md"), "# Plan v1");
+      await writeFile(brain(homeA, id1, "scratch", "notes.txt"), "note");
+      await writeFile(brain(homeA, id1, ".user_uploaded", "shot.png"), "png-bytes");
+      await writeFile(brain(homeA, id1, ".system_generated", "steps", "1", "output.txt"), "huge-ephemeral-output");
+      // Symlink inside brain must be skipped (never traversed).
+      const outside = join(root, "secret.txt");
+      await writeFile(outside, "do-not-copy");
+      await symlink(outside, brain(homeA, id1, "escape.txt")).catch(() => undefined);
+
+      for (const [id, msg] of [[id1, "conv1"], [id2, "conv2"]] as const) {
+        const db = new DatabaseSync(conv(homeA, id));
+        try {
+          db.exec(`CREATE TABLE history (m); INSERT INTO history VALUES ('${msg}');`);
+        } finally {
+          db.close();
+        }
+      }
+
+      // ensureAntigravityConversation finds homeA as freshest among [homeA, homeC], copies DB + user brain to homeB (skipping .system_generated).
+      const first = await ensureAntigravityConversation(id1, homeB, [homeC, homeA]);
+      expect(first).toEqual({ ok: true, copied: true });
+      expect(await readFile(brain(homeB, id1, "plan.md"), "utf8")).toBe("# Plan v1");
+      expect(await readFile(brain(homeB, id1, "scratch", "notes.txt"), "utf8")).toBe("note");
+      expect(await readFile(brain(homeB, id1, ".user_uploaded", "shot.png"), "utf8")).toBe("png-bytes");
+      expect(await lstat(brain(homeB, id1, ".system_generated")).catch(() => null)).toBeNull();
+      expect(await lstat(brain(homeB, id1, "escape.txt")).catch(() => null)).toBeNull();
+
+      // Repeat call is a fast no-op once homeB already has the freshest DB; syncBrainWhenCurrent (account migration) still syncs late brain files.
+      await writeFile(brain(homeA, id1, "scratch", "late.txt"), "added-after-db-copy");
+      await writeFile(brain(homeA, id1, ".zerosub-stale.tmp"), "ignore-tmp");
+      expect(await ensureAntigravityConversation(id1, homeB, [homeC, homeA])).toEqual({ ok: true, copied: false });
+      expect(await lstat(brain(homeB, id1, "scratch", "late.txt")).catch(() => null)).toBeNull();
+      expect(await ensureAntigravityConversation(id1, homeB, [homeC, homeA], { syncBrainWhenCurrent: true })).toEqual({ ok: true, copied: false });
+      expect(await readFile(brain(homeB, id1, "scratch", "late.txt"), "utf8")).toBe("added-after-db-copy");
+      expect(await lstat(brain(homeB, id1, ".zerosub-stale.tmp")).catch(() => null)).toBeNull();
+
+      // Non-UUID IDs fail closed instead of claiming the target holds the conversation.
+      expect(await ensureAntigravityConversation("not-a-uuid", homeB, [homeA])).toEqual({ ok: false, freshestHome: undefined });
+
+      // Destination directory symlinks must never be traversed or written through.
+      const outsideDir = join(root, "outside-dir");
+      await mkdir(outsideDir, { recursive: true });
+      await mkdir(brain(homeA, id1, "linked"), { recursive: true });
+      await writeFile(brain(homeA, id1, "linked", "pwn.txt"), "nope");
+      await symlink(outsideDir, brain(homeB, id1, "linked"), process.platform === "win32" ? "junction" : "dir").catch(() => undefined);
+      await copyAntigravityBrain(id1, homeA, homeB);
+      expect(await lstat(join(outsideDir, "pwn.txt")).catch(() => null)).toBeNull();
+
+      // Strictly newer brain file in destination is never overwritten by an older source file.
+      const future = new Date(Date.now() + 60_000);
+      await writeFile(brain(homeB, id1, "plan.md"), "# Plan v2 (newer)");
+      await utimes(brain(homeB, id1, "plan.md"), future, future);
+      await copyAntigravityBrain(id1, homeA, homeB);
+      expect(await readFile(brain(homeB, id1, "plan.md"), "utf8")).toBe("# Plan v2 (newer)");
+
+      // migrateAllAntigravityConversations copies remaining conversations from homeA to homeB and reports locked failures.
+      await writeFile(join(homeA, ".gemini", "antigravity-cli", "conversations", "ignore-not-uuid.db"), "x");
+      const migrated = await migrateAllAntigravityConversations(homeA, homeB);
+      // id1's `linked/` can't go where the link is: it's reported, so a home about to be deleted keeps it.
+      expect(migrated).toEqual({ migrated: 1, failed: [], incomplete: [id1] });
+      const db2 = new DatabaseSync(conv(homeB, id2), { readOnly: true });
+      try {
+        expect(db2.prepare("SELECT m FROM history").all()).toEqual([{ m: "conv2" }]);
+      } finally {
+        db2.close();
+      }
+
+      // Locked destination reports failure in both ensureAntigravityConversation and migrateAllAntigravityConversations.
+      await mkdir(join(homeC, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
+      await writeFile(conv(homeC, id1) + "-journal", "busy");
+      expect(await ensureAntigravityConversation(id1, homeC, [homeA])).toEqual({ ok: false, freshestHome: homeA });
+      const partial = await migrateAllAntigravityConversations(homeA, homeC);
+      expect(partial.failed).toEqual([id1]);
+      expect(partial.migrated).toBe(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supported)("says what it couldn't move off a home, and signs a home out without touching its conversations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-left-behind-"));
+    try {
+      const id = "12345678-90ab-cdef-1234-567890abcdef";
+      const from = join(root, "from");
+      const to = join(root, "to");
+      const agy = (home: string, ...parts: string[]) => join(home, ".gemini", "antigravity-cli", ...parts);
+      // A conversations folder that can't be read may still hold some, so it's never taken for empty.
+      await mkdir(agy(from), { recursive: true });
+      await writeFile(agy(from, "conversations"), "not a folder");
+      expect(await migrateAllAntigravityConversations(from, to)).toEqual({ migrated: 0, failed: ["*"], incomplete: [] });
+      expect(await migrateAllAntigravityConversations(join(root, "none"), to)).toEqual({ migrated: 0, failed: [], incomplete: [] });
+
+      // A brain file with something else in its place at the destination isn't copied, and that's said.
+      await mkdir(agy(from, "brain", id), { recursive: true });
+      await writeFile(agy(from, "brain", id, "plan.md"), "# Plan");
+      await writeFile(agy(from, "brain", id, "notes.md"), "notes");
+      await mkdir(agy(to, "brain", id, "plan.md"), { recursive: true });
+      expect(await copyAntigravityBrain(id, from, to)).toBe(false);
+      expect(await readFile(agy(to, "brain", id, "notes.md"), "utf8")).toBe("notes");
+      await rm(agy(to, "brain", id, "plan.md"), { recursive: true });
+      expect(await copyAntigravityBrain(id, from, to)).toBe(true);
+      expect(await readFile(agy(to, "brain", id, "plan.md"), "utf8")).toBe("# Plan");
+
+      // Signing a home out deletes agy's token files and a gateway's key, and nothing else.
+      const signIn = [agy(from, "antigravity-oauth-token"), agy(from, "antigravity-oauth-token-unified"), join(from, "zerosub-gateway.json")];
+      for (const file of signIn) await writeFile(file, "secret");
+      await forgetAntigravitySignIn(from);
+      for (const file of signIn) expect(await lstat(file).catch(() => null)).toBeNull();
+      expect(await readFile(agy(from, "brain", id, "plan.md"), "utf8")).toBe("# Plan");
+      await expect(forgetAntigravitySignIn(join(root, "never-signed-in"))).resolves.toBeUndefined();
+      // Never through a link: the sign-in of a folder linked in from elsewhere (the CLI's own, say) stays.
+      const elsewhere = agy(join(root, "cli"));
+      await mkdir(elsewhere, { recursive: true });
+      await writeFile(join(elsewhere, "antigravity-oauth-token"), "the CLI's");
+      const linked = join(root, "linked");
+      await mkdir(join(linked, ".gemini"), { recursive: true });
+      await symlink(elsewhere, agy(linked), process.platform === "win32" ? "junction" : "dir");
+      await forgetAntigravitySignIn(linked);
+      expect(await readFile(join(elsewhere, "antigravity-oauth-token"), "utf8")).toBe("the CLI's");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -812,7 +951,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it("shows quota buckets as usage and ignores disabled and malformed windows", () => {
+  it("shows quota buckets as usage with window durations and ignores disabled and malformed windows", () => {
     expect(parseAntigravityUsage(JSON.stringify({ response: [
       "Gemini Models\tWeekly Limit Remaining\t25%\t2026-11-30T19:58:00Z",
       "Claude and GPT models\tFive Hour Limit Remaining\t99.5%\t",
@@ -820,10 +959,146 @@ describe("Antigravity accounts", () => {
       "invalid",
       "Other\tWeekly Limit Remaining\t101%",
     ].join("\n") }))).toEqual([
-      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 75, resetsAt: "2026-11-30T19:58:00.000Z" },
-      { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0.5, resetsAt: null },
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 75, resetsAt: "2026-11-30T19:58:00.000Z", minutes: 10_080 },
+      { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0.5, resetsAt: null, minutes: 300 },
     ]);
     expect(parseAntigravityUsage("<error>")).toEqual([]);
+  });
+
+  it.skipIf(!supported)("tracks Antigravity pool modelLimits across 5-hour/weekly windows, lifts stale limits, enforces ceilings on clearLimit, and exposes UI state", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-pool-limits-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    const store = new StateStore();
+    const adapter = new AntigravityAdapter();
+    Object.assign(adapter, { usageSpacingMs: 0 });
+    vi.spyOn(adapter, "available").mockResolvedValue({ ok: true, detail: null });
+    vi.spyOn(adapter, "identity").mockResolvedValue({ signedIn: true, email: "person@example.test", identity: "antigravity|person@example.test", organization: null, plan: null });
+    const futureWeek = new Date(Date.now() + 5 * 86_400_000).toISOString();
+    const futureHour = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    let windows = [
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 100, resetsAt: futureWeek, minutes: 10_080 },
+      { id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 12, resetsAt: futureHour, minutes: 300 },
+      { id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 0, resetsAt: null, minutes: 10_080 },
+      { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0, resetsAt: null, minutes: 300 },
+    ];
+    const usageSpy = vi.spyOn(adapter, "usage").mockImplementation(async () => ({
+      fetchedAt: new Date().toISOString(), windows, error: null, cached: false, resets: null,
+    }));
+    const paseo = {
+      config: { get: async () => ({ config: { agents: { providers: {} } } }) },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({ get: async () => null }),
+      },
+    } as never;
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: adapter }, store);
+    try {
+      await store.update((draft) => {
+        draft.accounts.push(StoredAccountSchema.parse({
+          id: "antigravity-main", family: "antigravity", kind: "main", auth: "subscription",
+          label: "Antigravity (CLI login)", home: null, signedIn: true,
+          email: "person@example.test", identity: "antigravity|person@example.test",
+          createdAt: new Date().toISOString(),
+        }));
+      });
+      await service.refreshUsage("antigravity-main", true);
+      // Full weekly Gemini window must set modelLimits["gemini"] and NOT be cleared by the roomy 12% 5-hour Gemini window.
+      const main = findAccount(await store.read(), "antigravity-main")!;
+      expect(main.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "reading" });
+      expect(main.modelLimits["claude and gpt"]).toBeUndefined();
+      expect(main.limitedUntil).toBeNull();
+
+      // view() exposes active modelLimits with ceilingHit: false so the card shows a badge and Mark as available.
+      let view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")).toMatchObject({
+        status: "ready",
+        ceilingHit: false,
+        modelLimits: { gemini: futureWeek },
+      });
+
+      // When a ceiling covers every active modelLimit scope, ceilingHit becomes true and clearLimit refuses.
+      await service.setQuotaCeiling("antigravity-main", "agy-gemini-models-weekly", 80);
+      expect(findAccount(await store.read(), "antigravity-main")?.quotaCeilings).toEqual({ "agy-gemini-models-weekly": 80 });
+      view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")).toMatchObject({ status: "ready", ceilingHit: true });
+      await expect(service.clearLimit("antigravity-main")).rejects.toThrow("Raise the quota maximum");
+
+      // If EVERY present pool is at a ceiling, the whole account becomes status: "limited".
+      windows = windows.map((w) => w.id === "agy-claude-and-gpt-models-weekly" ? { ...w, usedPercent: 85 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      await service.setQuotaCeiling("antigravity-main", "agy-claude-and-gpt-models-weekly", 80);
+      view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")).toMatchObject({ status: "limited", ceilingHit: true });
+
+      // Raise ceilings back to 100%, lower usage so background refresh after clearLimit stays roomy, and clearLimit.
+      await service.setQuotaCeiling("antigravity-main", "agy-gemini-models-weekly", 100);
+      await service.setQuotaCeiling("antigravity-main", "agy-claude-and-gpt-models-weekly", 100);
+      windows = windows.map((w) => ({ ...w, usedPercent: w.id === "agy-gemini-models-5-hour" ? 12 : 2 }));
+      const callsBeforeClear = usageSpy.mock.calls.length;
+      await service.clearLimit("antigravity-main");
+      await vi.waitFor(() => expect(usageSpy.mock.calls.length).toBeGreaterThan(callsBeforeClear));
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits).toEqual({});
+      view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")?.modelLimits).toBeUndefined();
+
+      // 5-hour at 100% + weekly at 12% sets until to futureHour; when weekly later hits 100%, until extends to futureWeek.
+      windows = windows.map((w) => w.id === "agy-gemini-models-5-hour" ? { ...w, usedPercent: 100 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureHour, source: "reading" });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 100 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "reading" });
+      // When weekly clears while 5-hour is still 100%, reading-set until shrinks cleanly back to futureHour.
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 10 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureHour, source: "reading" });
+
+      // A turn-set limit with a short fallback until extends when a live reading shows a longer 100% window.
+      const settledAt = new Date(Date.now() - 60 * 60_000).toISOString();
+      await store.update((draft) => {
+        findAccount(draft, "antigravity-main")!.modelLimits = {
+          gemini: { until: futureHour, at: settledAt, source: "turn" },
+        };
+      });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 100 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "turn" });
+
+      // A stale per-model limit from an older turn (e.g. "gemini-4-neon") stays while Gemini is >= 90% and lifts once both Gemini windows are < 90%.
+      await store.update((draft) => {
+        findAccount(draft, "antigravity-main")!.modelLimits = {
+          "gemini-4-neon": { until: futureWeek, at: settledAt, source: "turn" },
+        };
+      });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 95 } : w.id === "agy-gemini-models-5-hour" ? { ...w, usedPercent: 12 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits).toHaveProperty("gemini-4-neon");
+
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 2 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits).toEqual({});
+
+      // Unscoped account-wide limitedUntil on Antigravity stays while any agy-* window is >= 90%, and clears once all are roomy.
+      await store.update((draft) => {
+        const mainSlot = findAccount(draft, "antigravity-main")!;
+        mainSlot.limitedUntil = futureWeek;
+        mainSlot.limitKind = "window";
+        mainSlot.limitedAt = settledAt;
+        mainSlot.limitSource = "turn";
+      });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 95 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.limitedUntil).toBe(futureWeek);
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 2 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.limitedUntil).toBeNull();
+    } finally {
+      await service.stop();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("shares ~/.gemini/config (including dotfiles symlinks) and ~/.agents into fresh isolated homes and is idempotent", async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, chooseCodexAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, weeklyRoomScore, withBankedReset } from "./routing";
+import { antigravityQuotaScope, canStandIn, chooseAccount, chooseCodexAccount, fiveHourGated, fiveHourWindow, headroomScore, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset } from "./routing";
 import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -1284,6 +1284,98 @@ describe("limits of one model's own window", () => {
     expect(scopeCoversModel("fable", undefined)).toBe(false);
     expect(scopeCoversModel("fable", "default")).toBe(false);
     expect(scopeCoversModel("", "claude-fable-5-2")).toBe(false);
+    // Antigravity quota pools ("gemini", "gemini models", "claude and gpt", "claude and gpt models").
+    expect(scopeCoversModel("gemini", "gemini-4-neon")).toBe(true);
+    expect(scopeCoversModel("gemini models", "gemini-4-neon")).toBe(true);
+    expect(scopeCoversModel("gemini", "gemini-pro-orchestrator-neon")).toBe(true);
+    expect(scopeCoversModel("gemini", "claude-opus-5-5-high")).toBe(false);
+    expect(scopeCoversModel("claude and gpt", "claude-opus-5-5-high")).toBe(true);
+    expect(scopeCoversModel("claude and gpt models", "gpt-5.2")).toBe(true);
+    expect(scopeCoversModel("gemini, claude, and gpt", "gpt-5.2")).toBe(true);
+    expect(scopeCoversModel("claude and gpt", "gemini-4-neon")).toBe(false);
+    // Hyphenated model names ending in "-model" keep their exact tokens.
+    expect(scopeCoversModel("synthetic-model", "synthetic-model")).toBe(true);
+    expect(scopeCoversModel("synthetic-model", "synthetic-other")).toBe(false);
+  });
+
+  it("maps Antigravity models to quota pools and balances/ranks accounts by the active pool", () => {
+    const agyUsage = (geminiWeek: number, gemini5h: number, cgWeek: number, cg5h: number, withMinutes = true): Usage => ({
+      fetchedAt: "2026-09-23T11:59:00Z",
+      windows: [
+        { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: geminiWeek, resetsAt: "2026-09-28T12:00:00Z", ...(withMinutes ? { minutes: 10_080 } : {}) },
+        { id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: gemini5h, resetsAt: "2026-09-23T15:00:00Z", ...(withMinutes ? { minutes: 300 } : {}) },
+        { id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: cgWeek, resetsAt: "2026-09-28T12:00:00Z", ...(withMinutes ? { minutes: 10_080 } : {}) },
+        { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: cg5h, resetsAt: "2026-09-23T15:00:00Z", ...(withMinutes ? { minutes: 300 } : {}) },
+      ],
+      error: null,
+      cached: false,
+      resets: null,
+      credits: null,
+    });
+    const uA = agyUsage(99, 12, 0, 0);
+    const uB = agyUsage(2, 5, 80, 40);
+    expect(antigravityQuotaScope("gemini-4-neon", uA)).toBe("gemini");
+    expect(antigravityQuotaScope("claude-opus-5-5-high", uA)).toBe("claude and gpt");
+    expect(antigravityQuotaScope("gemini-helium", null)).toBe("gemini");
+    expect(antigravityQuotaScope("synthetic-model", uA)).toBeNull();
+    // Pool-aware scoring and window lookup (including legacy cached windows without `minutes`).
+    expect(headroomScore(uA, NOW, "gemini-4-neon")).toBe(99);
+    expect(headroomScore(uA, NOW, "claude-opus-5-5-high")).toBe(0);
+    expect(headroomScore(uA, NOW)).toBe(99);
+    expect(fiveHourWindow(agyUsage(40, 15, 0, 0, false), "gemini-4-neon")?.usedPercent).toBe(15);
+    expect(weeklyWindow(agyUsage(40, 15, 70, 5, false), "claude-opus-5-5-high")?.usedPercent).toBe(70);
+    expect(paceScore(uA, 0, NOW, "gemini-4-neon").weekHeld).toBe(true);
+    expect(paceScore(uA, 0, NOW, "claude-opus-5-5-high").weekHeld).toBe(false);
+
+    // If Claude/GPT pool windows are absent/disabled, a Claude/GPT model stays neutral (50) instead of inheriting Gemini's 99%.
+    const geminiOnly: Usage = { ...uA, windows: uA.windows.filter((w) => w.id.startsWith("agy-gemini-")) };
+    expect(headroomScore(geminiOnly, NOW, "claude-opus-5-5-high")).toBe(50);
+    expect(headroomScore(geminiOnly, NOW, "gemini-4-neon")).toBe(99);
+
+    const a = account({ id: "agy-a", family: "antigravity" });
+    const b = account({ id: "agy-b", family: "antigravity" });
+    const state = stateWith([a, b], { defaults: { ...emptyState().defaults, antigravity: a.id } });
+    const usageOf = (id: string) => (id === a.id ? uA : uB);
+    // Balancing picks B for Gemini (2% vs 99%), and A for Claude/GPT (0% vs 80%).
+    expect(chooseAccount(state, { ...base, family: "antigravity", portable: false, balanceNewAgents: true, reason: "create", model: "gemini-4-neon", usageOf })?.account.id).toBe(b.id);
+    expect(chooseAccount(state, { ...base, family: "antigravity", portable: false, balanceNewAgents: true, reason: "create", model: "claude-opus-5-5-high", usageOf })?.account.id).toBe(a.id);
+
+    // Antigravity quota ceiling on Gemini blocks Gemini and null/default models without blocking Claude/GPT models.
+    const capped = account({ id: "agy-a", family: "antigravity", quotaCeilings: { "agy-gemini-models-weekly": 80 } });
+    const cappedState = stateWith([capped, b], { defaults: { ...emptyState().defaults, antigravity: capped.id } });
+    expect(chooseAccount(cappedState, { ...base, family: "antigravity", portable: false, reason: "create", model: "gemini-4-neon", usageOf })?.account.id).toBe(b.id);
+    expect(chooseAccount(cappedState, { ...base, family: "antigravity", portable: false, reason: "create", model: null, usageOf })?.account.id).toBe(b.id);
+    expect(chooseAccount(cappedState, { ...base, family: "antigravity", portable: false, reason: "create", model: "claude-opus-5-5-high", usageOf })?.account.id).toBe(capped.id);
+
+    // Antigravity modelLimits["gemini"] blocks Gemini and null/default models while leaving Claude/GPT usable.
+    const limited = account({ id: "agy-a", family: "antigravity", modelLimits: { gemini: { until: "2026-09-28T12:00:00Z", at: "2026-09-23T11:00:00Z", source: "turn" } } });
+    const limitedState = stateWith([limited, b], { defaults: { ...emptyState().defaults, antigravity: limited.id } });
+    expect(chooseAccount(limitedState, { ...base, family: "antigravity", portable: false, reason: "create", model: "gemini-4-neon", usageOf: () => null })?.account.id).toBe(b.id);
+    expect(chooseAccount(limitedState, { ...base, family: "antigravity", portable: false, reason: "create", model: null, usageOf: () => null })?.account.id).toBe(b.id);
+    expect(chooseAccount(limitedState, { ...base, family: "antigravity", portable: false, reason: "create", model: "claude-opus-5-5-high", usageOf: () => null })?.account.id).toBe(limited.id);
+
+    // Transferable Antigravity agents follow default without thread-pinning and swap limited/disabled accounts on resume.
+    const transferInput = { ...base, family: "antigravity" as const, portable: false, transferable: true, reason: "resume" as const, usageOf: () => null };
+    const unboundResumed = chooseAccount(state, transferInput);
+    expect(unboundResumed).toMatchObject({ account: { id: a.id }, bind: null });
+    const limitedResumed = chooseAccount(limitedState, { ...transferInput, model: "gemini-4-neon" });
+    expect(limitedResumed).toMatchObject({ account: { id: b.id }, bind: { accountId: b.id, source: "auto" }, skipped: { account: { id: a.id }, why: "limited" } });
+    const disabledState = stateWith([{ ...a, disabled: true }, b], {
+      defaults: { ...emptyState().defaults, antigravity: a.id },
+      bindings: { "agent-1": { accountId: a.id, source: "user", at: "2026-09-23T00:00:00Z" } },
+    });
+    const disabledResumed = chooseAccount(disabledState, transferInput);
+    expect(disabledResumed).toMatchObject({ account: { id: b.id }, bind: null, skipped: { account: { id: a.id }, why: "disabled" } });
+    // Still refuses to silently move an unrouted pre-ZeroSub CLI chat onto a gateway when no CLI login exists.
+    const gatewayOnly = stateWith([account({ id: "agy-gw", family: "antigravity", auth: "api" })]);
+    expect(chooseAccount(gatewayOnly, transferInput)).toBeNull();
+    // New Antigravity agents created on a gateway retain an auto binding so closing and resuming stays on the gateway.
+    const gatewayCreated = chooseAccount(gatewayOnly, { ...transferInput, reason: "create" });
+    expect(gatewayCreated).toMatchObject({ account: { id: "agy-gw" }, bind: { accountId: "agy-gw", source: "auto" } });
+    const gatewayBound = stateWith([account({ id: "agy-gw", family: "antigravity", auth: "api" })], {
+      bindings: { "agent-1": gatewayCreated!.bind! },
+    });
+    expect(chooseAccount(gatewayBound, transferInput)).toMatchObject({ account: { id: "agy-gw" }, bind: null });
   });
 
   it("limits an account only for the model it covers, and only until it expires", () => {

@@ -3432,6 +3432,25 @@ describe("usage readings", () => {
     expect((await store.read()).accounts.find((a) => a.id === MAIN)?.modelLimits.fable?.source).toBe("reading");
   });
 
+  it("clears a settled limit a turn ran into when a reading has none of the account's own windows, only one model's", async () => {
+    const fableOnly = (): UsageRead => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "weekly_fable", label: "Weekly · Fable", usedPercent: 50, resetsAt: inFuture() }],
+      error: null,
+      cached: false,
+      resets: null,
+    });
+    const { service, store, limitTurn } = await setUp(
+      state(),
+      () => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your session limit" }),
+      { usage: fableOnly },
+    );
+    await limitTurn();
+    await settle(store);
+    await service.refreshUsage(MAIN, true);
+    expect(await limitedUntil(store)).toBeNull();
+  });
+
   it("clears a spend limit reached past a full week once the week has room", async () => {
     const notice = "You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets Dec 26, 8am (UTC)";
     const { service, store, limitTurn } = await setUp(
