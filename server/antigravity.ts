@@ -286,6 +286,9 @@ export async function copyAntigravityBrain(id: string, from: string | null, to: 
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink() || /^\.zerosub-.*\.tmp$/.test(entry.name)) continue;
+      // `.system_generated/` holds thousands of ephemeral step outputs and logs (50+ MB on long chats)
+      // that Antigravity does not need to resume from `<id>.db` and that would blow hook timeouts.
+      if (srcDir === srcRoot && entry.name === ".system_generated") continue;
       const srcPath = join(srcDir, entry.name);
       const dstPath = join(dstDir, entry.name);
       if (entry.isDirectory()) {
@@ -361,6 +364,7 @@ export async function ensureAntigravityConversation(
   id: string,
   to: string | null,
   candidateHomes: readonly (string | null)[],
+  options: { syncBrainWhenCurrent?: boolean; awaitBrain?: boolean } = {},
 ): Promise<{ ok: true; copied: boolean } | { ok: false; freshestHome: string | null | undefined }> {
   if (!supportedPlatform() || !UUID_PATTERN.test(id)) return { ok: false, freshestHome: undefined };
   const targetCanon = await canonicalPath(to ?? homedir());
@@ -385,11 +389,14 @@ export async function ensureAntigravityConversation(
   }
   if (bestFresh < 0) return { ok: true, copied: false };
   if (bestCanon === targetCanon) {
-    // DB is already up to date at `to`, but `brain/<id>/` may have newer/retried files on another home.
-    for (const home of others) await copyAntigravityBrain(id, home, to);
+    if (options.syncBrainWhenCurrent) {
+      for (const home of others) await copyAntigravityBrain(id, home, to);
+    }
     return { ok: true, copied: false };
   }
-  const copied = await copyAntigravityConversation(id, bestHome, to);
+  const copied = options.awaitBrain
+    ? await copyAntigravityConversation(id, bestHome, to, { awaitBrain: true })
+    : await copyAntigravityConversation(id, bestHome, to);
   return copied ? { ok: true, copied: true } : { ok: false, freshestHome: bestHome };
 }
 
@@ -410,7 +417,7 @@ export async function migrateAllAntigravityConversations(from: string | null, to
     const id = name.slice(0, -3);
     if (!UUID_PATTERN.test(id)) continue;
     try {
-      const res = await ensureAntigravityConversation(id, to, [from]);
+      const res = await ensureAntigravityConversation(id, to, [from], { syncBrainWhenCurrent: true, awaitBrain: true });
       if (res.ok) {
         if (res.copied) migrated += 1;
       } else {
@@ -423,8 +430,15 @@ export async function migrateAllAntigravityConversations(from: string | null, to
   return { migrated, failed };
 }
 
-/** Snapshot a single conversation (and its brain directory) without sharing either login's profile. */
-export async function copyAntigravityConversation(id: string, from: string | null, to: string | null): Promise<boolean> {
+const BRAIN_COPY_BUDGET_MS = 2_000;
+
+/** Snapshot a single conversation (and its user brain artifacts) without sharing either login's profile. */
+export async function copyAntigravityConversation(
+  id: string,
+  from: string | null,
+  to: string | null,
+  options?: { awaitBrain?: boolean },
+): Promise<boolean> {
   if (!supportedPlatform() || !UUID_PATTERN.test(id)) return false;
   if (await sameAntigravityHome(from, to)) return false;
   const directory = join(to ?? homedir(), ".gemini", "antigravity-cli", "conversations");
@@ -477,7 +491,20 @@ export async function copyAntigravityConversation(id: string, from: string | nul
       if (await conversationInUse(dest)) return false;
       await link(backup, dest);
     }
-    await copyAntigravityBrain(id, from, to);
+    const brainSync = copyAntigravityBrain(id, from, to).catch(() => undefined);
+    if (options?.awaitBrain) {
+      await brainSync;
+    } else {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        brainSync,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, BRAIN_COPY_BUDGET_MS);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+    }
     return true;
   } finally {
     await rm(temporary, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);

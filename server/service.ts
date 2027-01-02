@@ -1995,9 +1995,10 @@ export class Service {
     }
     if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent", input.model);
     let decision: RouteDecision | undefined = first;
-    if (family === "antigravity" && request.reason !== "create") {
-      decision = await this.transferAntigravityForOpen(context.paseo, state, request.agentId, decision);
-      if (!decision) return undefined;
+    const sameAccountRefresh = request.reason === "refresh" && state.sessions[request.agentId]?.accountId === decision.account.id;
+    if (family === "antigravity" && request.reason !== "create" && !sameAccountRefresh) {
+      decision = await this.transferAntigravityForOpen(context.paseo, state, request.agentId, decision, abandoned);
+      if (!decision || abandoned?.aborted) return undefined;
     }
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
@@ -4792,9 +4793,12 @@ export class Service {
     state: StoredState,
     agentId: string,
     decision: RouteDecision,
+    abandoned?: AbortSignal,
   ): Promise<RouteDecision | undefined> {
+    if (abandoned?.aborted) return undefined;
     const previousId = state.sessions[agentId]?.accountId ?? state.bindings[agentId]?.accountId ?? mainAccount(state, "antigravity")?.id;
     const snap = await Promise.race([snapshot(paseo, agentId).catch(() => undefined), delay(3_000).then(() => undefined)]);
+    if (abandoned?.aborted) return undefined;
     const nativeId = this.antigravityNativeId(snap) ?? this.agentNativeIds.get(agentId) ?? null;
     if (nativeId) {
       this.agentNativeIds.set(agentId, nativeId);
@@ -4802,6 +4806,7 @@ export class Service {
         log(`could not transfer Antigravity conversation for ${agentId} on open`, error);
         return { ok: false as const, freshestHome: undefined };
       });
+      if (abandoned?.aborted) return undefined;
       if (transfer.ok) return decision;
       let fallback: StoredAccount | undefined;
       if (transfer.freshestHome !== undefined) {

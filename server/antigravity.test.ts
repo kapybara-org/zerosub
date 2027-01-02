@@ -363,9 +363,11 @@ describe("Antigravity accounts", () => {
       await mkdir(join(homeA, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
       await mkdir(brain(homeA, id1, "scratch"), { recursive: true });
       await mkdir(brain(homeA, id1, ".user_uploaded"), { recursive: true });
+      await mkdir(brain(homeA, id1, ".system_generated", "steps", "1"), { recursive: true });
       await writeFile(brain(homeA, id1, "plan.md"), "# Plan v1");
       await writeFile(brain(homeA, id1, "scratch", "notes.txt"), "note");
       await writeFile(brain(homeA, id1, ".user_uploaded", "shot.png"), "png-bytes");
+      await writeFile(brain(homeA, id1, ".system_generated", "steps", "1", "output.txt"), "huge-ephemeral-output");
       // Symlink inside brain must be skipped (never traversed).
       const outside = join(root, "secret.txt");
       await writeFile(outside, "do-not-copy");
@@ -380,18 +382,21 @@ describe("Antigravity accounts", () => {
         }
       }
 
-      // ensureAntigravityConversation finds homeA as freshest among [homeA, homeC], copies DB + brain to homeB.
+      // ensureAntigravityConversation finds homeA as freshest among [homeA, homeC], copies DB + user brain to homeB (skipping .system_generated).
       const first = await ensureAntigravityConversation(id1, homeB, [homeC, homeA]);
       expect(first).toEqual({ ok: true, copied: true });
       expect(await readFile(brain(homeB, id1, "plan.md"), "utf8")).toBe("# Plan v1");
       expect(await readFile(brain(homeB, id1, "scratch", "notes.txt"), "utf8")).toBe("note");
       expect(await readFile(brain(homeB, id1, ".user_uploaded", "shot.png"), "utf8")).toBe("png-bytes");
+      expect(await lstat(brain(homeB, id1, ".system_generated")).catch(() => null)).toBeNull();
       expect(await lstat(brain(homeB, id1, "escape.txt")).catch(() => null)).toBeNull();
 
-      // Repeat call is a no-op once homeB already has the freshest copy, but still syncs newer brain files.
+      // Repeat call is a fast no-op once homeB already has the freshest DB; syncBrainWhenCurrent (account migration) still syncs late brain files.
       await writeFile(brain(homeA, id1, "scratch", "late.txt"), "added-after-db-copy");
       await writeFile(brain(homeA, id1, ".zerosub-stale.tmp"), "ignore-tmp");
       expect(await ensureAntigravityConversation(id1, homeB, [homeC, homeA])).toEqual({ ok: true, copied: false });
+      expect(await lstat(brain(homeB, id1, "scratch", "late.txt")).catch(() => null)).toBeNull();
+      expect(await ensureAntigravityConversation(id1, homeB, [homeC, homeA], { syncBrainWhenCurrent: true })).toEqual({ ok: true, copied: false });
       expect(await readFile(brain(homeB, id1, "scratch", "late.txt"), "utf8")).toBe("added-after-db-copy");
       expect(await lstat(brain(homeB, id1, ".zerosub-stale.tmp")).catch(() => null)).toBeNull();
 
