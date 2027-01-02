@@ -4,7 +4,7 @@ import type { Dirent } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, unlink, utimes } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
@@ -450,9 +450,18 @@ export async function migrateAllAntigravityConversations(from: string | null, to
   return { migrated, failed, incomplete };
 }
 
-/** Deletes a home's saved Antigravity sign-in (agy's token files, and a gateway's key), leaving its conversations. */
+/**
+ * Deletes a home's saved Antigravity sign-in (agy's token files, and a gateway's key), leaving its
+ * conversations. Never through a link: a folder linked in from elsewhere (the CLI's own, say) isn't
+ * this home's to sign out.
+ */
 export async function forgetAntigravitySignIn(home: string): Promise<void> {
-  for (const file of [...tokenFiles({ HOME: home, USERPROFILE: home }), gatewayPath(home)]) await rm(file, { force: true });
+  if (!(await lstat(home).catch(() => null))?.isDirectory()) return;
+  const root = await canonicalPath(home);
+  for (const file of [...tokenFiles({ HOME: home, USERPROFILE: home }), gatewayPath(home)]) {
+    const folder = await canonicalPath(dirname(file));
+    if (folder === root || folder.startsWith(root.endsWith(sep) ? root : root + sep)) await rm(file, { force: true });
+  }
 }
 
 const BRAIN_COPY_BUDGET_MS = 2_000;

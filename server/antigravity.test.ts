@@ -474,6 +474,15 @@ describe("Antigravity accounts", () => {
       for (const file of signIn) expect(await lstat(file).catch(() => null)).toBeNull();
       expect(await readFile(agy(from, "brain", id, "plan.md"), "utf8")).toBe("# Plan");
       await expect(forgetAntigravitySignIn(join(root, "never-signed-in"))).resolves.toBeUndefined();
+      // Never through a link: the sign-in of a folder linked in from elsewhere (the CLI's own, say) stays.
+      const elsewhere = agy(join(root, "cli"));
+      await mkdir(elsewhere, { recursive: true });
+      await writeFile(join(elsewhere, "antigravity-oauth-token"), "the CLI's");
+      const linked = join(root, "linked");
+      await mkdir(join(linked, ".gemini"), { recursive: true });
+      await symlink(elsewhere, agy(linked), process.platform === "win32" ? "junction" : "dir");
+      await forgetAntigravitySignIn(linked);
+      expect(await readFile(join(elsewhere, "antigravity-oauth-token"), "utf8")).toBe("the CLI's");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
