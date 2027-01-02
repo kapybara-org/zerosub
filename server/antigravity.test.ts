@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
-import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, migrateAllAntigravityConversations, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, forgetAntigravitySignIn, migrateAllAntigravityConversations, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
 import { removeHome } from "./homes";
@@ -422,7 +422,8 @@ describe("Antigravity accounts", () => {
       // migrateAllAntigravityConversations copies remaining conversations from homeA to homeB and reports locked failures.
       await writeFile(join(homeA, ".gemini", "antigravity-cli", "conversations", "ignore-not-uuid.db"), "x");
       const migrated = await migrateAllAntigravityConversations(homeA, homeB);
-      expect(migrated).toEqual({ migrated: 1, failed: [] });
+      // id1's `linked/` can't go where the link is: it's reported, so a home about to be deleted keeps it.
+      expect(migrated).toEqual({ migrated: 1, failed: [], incomplete: [id1] });
       const db2 = new DatabaseSync(conv(homeB, id2), { readOnly: true });
       try {
         expect(db2.prepare("SELECT m FROM history").all()).toEqual([{ m: "conv2" }]);
@@ -437,6 +438,42 @@ describe("Antigravity accounts", () => {
       const partial = await migrateAllAntigravityConversations(homeA, homeC);
       expect(partial.failed).toEqual([id1]);
       expect(partial.migrated).toBe(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supported)("says what it couldn't move off a home, and signs a home out without touching its conversations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-left-behind-"));
+    try {
+      const id = "12345678-90ab-cdef-1234-567890abcdef";
+      const from = join(root, "from");
+      const to = join(root, "to");
+      const agy = (home: string, ...parts: string[]) => join(home, ".gemini", "antigravity-cli", ...parts);
+      // A conversations folder that can't be read may still hold some, so it's never taken for empty.
+      await mkdir(agy(from), { recursive: true });
+      await writeFile(agy(from, "conversations"), "not a folder");
+      expect(await migrateAllAntigravityConversations(from, to)).toEqual({ migrated: 0, failed: ["*"], incomplete: [] });
+      expect(await migrateAllAntigravityConversations(join(root, "none"), to)).toEqual({ migrated: 0, failed: [], incomplete: [] });
+
+      // A brain file with something else in its place at the destination isn't copied, and that's said.
+      await mkdir(agy(from, "brain", id), { recursive: true });
+      await writeFile(agy(from, "brain", id, "plan.md"), "# Plan");
+      await writeFile(agy(from, "brain", id, "notes.md"), "notes");
+      await mkdir(agy(to, "brain", id, "plan.md"), { recursive: true });
+      expect(await copyAntigravityBrain(id, from, to)).toBe(false);
+      expect(await readFile(agy(to, "brain", id, "notes.md"), "utf8")).toBe("notes");
+      await rm(agy(to, "brain", id, "plan.md"), { recursive: true });
+      expect(await copyAntigravityBrain(id, from, to)).toBe(true);
+      expect(await readFile(agy(to, "brain", id, "plan.md"), "utf8")).toBe("# Plan");
+
+      // Signing a home out deletes agy's token files and a gateway's key, and nothing else.
+      const signIn = [agy(from, "antigravity-oauth-token"), agy(from, "antigravity-oauth-token-unified"), join(from, "zerosub-gateway.json")];
+      for (const file of signIn) await writeFile(file, "secret");
+      await forgetAntigravitySignIn(from);
+      for (const file of signIn) expect(await lstat(file).catch(() => null)).toBeNull();
+      expect(await readFile(agy(from, "brain", id, "plan.md"), "utf8")).toBe("# Plan");
+      await expect(forgetAntigravitySignIn(join(root, "never-signed-in"))).resolves.toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

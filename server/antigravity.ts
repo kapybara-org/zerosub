@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import type { Dirent } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, unlink, utimes } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -259,31 +260,40 @@ export async function sameAntigravityHome(a: string | null, b: string | null): P
 /**
  * Best-effort incremental copy of `~/.gemini/antigravity-cli/brain/<id>/` (artifacts, uploaded
  * media, scratch files) between two Antigravity homes. Never follows symlinks, never overwrites
- * a destination file with a strictly newer mtime, and skips unchanged files.
+ * a destination file with a strictly newer mtime, and skips unchanged files. Resolves false when a
+ * file it should copy couldn't be (locked, unreadable, or something else in its place), so a home
+ * about to be deleted is kept for it.
  */
-export async function copyAntigravityBrain(id: string, from: string | null, to: string | null): Promise<void> {
-  if (!supportedPlatform() || !UUID_PATTERN.test(id)) return;
+export async function copyAntigravityBrain(id: string, from: string | null, to: string | null): Promise<boolean> {
+  if (!supportedPlatform() || !UUID_PATTERN.test(id)) return true;
   const srcHome = from ?? homedir();
   const dstHome = to ?? homedir();
-  if (await sameAntigravityHome(srcHome, dstHome)) return;
+  if (await sameAntigravityHome(srcHome, dstHome)) return true;
   const srcRoot = join(srcHome, ".gemini", "antigravity-cli", "brain", id);
   const dstBrain = join(dstHome, ".gemini", "antigravity-cli", "brain");
   const dstRoot = join(dstBrain, id);
   const rootInfo = await lstat(srcRoot).catch(() => null);
-  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return;
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return true;
   const brainInfo = await lstat(dstBrain).catch(() => null);
-  if (brainInfo && (brainInfo.isSymbolicLink() || !brainInfo.isDirectory())) return;
+  if (brainInfo && (brainInfo.isSymbolicLink() || !brainInfo.isDirectory())) return false;
+  // What left the source meanwhile has nothing left to copy.
+  const gone = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-  const copyTree = async (srcDir: string, dstDir: string): Promise<void> => {
-    const entries = await readdir(srcDir, { withFileTypes: true }).catch(() => null);
-    if (!entries) return;
+  const copyTree = async (srcDir: string, dstDir: string): Promise<boolean> => {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(srcDir, { withFileTypes: true });
+    } catch (error) {
+      return gone(error);
+    }
     const dstDirInfo = await lstat(dstDir).catch(() => null);
-    if (dstDirInfo && (dstDirInfo.isSymbolicLink() || !dstDirInfo.isDirectory())) return;
+    if (dstDirInfo && (dstDirInfo.isSymbolicLink() || !dstDirInfo.isDirectory())) return false;
     try {
       await mkdir(dstDir, { recursive: true, mode: 0o700 });
     } catch {
-      return;
+      return false;
     }
+    let complete = true;
     for (const entry of entries) {
       if (entry.isSymbolicLink() || /^\.zerosub-.*\.tmp$/.test(entry.name)) continue;
       // `.system_generated/` holds thousands of ephemeral step outputs and logs (50+ MB on long chats)
@@ -292,7 +302,7 @@ export async function copyAntigravityBrain(id: string, from: string | null, to: 
       const srcPath = join(srcDir, entry.name);
       const dstPath = join(dstDir, entry.name);
       if (entry.isDirectory()) {
-        await copyTree(srcPath, dstPath);
+        if (!(await copyTree(srcPath, dstPath))) complete = false;
         continue;
       }
       if (!entry.isFile()) continue;
@@ -301,7 +311,10 @@ export async function copyAntigravityBrain(id: string, from: string | null, to: 
         if (!srcStat.isFile() || srcStat.isSymbolicLink()) continue;
         const dstStat = await lstat(dstPath).catch(() => null);
         if (dstStat) {
-          if (dstStat.isSymbolicLink() || !dstStat.isFile()) continue;
+          if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
+            complete = false;
+            continue;
+          }
           const srcMs = Math.round(srcStat.mtimeMs);
           const dstMs = Math.round(dstStat.mtimeMs);
           if (dstMs > srcMs || (dstMs === srcMs && dstStat.size === srcStat.size)) continue;
@@ -316,12 +329,14 @@ export async function copyAntigravityBrain(id: string, from: string | null, to: 
           await rm(tmp, { force: true }).catch(() => undefined);
           throw error;
         }
-      } catch {
+      } catch (error) {
         // Best-effort: skip locked or transient files (e.g. open log handles on Windows).
+        if (!gone(error)) complete = false;
       }
     }
+    return complete;
   };
-  await copyTree(srcRoot, dstRoot).catch(() => undefined);
+  return copyTree(srcRoot, dstRoot).catch(() => false);
 }
 
 async function conversationFreshness(home: string | null, id: string): Promise<number | null> {
@@ -402,16 +417,19 @@ export async function ensureAntigravityConversation(
 
 /**
  * Copies every Antigravity conversation DB (and its `brain/<id>/`) from `from` into `to` before
- * removing `from`'s account home. Returns the list of conversation IDs that could not be copied.
+ * removing `from`'s account home. Returns the IDs whose DB could not be copied (`failed`) and those
+ * whose brain files could not all be (`incomplete`): either keeps `from` from being deleted.
  */
-export async function migrateAllAntigravityConversations(from: string | null, to: string | null): Promise<{ migrated: number; failed: string[] }> {
-  if (!supportedPlatform()) return { migrated: 0, failed: [] };
-  if (await sameAntigravityHome(from, to)) return { migrated: 0, failed: [] };
+export async function migrateAllAntigravityConversations(from: string | null, to: string | null): Promise<{ migrated: number; failed: string[]; incomplete: string[] }> {
+  if (!supportedPlatform()) return { migrated: 0, failed: [], incomplete: [] };
+  if (await sameAntigravityHome(from, to)) return { migrated: 0, failed: [], incomplete: [] };
   const convDir = join(from ?? homedir(), ".gemini", "antigravity-cli", "conversations");
-  const entries = await readdir(convDir).catch(() => null);
-  if (!entries) return { migrated: 0, failed: [] };
+  // Only a missing folder holds nothing to move: one that can't be read may still hold conversations.
+  const entries = await readdir(convDir).catch((error: unknown) => ((error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null));
+  if (!entries) return { migrated: 0, failed: ["*"], incomplete: [] };
   let migrated = 0;
   const failed: string[] = [];
+  const incomplete: string[] = [];
   for (const name of entries) {
     if (!name.endsWith(".db")) continue;
     const id = name.slice(0, -3);
@@ -420,6 +438,8 @@ export async function migrateAllAntigravityConversations(from: string | null, to
       const res = await ensureAntigravityConversation(id, to, [from], { syncBrainWhenCurrent: true, awaitBrain: true });
       if (res.ok) {
         if (res.copied) migrated += 1;
+        // Looked at once more, whichever home held the newer DB: a file still missing there keeps `from`.
+        if (!(await copyAntigravityBrain(id, from, to))) incomplete.push(id);
       } else {
         failed.push(id);
       }
@@ -427,7 +447,12 @@ export async function migrateAllAntigravityConversations(from: string | null, to
       failed.push(id);
     }
   }
-  return { migrated, failed };
+  return { migrated, failed, incomplete };
+}
+
+/** Deletes a home's saved Antigravity sign-in (agy's token files, and a gateway's key), leaving its conversations. */
+export async function forgetAntigravitySignIn(home: string): Promise<void> {
+  for (const file of [...tokenFiles({ HOME: home, USERPROFILE: home }), gatewayPath(home)]) await rm(file, { force: true });
 }
 
 const BRAIN_COPY_BUDGET_MS = 2_000;

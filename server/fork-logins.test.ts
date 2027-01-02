@@ -24,6 +24,9 @@ beforeEach(async () => {
   previousLaunchers = process.env.ZEROSUB_LAUNCHER_DIR;
   process.env.ZEROSUB_LAUNCHER_DIR = join(root, "launchers");
   process.env.PASEO_HOME = root; // the registry, its backups and the homes all land here
+  // Removing an added Antigravity account moves its conversations to the CLI login's home: the test's own, never the real one.
+  vi.stubEnv("HOME", join(root, "me"));
+  vi.stubEnv("USERPROFILE", join(root, "me"));
 });
 
 afterEach(async () => {
@@ -31,6 +34,7 @@ afterEach(async () => {
   await Promise.all(services.splice(0).map((service) => service.stop()));
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (previousHome === undefined) delete process.env.PASEO_HOME;
   else process.env.PASEO_HOME = previousHome;
   if (previousLaunchers === undefined) delete process.env.ZEROSUB_LAUNCHER_DIR;

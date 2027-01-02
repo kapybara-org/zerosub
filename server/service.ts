@@ -103,7 +103,7 @@ import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, det
 import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
-import { antigravityConversationId, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, freshestAntigravityHome, migrateAllAntigravityConversations, sameAntigravityHome } from "./antigravity";
+import { antigravityConversationId, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, forgetAntigravitySignIn, freshestAntigravityHome, migrateAllAntigravityConversations, sameAntigravityHome } from "./antigravity";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
@@ -1420,9 +1420,13 @@ export class Service {
       const latest = await this.store.read();
       const dest = this.antigravityMigrationTarget(latest, entry.accountId);
       const destHome = dest ? this.homeNow(dest) : null;
-      const migrated = await migrateAllAntigravityConversations(home, destHome).catch(() => ({ migrated: 0, failed: ["*"] }));
-      if (migrated.failed.length > 0) {
-        console.warn(`[ZeroSub] deferring cleanup of ${home}: could not migrate ${migrated.failed.length} Antigravity conversation(s)`);
+      const migrated = await migrateAllAntigravityConversations(home, destHome).catch(() => ({ migrated: 0, failed: ["*"], incomplete: [] }));
+      const left = migrated.failed.length + migrated.incomplete.length;
+      if (left > 0) {
+        // The account is gone, so its sign-in goes now (agy's sign-out is deleting it): only the folder
+        // waits, for a later pass to move what's left of its conversations.
+        await forgetAntigravitySignIn(home).catch((error: unknown) => log(`could not delete the sign-in in ${home}`, error));
+        console.warn(`[ZeroSub] deferring cleanup of ${home}: could not migrate ${left} Antigravity conversation(s); its sign-in is deleted`);
         return;
       }
     }
@@ -5176,18 +5180,23 @@ export class Service {
       return { outcome: "closed" };
     }
     // Look once more right before reloading: a turn that started meanwhile would be cancelled.
-    let latest: AgentInfo | null;
-    try {
-      latest = await lookUpAgent(paseo, agentId);
-    } catch (error) {
-      return unchecked(error);
-    }
-    if (!latest || latest.archived || latest.status === "closed") return { outcome: "closed" };
-    const now = Date.now();
-    // Background work holds an unattended move back. Work the daemon owns outlives the reopen, so it
-    // doesn't count once Paseo can list it.
-    const working = unattended && (await this.workingInBackground(paseo, latest)) !== null;
-    if (busy(latest) || working || (background && this.recentlyActive(latest, now))) return this.defer(agentId, row, unattended);
+    const lookAgain = async (): Promise<{ stop: ReopenResult } | { latest: AgentInfo }> => {
+      let latest: AgentInfo | null;
+      try {
+        latest = await lookUpAgent(paseo, agentId);
+      } catch (error) {
+        return { stop: unchecked(error) };
+      }
+      if (!latest || latest.archived || latest.status === "closed") return { stop: { outcome: "closed" } };
+      const now = Date.now();
+      // Background work holds an unattended move back. Work the daemon owns outlives the reopen, so it
+      // doesn't count once Paseo can list it.
+      const working = unattended && (await this.workingInBackground(paseo, latest)) !== null;
+      if (busy(latest) || working || (background && this.recentlyActive(latest, now))) return { stop: this.defer(agentId, row, unattended) };
+      return { latest };
+    };
+    let looked = await lookAgain();
+    if ("stop" in looked) return looked.stop;
     // Pre-snapshot Antigravity conversations outside Paseo's 30s `agent.open.before` hook timeout.
     if (family === "antigravity" && !options.sameConversation) {
       const freshState = await this.store.read();
@@ -5203,11 +5212,15 @@ export class Service {
           if (!transfer.ok) {
             return { outcome: "failed", error: `Could not snapshot Antigravity conversation to ${targetAccount.label}.`, timedOut: false };
           }
-        } else if (latest.hasHistory) {
+          // Copying takes a while: a turn started meanwhile would be cancelled by the reload.
+          looked = await lookAgain();
+          if ("stop" in looked) return looked.stop;
+        } else if (looked.latest.hasHistory) {
           return { outcome: "failed", error: "Could not read Antigravity conversation ID before reload.", timedOut: false };
         }
       }
     }
+    const { latest } = looked;
     const reload: Reload = { opens: 0 };
     this.reloads.set(agentId, reload);
     if (family === "codex") this.codexReloads.add(agentId);
@@ -5652,7 +5665,8 @@ export class Service {
       const watched = usage.windows.some(capsAccount)
         ? usage.windows.filter(capsAccount)
         : usage.windows.filter((window) => window.id.startsWith("agy-"));
-      const roomy = (creditsCover && fromReading) || (watched.length > 0 && watched.every(isRoomy));
+      // A reading with none of the account's own windows (a Claude one of one model's only) holds nothing back.
+      const roomy = (creditsCover && fromReading) || watched.every(isRoomy);
       if (!cutOff && account.limitedUntil && account.limitKind === "window" && settled && roomy) {
         await this.store.update((draft) => {
           const target = findAccount(draft, accountId);
@@ -6160,9 +6174,11 @@ export class Service {
         previous = draft.defaults[account.family] ?? null;
         draft.defaults[account.family] = account.id;
         // Release legacy `"thread"` auto-pins on Antigravity so existing agents follow the new default.
+        // A gateway's chats stay on their gateway (see `chooseAccount`): only sign-ins' pins go.
         if (account.family === "antigravity" && this.prefs.moveAgentsOnDefaultChange) {
           for (const [id, binding] of Object.entries(draft.bindings)) {
-            if (binding.source === "thread" && findAccount(draft, binding.accountId)?.family === "antigravity") {
+            const pinned = findAccount(draft, binding.accountId);
+            if (binding.source === "thread" && pinned?.family === "antigravity" && pinned.auth !== "api") {
               delete draft.bindings[id];
             }
           }

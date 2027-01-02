@@ -638,6 +638,57 @@ it.skipIf(!(process.platform === "linux" || process.platform === "win32") || !ha
   }
 });
 
+it("keeps Antigravity chats pinned to a gateway on it when the default changes", async () => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  t.agents.get("root")!.status = "closed";
+  t.addAgent("gateway-chat", { status: "closed" });
+  await t.store.update((draft) => {
+    draft.accounts.find((account) => account.id === "c")!.auth = "api";
+    draft.bindings["gateway-chat"] = { accountId: "c", source: "thread", at: "now" };
+  });
+  await service.setDefault(t.paseo, "b");
+  const { bindings } = await t.store.read();
+  // A sign-in's old pin is let go of, so its chat follows the new default; a gateway's chat stays there.
+  expect(bindings.root).toBeUndefined();
+  expect(bindings["gateway-chat"]).toMatchObject({ accountId: "c", source: "thread" });
+});
+
+it("waits to move an Antigravity agent whose turn started while its conversation was being copied", async () => {
+  const t = await setup("antigravity");
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+  const service = t.service(adapter);
+  const root = t.agents.get("root")!;
+  root.runtimeInfo = { provider: "antigravity", sessionId: "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b" };
+  // A message is sent while the conversation is copied to the new default, before the reload.
+  const copy = vi.spyOn(antigravity, "ensureAntigravityConversation").mockImplementation(async () => {
+    root.status = "running";
+    return { ok: true, copied: true };
+  });
+  const reloadedWhile: string[] = [];
+  const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+  const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+    ...ref(id),
+    async reload() {
+      reloadedWhile.push(root.status);
+    },
+  } as ReturnType<typeof ref>));
+  try {
+    const moved = await service.setDefault(t.paseo, "b");
+    expect(copy).toHaveBeenCalled();
+    // Reloading now would cancel the turn that just started: the move waits for it instead.
+    expect(reloadedWhile).toEqual([]);
+    expect(moved.reopened).toEqual([]);
+    expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+  } finally {
+    refs.mockRestore();
+    copy.mockRestore();
+  }
+});
+
 describe("Codex account continuations", () => {
   it("starts a hand-off from ZeroSub's Fast at Standard and names its account for the create hook", async () => {
     const t = await setup();
