@@ -4728,8 +4728,13 @@ export class Service {
       const persistedRaw = persistence?.provider === snap.provider ? (persistence.sessionId?.trim() || null) : null;
       const persistedId = persistedRaw ? antigravityConversationId(persistedRaw) : null;
       if (runtimeRaw && persistedRaw && (!runtimeId || !persistedId || runtimeId !== persistedId)) return null;
-      // Paseo resumes closed agents from persistence; live/error agents must report runtimeInfo.
-      return snap.status === "closed" ? persistedId : runtimeId;
+      // Paseo resumes closed agents from persistence; live agents must report runtimeInfo, while
+      // error agents (e.g. after a failed teardown reload) may only retain persistence.
+      return snap.status === "closed"
+        ? persistedId
+        : snap.status === "error"
+          ? (runtimeId ?? persistedId)
+          : runtimeId;
     };
     const nativeId = nativeIdOf(before);
     if (!nativeId) return false;
@@ -4758,7 +4763,7 @@ export class Service {
         }
       }
       const target = findAccount(draft, to.id);
-      const owner = closed
+      const owner = closed || (current.status === "error" && !current.runtimeInfo?.sessionId)
         ? this.nonPortableOwner(draft, agentId, "antigravity")
         : this.runningOn(draft, agentId, "antigravity");
       if (!target?.signedIn || target.disabled || target.identity !== to.identity || owner !== from.id) {
@@ -4777,7 +4782,7 @@ export class Service {
     try {
       result = await this.reopenAgent(paseo, agentId, { settle: source === "auto", sameConversation: true });
       const after = result.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
-      landed = nativeIdOf(after) === nativeId &&
+      landed = after?.status !== "closed" && after?.status !== "error" && nativeIdOf(after) === nativeId &&
         (await this.store.read()).sessions[agentId]?.accountId === to.id;
       if (landed) return "reopened";
     } finally {

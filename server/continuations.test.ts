@@ -369,6 +369,44 @@ it("guards closed Antigravity switches against reopen races, provider mismatches
       copy.mockRestore();
     }
   }
+
+  // 6. Error-status agent without runtimeInfo (e.g. after a failed Windows taskkill reload) recovers via persistence.sessionId + reload retry.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "error";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    let reloadCalls = 0;
+    const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+    const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id),
+      reload: async () => {
+        reloadCalls += 1;
+        if (reloadCalls === 1) {
+          throw new Error("Command failed: taskkill.exe /PID 71264 /T /F\nERROR: The process with PID 57592 (child process of PID 71264) could not be terminated.\r\nReason: There is no running instance of the task.");
+        }
+        root.status = "idle";
+        root.runtimeInfo = { provider: "antigravity", sessionId };
+        await service.onSessionOpen({ provider: "antigravity", agentId: root.id, workspaceId: "workspace-1", cwd: root.cwd, reason: "refresh", purpose: "interactive", env: {} }, { paseo: t.paseo } as never);
+      },
+    } as ReturnType<typeof ref>));
+    const copy = vi.spyOn(antigravity, "copyAntigravityConversation").mockResolvedValue(true);
+    try {
+      const res = await service.setAgentAccount(t.paseo, "root", "b");
+      expect(reloadCalls).toBe(2);
+      expect(res.reopened).toEqual(["root"]);
+      expect(res.continuedIn).toBeNull();
+      expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user" });
+      expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+    } finally {
+      refs.mockRestore();
+      copy.mockRestore();
+    }
+  }
 });
 
 it("continues an Antigravity chat on the selected account without changing its original binding", async () => {

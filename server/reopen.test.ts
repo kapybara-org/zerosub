@@ -64,6 +64,39 @@ describe("reopening through the host", () => {
     expect(await new Reopener().reopen("a", failing(refused))).toEqual({ ok: false, error: refused, timedOut: false });
   });
 
+  it("retries once on Windows taskkill.exe child-already-exited teardown errors", async () => {
+    const taskkillError =
+      "Command failed: taskkill.exe /PID 71264 /T /F\nERROR: The process with PID 57592 (child process of PID 71264) could not be terminated.\r\nReason: There is no running instance of the task.";
+    let attempts = 0;
+    const flakyHost = {
+      agents: {
+        ref: () => ({
+          reload: async () => {
+            attempts += 1;
+            if (attempts === 1) throw new Error(taskkillError);
+          },
+        }),
+      },
+    };
+    expect(await new Reopener().reopen("a", flakyHost)).toEqual({ ok: true });
+    expect(attempts).toBe(2);
+
+    // Caps at one retry if the second reload also fails.
+    let persistent = 0;
+    const alwaysFails = {
+      agents: {
+        ref: () => ({
+          reload: async () => {
+            persistent += 1;
+            throw new Error(taskkillError);
+          },
+        }),
+      },
+    };
+    expect(await new Reopener().reopen("a", alwaysFails)).toEqual({ ok: false, error: taskkillError, timedOut: false });
+    expect(persistent).toBe(2);
+  });
+
   it("falls back to the CLI on a host without its own reload", async () => {
     const { reopener, looked } = withoutCli();
     const result = await reopener.reopen("a", { agents: { ref: () => ({ refresh: async () => null }) } });
