@@ -576,7 +576,7 @@ function AccountCard({
       } else {
         refusal = describe(error);
         // Which conversations keep it, if that's why, for the dialog to offer archiving them. An older server can't say.
-        if (!conversationsMove(account.family)) {
+        if (!conversationsMove(account.family) || account.family === "antigravity") {
           holding = await store.rpc(heldConversations, { accountId: account.id }).then((answer) => answer.conversations ?? null, () => null);
         }
       }
@@ -1278,7 +1278,7 @@ function AutomationSettings({ theme, compact, claudeConfigDirs }: { theme: Theme
           />
           <SettingsSwitch
             label="Continue agents when a limit resets"
-            hint="Off unless you turn it on. An agent stopped because every Claude or ChatGPT account was at its limit carries on by itself once one has room, even hours or days later, unless you write to it first. A ChatGPT task carries on in a new tab when another account has room first. Needs both switches above."
+            hint="Off unless you turn it on. An agent stopped because every Claude, ChatGPT, or Antigravity account was at its limit carries on by itself once one has room, even hours or days later, unless you write to it first. A ChatGPT task carries on in a new tab when another account has room first. Needs both switches above."
             value={settings.values.continueAfterReset}
             disabled={settings.saving || !settings.values.autoSwitch || !settings.values.autoContinue}
             onValueChange={(continueAfterReset) => save({ continueAfterReset })}

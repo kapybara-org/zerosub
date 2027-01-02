@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
-import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, migrateAllAntigravityConversations, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
 import { removeHome } from "./homes";
@@ -344,6 +344,94 @@ describe("Antigravity accounts", () => {
       } finally {
         dstDb.close();
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supported || !hasNodeSqlite)("syncs brain/<id>/ on conversation copy, finds freshest home via ensureAntigravityConversation, and migrates all conversations losslessly", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-brain-transfer-"));
+    try {
+      const id1 = "11111111-2222-3333-4444-555555555555";
+      const id2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const homeA = join(root, "a");
+      const homeB = join(root, "b");
+      const homeC = join(root, "c");
+      const conv = (home: string, id: string) => join(home, ".gemini", "antigravity-cli", "conversations", `${id}.db`);
+      const brain = (home: string, id: string, ...parts: string[]) => join(home, ".gemini", "antigravity-cli", "brain", id, ...parts);
+      const { DatabaseSync } = await import("node:sqlite");
+      await mkdir(join(homeA, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
+      await mkdir(brain(homeA, id1, "scratch"), { recursive: true });
+      await mkdir(brain(homeA, id1, ".user_uploaded"), { recursive: true });
+      await writeFile(brain(homeA, id1, "plan.md"), "# Plan v1");
+      await writeFile(brain(homeA, id1, "scratch", "notes.txt"), "note");
+      await writeFile(brain(homeA, id1, ".user_uploaded", "shot.png"), "png-bytes");
+      // Symlink inside brain must be skipped (never traversed).
+      const outside = join(root, "secret.txt");
+      await writeFile(outside, "do-not-copy");
+      await symlink(outside, brain(homeA, id1, "escape.txt")).catch(() => undefined);
+
+      for (const [id, msg] of [[id1, "conv1"], [id2, "conv2"]] as const) {
+        const db = new DatabaseSync(conv(homeA, id));
+        try {
+          db.exec(`CREATE TABLE history (m); INSERT INTO history VALUES ('${msg}');`);
+        } finally {
+          db.close();
+        }
+      }
+
+      // ensureAntigravityConversation finds homeA as freshest among [homeA, homeC], copies DB + brain to homeB.
+      const first = await ensureAntigravityConversation(id1, homeB, [homeC, homeA]);
+      expect(first).toEqual({ ok: true, copied: true });
+      expect(await readFile(brain(homeB, id1, "plan.md"), "utf8")).toBe("# Plan v1");
+      expect(await readFile(brain(homeB, id1, "scratch", "notes.txt"), "utf8")).toBe("note");
+      expect(await readFile(brain(homeB, id1, ".user_uploaded", "shot.png"), "utf8")).toBe("png-bytes");
+      expect(await lstat(brain(homeB, id1, "escape.txt")).catch(() => null)).toBeNull();
+
+      // Repeat call is a no-op once homeB already has the freshest copy, but still syncs newer brain files.
+      await writeFile(brain(homeA, id1, "scratch", "late.txt"), "added-after-db-copy");
+      await writeFile(brain(homeA, id1, ".zerosub-stale.tmp"), "ignore-tmp");
+      expect(await ensureAntigravityConversation(id1, homeB, [homeC, homeA])).toEqual({ ok: true, copied: false });
+      expect(await readFile(brain(homeB, id1, "scratch", "late.txt"), "utf8")).toBe("added-after-db-copy");
+      expect(await lstat(brain(homeB, id1, ".zerosub-stale.tmp")).catch(() => null)).toBeNull();
+
+      // Non-UUID IDs fail closed instead of claiming the target holds the conversation.
+      expect(await ensureAntigravityConversation("not-a-uuid", homeB, [homeA])).toEqual({ ok: false, freshestHome: undefined });
+
+      // Destination directory symlinks must never be traversed or written through.
+      const outsideDir = join(root, "outside-dir");
+      await mkdir(outsideDir, { recursive: true });
+      await mkdir(brain(homeA, id1, "linked"), { recursive: true });
+      await writeFile(brain(homeA, id1, "linked", "pwn.txt"), "nope");
+      await symlink(outsideDir, brain(homeB, id1, "linked"), process.platform === "win32" ? "junction" : "dir").catch(() => undefined);
+      await copyAntigravityBrain(id1, homeA, homeB);
+      expect(await lstat(join(outsideDir, "pwn.txt")).catch(() => null)).toBeNull();
+
+      // Strictly newer brain file in destination is never overwritten by an older source file.
+      const future = new Date(Date.now() + 60_000);
+      await writeFile(brain(homeB, id1, "plan.md"), "# Plan v2 (newer)");
+      await utimes(brain(homeB, id1, "plan.md"), future, future);
+      await copyAntigravityBrain(id1, homeA, homeB);
+      expect(await readFile(brain(homeB, id1, "plan.md"), "utf8")).toBe("# Plan v2 (newer)");
+
+      // migrateAllAntigravityConversations copies remaining conversations from homeA to homeB and reports locked failures.
+      await writeFile(join(homeA, ".gemini", "antigravity-cli", "conversations", "ignore-not-uuid.db"), "x");
+      const migrated = await migrateAllAntigravityConversations(homeA, homeB);
+      expect(migrated).toEqual({ migrated: 1, failed: [] });
+      const db2 = new DatabaseSync(conv(homeB, id2), { readOnly: true });
+      try {
+        expect(db2.prepare("SELECT m FROM history").all()).toEqual([{ m: "conv2" }]);
+      } finally {
+        db2.close();
+      }
+
+      // Locked destination reports failure in both ensureAntigravityConversation and migrateAllAntigravityConversations.
+      await mkdir(join(homeC, ".gemini", "antigravity-cli", "conversations"), { recursive: true });
+      await writeFile(conv(homeC, id1) + "-journal", "busy");
+      expect(await ensureAntigravityConversation(id1, homeC, [homeA])).toEqual({ ok: false, freshestHome: homeA });
+      const partial = await migrateAllAntigravityConversations(homeA, homeC);
+      expect(partial.failed).toEqual([id1]);
+      expect(partial.migrated).toBe(1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

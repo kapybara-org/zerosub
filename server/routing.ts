@@ -549,6 +549,12 @@ export interface RouteInput {
    * thread stays on the account it started on, and only brand-new agents are balanced or rerouted.
    */
   portable: boolean;
+  /**
+   * Conversations aren't stored in a shared folder (`portable: false`), but ZeroSub can transfer
+   * them between accounts on open/reload (Antigravity SQLite snapshot + brain sync). Lets routing
+   * follow default and swap limited/disabled/signed-out accounts without force-pinning `"thread"`.
+   */
+  transferable?: boolean;
   usageOf(accountId: string): Usage | null | undefined;
   /**
    * The account the agent's session runs on now. When the account it's routed to has to be skipped
@@ -691,28 +697,37 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       bind = { accountId: account.id, source: "balance", at, selectionReason };
     }
   }
+  const movable = input.portable || input.transferable === true;
   if (!account) {
     // An existing Codex thread ZeroSub never routed (imported from the user's own CLI, or started
     // while ZeroSub was off) ran on the CLI login, so it belongs to that login: on any other account
     // its encrypted reasoning can't be read. Only a brand-new agent follows the default.
     const session = state.sessions[input.agentId];
-    const unrouted = !input.portable && !fresh && !session ? mainAccount(state, input.family) : undefined;
-    if (input.family === "antigravity" && !input.portable && !fresh) {
-      // A CLI conversation may predate ZeroSub and its account row. Leave the
-      // original launch environment in place instead of opening it on a gateway.
-      const previous = session ? findAccount(state, session.accountId) : unrouted;
-      if (previous?.family !== input.family) return null;
-      account = previous;
+    const unrouted = !movable && !fresh && !session ? mainAccount(state, input.family) : undefined;
+    if (input.family === "antigravity" && !fresh) {
+      if (!movable) {
+        // A CLI conversation may predate ZeroSub and its account row. Leave the
+        // original launch environment in place instead of opening it on a gateway.
+        const previous = session ? findAccount(state, session.accountId) : unrouted;
+        if (previous?.family !== input.family) return null;
+        account = previous;
+      } else if (!session && preferred?.auth === "api" && !mainAccount(state, "antigravity")) {
+        // Never move an unrouted pre-ZeroSub CLI conversation onto a gateway when no CLI login exists.
+        return null;
+      }
     }
     account ??= unrouted ?? preferred;
     // A thread that can't move is pinned to the account it first opened on.
-    if (account && !input.portable) bind = { accountId: account.id, source: "thread", at };
+    if (account && !movable) bind = { accountId: account.id, source: "thread", at };
+    // A new Antigravity agent created on a gateway retains a binding so closing and resuming it
+    // stays on the gateway instead of matching the unrouted pre-ZeroSub CLI guard above.
+    else if (account && input.family === "antigravity" && fresh && account.auth === "api") bind = { accountId: account.id, source: "auto", at };
   }
   if (!account) return null;
 
   let skipped: RouteDecision["skipped"] = null;
   const why = !account.signedIn ? "signed_out" : account.disabled ? "disabled" : isLimitedFor(account, input.now, input.model, input.usageOf(account.id)) ? "limited" : null;
-  const mayMove = fresh || input.portable;
+  const mayMove = fresh || movable;
   // Pinned with `allowLimited`: the agent runs on this account past its limit on purpose.
   const keepLimited = why === "limited" && account === bound && keepsPastLimit(account, binding, input.now, input.model, input.usageOf(account.id));
   if (why && mayMove && !keepLimited && (input.autoSwitch || why !== "limited")) {
@@ -742,7 +757,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       // agents' bindings, so they return when it's enabled again; a limit re-pins them, except onto
       // a paid stand-in (Bedrock), which they leave again once a subscription account has room.
       bind =
-        !input.portable
+        !movable
           ? { accountId: alternative.id, source: "thread", at }
           : why === "disabled" || standIn(alternative)
             ? null

@@ -114,7 +114,7 @@ describe("a card's details and Remove dialog with Grok and Cursor", () => {
   });
 
   it("says agents move only for families whose conversations can move", () => {
-    for (const family of ["claude", "pi"] as const) {
+    for (const family of ["claude", "pi", "antigravity"] as const) {
       expect(removeText(removable(family)).body).toContain("their conversations are kept");
       expect(removeText(removable(family)).tooltip).toContain("its agents move to the default");
     }

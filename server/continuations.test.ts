@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
@@ -485,6 +485,157 @@ it("scopes an Antigravity Gemini quota hit to the Gemini pool, reads its reset f
   t.agents.set(claudeAgent.id, claudeAgent);
   await expect(service.setAgentAccount(t.paseo, otherGemini.id, "a")).rejects.toThrow("reached its Gemini limit");
   await expect(service.setAgentAccount(t.paseo, claudeAgent.id, "a")).resolves.toBeDefined();
+});
+
+const hasNodeSqlite = await import("node:sqlite").then(() => true, () => false);
+
+it.skipIf(!(process.platform === "linux" || process.platform === "win32") || !hasNodeSqlite)("transfers Antigravity conversations on closed resume, default change, disable, follow-default, and account removal", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sessionId = "99999999-8888-7777-6666-555555555555";
+  const wrapped = `plugin:${JSON.stringify({ version: 1, data: { sessionId } })}`;
+  const seedConversation = async (home: string, id: string, note: string) => {
+    const convDir = join(home, ".gemini", "antigravity-cli", "conversations");
+    const brainDir = join(home, ".gemini", "antigravity-cli", "brain", id);
+    await mkdir(convDir, { recursive: true });
+    await mkdir(brainDir, { recursive: true });
+    const db = new DatabaseSync(join(convDir, `${id}.db`));
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS history (msg); INSERT INTO history VALUES ('${note}');`);
+    } finally {
+      db.close();
+    }
+    await writeFile(join(brainDir, "artifact.md"), note);
+  };
+
+  // 1. Closed Antigravity agent waking up while its account is at its Gemini limit snapshots DB + brain onto B directly on open.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.model = "gemini-4-neon";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    await seedConversation(join(dir, "a"), sessionId, "from-a");
+    await t.store.update((draft) => {
+      draft.accounts[0]!.modelLimits = { gemini: { until: new Date(Date.now() + 3_600_000).toISOString(), at: new Date().toISOString(), source: "turn" } };
+      delete draft.sessions.root;
+    });
+    const opened = await service.onSessionOpen({
+      agentId: "root", workspaceId: "workspace-1", provider: "antigravity", cwd: dir, reason: "resume", purpose: "interactive", env: {},
+    }, { paseo: t.paseo } as never);
+    expect(opened?.env?.HOME).toBe(join(dir, "b"));
+    expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "auto" });
+    expect(await readFile(join(dir, "b", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("from-a");
+  }
+
+  // 2. Closed default-following Antigravity agent (no binding/session) switches in place and can be manually pinned to its current account.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "closed";
+    root.runtimeInfo = undefined;
+    (root as { persistence?: { provider: string; sessionId: string } }).persistence = { provider: "antigravity", sessionId: wrapped };
+    await seedConversation(join(dir, "a"), sessionId, "default-following");
+    await t.store.update((draft) => {
+      delete draft.bindings.root;
+      delete draft.sessions.root;
+    });
+    // Pinning an unbound closed agent to its current default account (A) writes a user pin without allowLimited.
+    const pinnedSame = await service.setAgentAccount(t.paseo, "root", "a");
+    expect(pinnedSame.continuedIn).toBeNull();
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "a", source: "user" });
+    expect((await t.store.read()).bindings.root?.allowLimited).toBeUndefined();
+
+    // Clearing the pin and switching while closed + unbound (even with antigravity-main present) copies DB + brain to B in place.
+    await t.store.update((draft) => {
+      delete draft.bindings.root;
+      draft.accounts.unshift(StoredAccountSchema.parse({
+        id: "antigravity-main", family: "antigravity", label: "CLI", kind: "main", home: null,
+        identity: "antigravity|cli", email: "cli@example.invalid", createdAt: "2026-10-01T00:00:00Z",
+      }));
+    });
+    const movedClosed = await service.setAgentAccount(t.paseo, "root", "b");
+    expect(movedClosed.continuedIn).toBeNull();
+    expect(t.created).toHaveLength(0);
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user" });
+    expect(await readFile(join(dir, "b", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("default-following");
+
+    // Switching that closed pinned agent (on B) onto antigravity-main copies DB + brain to CLI home (HOME=join(dir, "me")).
+    const movedToMain = await service.setAgentAccount(t.paseo, "root", "antigravity-main");
+    expect(movedToMain.continuedIn).toBeNull();
+    expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "antigravity-main", source: "user" });
+    expect(await readFile(join(dir, "me", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("default-following");
+  }
+
+  // 3. setDefault moves legacy thread-pinned Antigravity agents when moveAgentsOnDefaultChange is true, and respects user pins + disable/remove.
+  {
+    const t = await setup("antigravity");
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "usage").mockResolvedValue({ fetchedAt: new Date().toISOString(), windows: [], cached: false, resets: null, error: null });
+    const service = t.service(adapter);
+    const root = t.agents.get("root")!;
+    root.status = "idle";
+    root.runtimeInfo = { provider: "antigravity", sessionId };
+    await seedConversation(join(dir, "a"), sessionId, "before-default");
+    const ref = t.paseo.agents.ref.bind(t.paseo.agents);
+    const refs = vi.spyOn(t.paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id),
+      async reload() {
+        const agentId = typeof id === "string" ? id : id.id;
+        await service.onSessionOpen({ agentId, workspaceId: "workspace-1", provider: "antigravity", cwd: dir, reason: "refresh", purpose: "interactive", env: {} }, { paseo: t.paseo } as never);
+      },
+    } as ReturnType<typeof ref>));
+    try {
+      // root starts with legacy source: "thread" on A; making B default releases it and moves root in place to B.
+      const moved = await service.setDefault(t.paseo, "b");
+      expect(moved.reopened).toEqual(["root"]);
+      expect((await t.store.read()).sessions.root?.accountId).toBe("b");
+      expect((await t.store.read()).bindings.root).toBeUndefined();
+      expect(await readFile(join(dir, "b", ".gemini", "antigravity-cli", "brain", sessionId, "artifact.md"), "utf8")).toBe("before-default");
+
+      // Disabling B moves root back to A with stayed === 0.
+      const disabled = await service.setAccountEnabled(t.paseo, "b", false);
+      expect(disabled.stayed).toBe(0);
+      expect(disabled.reopened).toEqual(["root"]);
+      expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+
+      // Re-enable B, pin root with allowLimited on B, then clear pin ("Follow default" with A default).
+      await service.setAccountEnabled(t.paseo, "b", true);
+      await service.setAgentAccount(t.paseo, "root", "b", { allowLimited: true });
+      expect((await t.store.read()).bindings.root).toMatchObject({ accountId: "b", source: "user", allowLimited: true });
+      await service.setDefault(t.paseo, "a");
+      expect((await t.store.read()).sessions.root?.accountId).toBe("b"); // user-pinned stays on B
+      const followed = await service.setAgentAccount(t.paseo, "root", null);
+      expect(followed.reopened).toEqual(["root"]);
+      expect((await t.store.read()).bindings.root).toBeUndefined();
+      expect((await t.store.read()).sessions.root?.accountId).toBe("a");
+
+      // Removing managed account B losslessly migrates a closed conversation stored only in B into A.
+      const closedId = "22222222-3333-4444-5555-666666666666";
+      await seedConversation(join(dir, "b"), closedId, "saved-before-remove");
+      await service.remove(t.paseo, "b");
+      expect(await readFile(join(dir, "a", ".gemini", "antigravity-cli", "brain", closedId, "artifact.md"), "utf8")).toBe("saved-before-remove");
+
+      // Removing the last signed-in Antigravity account (even with a signed-out sibling) refuses when an unbound closed agent has history.
+      root.status = "closed";
+      await t.store.update((draft) => {
+        draft.accounts = draft.accounts.map((entry) => entry.id === "a" ? entry : { ...entry, signedIn: false });
+        delete draft.bindings.root;
+        delete draft.sessions.root;
+      });
+      expect(await service.heldConversations(t.paseo, "a")).toEqual([{ agentId: "root", title: root.title }]);
+      await expect(service.remove(t.paseo, "a")).rejects.toThrow(/conversation/i);
+    } finally {
+      refs.mockRestore();
+    }
+  }
 });
 
 describe("Codex account continuations", () => {

@@ -1353,6 +1353,29 @@ describe("limits of one model's own window", () => {
     expect(chooseAccount(limitedState, { ...base, family: "antigravity", portable: false, reason: "create", model: "gemini-4-neon", usageOf: () => null })?.account.id).toBe(b.id);
     expect(chooseAccount(limitedState, { ...base, family: "antigravity", portable: false, reason: "create", model: null, usageOf: () => null })?.account.id).toBe(b.id);
     expect(chooseAccount(limitedState, { ...base, family: "antigravity", portable: false, reason: "create", model: "claude-opus-5-5-high", usageOf: () => null })?.account.id).toBe(limited.id);
+
+    // Transferable Antigravity agents follow default without thread-pinning and swap limited/disabled accounts on resume.
+    const transferInput = { ...base, family: "antigravity" as const, portable: false, transferable: true, reason: "resume" as const, usageOf: () => null };
+    const unboundResumed = chooseAccount(state, transferInput);
+    expect(unboundResumed).toMatchObject({ account: { id: a.id }, bind: null });
+    const limitedResumed = chooseAccount(limitedState, { ...transferInput, model: "gemini-4-neon" });
+    expect(limitedResumed).toMatchObject({ account: { id: b.id }, bind: { accountId: b.id, source: "auto" }, skipped: { account: { id: a.id }, why: "limited" } });
+    const disabledState = stateWith([{ ...a, disabled: true }, b], {
+      defaults: { ...emptyState().defaults, antigravity: a.id },
+      bindings: { "agent-1": { accountId: a.id, source: "user", at: "2026-09-23T00:00:00Z" } },
+    });
+    const disabledResumed = chooseAccount(disabledState, transferInput);
+    expect(disabledResumed).toMatchObject({ account: { id: b.id }, bind: null, skipped: { account: { id: a.id }, why: "disabled" } });
+    // Still refuses to silently move an unrouted pre-ZeroSub CLI chat onto a gateway when no CLI login exists.
+    const gatewayOnly = stateWith([account({ id: "agy-gw", family: "antigravity", auth: "api" })]);
+    expect(chooseAccount(gatewayOnly, transferInput)).toBeNull();
+    // New Antigravity agents created on a gateway retain an auto binding so closing and resuming stays on the gateway.
+    const gatewayCreated = chooseAccount(gatewayOnly, { ...transferInput, reason: "create" });
+    expect(gatewayCreated).toMatchObject({ account: { id: "agy-gw" }, bind: { accountId: "agy-gw", source: "auto" } });
+    const gatewayBound = stateWith([account({ id: "agy-gw", family: "antigravity", auth: "api" })], {
+      bindings: { "agent-1": gatewayCreated!.bind! },
+    });
+    expect(chooseAccount(gatewayBound, transferInput)).toMatchObject({ account: { id: "agy-gw" }, bind: null });
   });
 
   it("limits an account only for the model it covers, and only until it expires", () => {

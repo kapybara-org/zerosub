@@ -42,7 +42,7 @@ export function cardActions(
  * `remove`). Where they don't, started ones keep the account from being removed until they're archived.
  */
 export function conversationsMove(family: AccountView["family"]): boolean {
-  return family === "claude" || family === "pi";
+  return family === "claude" || family === "pi" || family === "antigravity";
 }
 
 /**

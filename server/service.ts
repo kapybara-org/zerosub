@@ -103,7 +103,7 @@ import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, det
 import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
-import { antigravityConversationId, copyAntigravityConversation } from "./antigravity";
+import { antigravityConversationId, copyAntigravityBrain, copyAntigravityConversation, ensureAntigravityConversation, freshestAntigravityHome, migrateAllAntigravityConversations, sameAntigravityHome } from "./antigravity";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
@@ -792,6 +792,8 @@ export class Service {
    * with this one value, so a session that opens somewhere is never moved again by another reading.
    */
   private readonly agentModels = new Map<string, string | null>();
+  /** Cached native Antigravity conversation UUID per Paseo agent ID, for fast resume transfers. */
+  private readonly agentNativeIds = new Map<string, string>();
   private openCodeCache: { at: number; available: boolean } | null = null;
   private lastPrune = 0;
   /**
@@ -1293,6 +1295,7 @@ export class Service {
     const staleBindings = Object.entries(state.bindings).filter(([id, binding]) => gone.has(id) && old(binding.at));
     // An archived agent's folder is dropped when it's archived (see `onAgentArchived`).
     for (const id of this.agentMains.keys()) if (gone.has(id)) this.agentMains.delete(id);
+    for (const id of this.agentNativeIds.keys()) if (gone.has(id)) this.agentNativeIds.delete(id);
     const staleChains = finished.filter(([, chain]) => {
       const tab = sentTo(chain);
       // Asked again: a switch may have started on one of its tabs while Paseo was being asked.
@@ -1412,6 +1415,17 @@ export class Service {
     // The user's folder stays (see `remove`); only its sign-in goes.
     const keep = entry.signOutOnly === true;
     let deleteFolder = !keep;
+    if (entry.family === "antigravity" && entry.why === "removed" && deleteFolder) {
+      // A busy agent on a removed home may have written turns before closing; migrate any newer DBs/brains first.
+      const latest = await this.store.read();
+      const dest = this.antigravityMigrationTarget(latest, entry.accountId);
+      const destHome = dest ? this.homeNow(dest) : null;
+      const migrated = await migrateAllAntigravityConversations(home, destHome).catch(() => ({ migrated: 0, failed: ["*"] }));
+      if (migrated.failed.length > 0) {
+        console.warn(`[ZeroSub] deferring cleanup of ${home}: could not migrate ${migrated.failed.length} Antigravity conversation(s)`);
+        return;
+      }
+    }
     let outcome: string;
     try {
       if (earlier) {
@@ -1796,7 +1810,7 @@ export class Service {
     const { agentId } = request;
     const family = (await this.families.resolve(paseo))[request.provider];
     let startsHere: Family | null = null;
-    if (family && !this.adapters[family].portable) {
+    if (family && !this.canMoveInPlace(family)) {
       const info = request.reason === "create" ? null : await agentInfo(paseo, agentId);
       if (request.reason === "create" || (info && !info.hasHistory)) startsHere = family;
     }
@@ -1943,6 +1957,7 @@ export class Service {
       paidApi: this.prefs.paidApiFallback,
       autoRedeem: this.prefs.autoRedeem,
       portable: adapter.portable,
+      transferable: family === "antigravity",
       usageOf: (id) => this.usage.get(id),
       // Alignment and the account button decide with the same stand-in rule, so a reopen lands where they expect.
       current: request.reason === "create" ? undefined : this.standingIn(state, request.agentId, family, request.reason === "refresh"),
@@ -1979,11 +1994,15 @@ export class Service {
       return undefined;
     }
     if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent", input.model);
+    let decision: RouteDecision | undefined = first;
+    if (family === "antigravity" && request.reason !== "create") {
+      decision = await this.transferAntigravityForOpen(context.paseo, state, request.agentId, decision);
+      if (!decision) return undefined;
+    }
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
     const placement =
-      takesNextPick(request) && (request.reason === "create" || first.skipped) ? this.notePlacement(first.account.id, now) : undefined;
-    let decision = first;
+      takesNextPick(request) && (request.reason === "create" || decision.skipped) ? this.notePlacement(decision.account.id, now) : undefined;
     const prepare = async (account: StoredAccount) => {
       // Taken before anything else waits, so a move of this home that hasn't finished gives way (see
       // `moveAccountHome`); one that has is followed. Routing itself never waits for a move.
@@ -1994,29 +2013,30 @@ export class Service {
       }
     };
 
-    await prepare(first.account);
+    const preparedId = decision.account.id;
+    await prepare(decision.account);
     const seenBinding = state.bindings[request.agentId]?.accountId;
     const bindingChanged = (bind: Binding | null) => bind !== null && seenBinding !== bind.accountId;
     // An interactive session is recorded even when it opens on the account the last one did: when it
     // opened tells it from a session that has ended since (see `onAgentClosed`, `forgetEndedSessions`).
-    if (bindingChanged(first.bind) || interactive) {
+    if (bindingChanged(decision.bind) || interactive) {
       await this.store.update((draft) => {
         // The pick is claimed here, with the binding it brings, so only one session gets it: one that
         // finds it taken or changed since it decided decides again on what's there now.
-        if (decision.nextPick && !samePick(draft.nextAgent[family], decision.nextPick)) {
-          decision = selectAccount(this.scopedState(draft, main)) ?? { ...first, nextPick: undefined };
+        if (decision!.nextPick && !samePick(draft.nextAgent[family], decision!.nextPick)) {
+          decision = selectAccount(this.scopedState(draft, main)) ?? { ...decision!, nextPick: undefined };
         }
-        if (decision.nextPick) draft.nextAgent[family] = null;
-        const { bind } = decision;
+        if (decision!.nextPick) draft.nextAgent[family] = null;
+        const { bind } = decision!;
         // Don't overwrite a choice the user made while this decision was being taken.
         if (bind && bindingChanged(bind) && draft.bindings[request.agentId]?.accountId === seenBinding) {
-          if (opening && !adapter.portable) opening.pin = { wrote: bind, replaced: draft.bindings[request.agentId] };
+          if (opening && !this.canMoveInPlace(family)) opening.pin = { wrote: bind, replaced: draft.bindings[request.agentId] };
           draft.bindings[request.agentId] = bind;
         }
         // Paseo has opened the session without waiting: `onSessionOpen` sorts out its record.
         if (!interactive || abandoned?.aborted) return;
-        const session: LiveSession = { accountId: decision.account.id, family, openedAt: new Date(now).toISOString() };
-        if (this.fellBackTo(draft, request.agentId, family, decision.account)) session.standIn = true;
+        const session: LiveSession = { accountId: decision!.account.id, family, openedAt: new Date(now).toISOString() };
+        if (this.fellBackTo(draft, request.agentId, family, decision!.account)) session.standIn = true;
         if (reload && ownReload) reload.opened = { replaced: draft.sessions[request.agentId], wrote: session };
         draft.sessions[request.agentId] = session;
         if (opening) opening.session = session;
@@ -2024,7 +2044,7 @@ export class Service {
     }
     const { account } = decision;
     if (placement) placement.accountId = account.id;
-    if (account.id !== first.account.id) await prepare(account);
+    if (account.id !== preparedId) await prepare(account);
     if (decision.nextPick && Date.parse(decision.nextPick.until) > now) {
       console.log(`[ZeroSub] next-agent pick ${decision.bind?.source === "user" ? "used" : "dropped, as its account can't take agents now"}: ${request.agentId}`);
     }
@@ -2339,6 +2359,7 @@ export class Service {
 
   async onAgentArchived(agentId: string): Promise<void> {
     this.agentMains.delete(agentId);
+    this.agentNativeIds.delete(agentId);
     this.deferred.delete(agentId);
     this.alignedAt.delete(agentId);
     this.failedMoves.delete(agentId);
@@ -2535,7 +2556,7 @@ export class Service {
     } finally {
       if (!retry) release();
     }
-    if (exhausted && this.prefs.autoSwitch && this.adapters[family].portable) {
+    if (exhausted && this.prefs.autoSwitch && this.canMoveInPlace(family)) {
       void this.moveIdleAgentsOff(paseo, exhausted, family, agentId, problem.kind, problem.kind === "limit" ? problem.hit.scope : null).catch((error: unknown) =>
         log("moving idle agents failed", error),
       );
@@ -2686,9 +2707,9 @@ export class Service {
     if (main) await this.checkScopeSignIns(main, latest);
     // Another subscription account comes first, then a banked reset (free), and a paid Azure or
     // Bedrock account (with `paidApiFallback` on) only once neither is to be had.
-    let move = adapter.portable ? this.nextAccount(latest, agentId, family, account.id, false) : null;
+    let move = this.canMoveInPlace(family) ? this.nextAccount(latest, agentId, family, account.id, false) : null;
     let autoModeSkip: string | null = null;
-    let next = adapter.portable ? move?.account : mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([account.id]), false, this.pacing(now), this.agentModels.get(agentId));
+    let next = this.canMoveInPlace(family) ? move?.account : mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([account.id]), false, this.pacing(now), this.agentModels.get(agentId));
     if (!next) {
       if (problem.kind === "limit" && problem.hit.kind === "window" && !problem.hit.scope && this.prefs.autoRedeem && !account.disabled && account.auth !== "api") {
         // Opt-in: every subscription account is out, so spend a banked reset rather than stop (or pay).
@@ -2718,7 +2739,7 @@ export class Service {
         }
         console.log(`[ZeroSub] no automatic reset for ${account.label}: ${reply.message}`);
       }
-      if (adapter.portable && this.prefs.paidApiFallback) {
+      if (this.canMoveInPlace(family) && this.prefs.paidApiFallback) {
         move = this.nextAccount(await this.store.read(), agentId, family, account.id, true);
         next = move?.account;
         // Bedrock can't run Claude's Auto mode: an agent in it would fail every turn there.
@@ -2797,7 +2818,8 @@ export class Service {
 
     try {
       if (family === "antigravity" && await this.untouchedSince(paseo, agentId, endedAt) &&
-          await this.switchAntigravityInPlace(paseo, agentId, account, next, "auto")) {
+          await this.switchAntigravityInPlace(paseo, agentId, account, next, "auto", false, move?.pin ?? true)) {
+        this.notePlacement(next.id, now);
         this.switchGuard.note(agentId, now);
         const continued = this.prefs.autoContinue && await this.untouchedSince(paseo, agentId, endedAt);
         await this.appendRow(paseo, agentId, { ...base, to: next.label, reason, outcome: "switched", sameConversation: true, continued });
@@ -3263,7 +3285,7 @@ export class Service {
    * someone else's to place.
    */
   private waitsForRoom(family: Family, account: StoredAccount, problem: Problem, binding: Binding | undefined): boolean {
-    return this.resumes() && (family === "claude" || family === "codex") && account.auth !== "api" && !onCodexApiKey(account) &&
+    return this.resumes() && (family === "claude" || family === "codex" || family === "antigravity") && account.auth !== "api" && !onCodexApiKey(account) &&
       problem.kind === "limit" && problem.hit.kind === "window" && binding?.allowLimited !== true;
   }
 
@@ -3397,8 +3419,10 @@ export class Service {
     const now = Date.now();
     // Nothing to look up while every account it could be carried on on is still out, or while its
     // provider's CLI isn't there to run the follow-up.
+    const waitModel = wait.scope ?? this.agentModels.get(agentId) ?? null;
     const open = (account: StoredAccount) =>
-      canStandIn(account, now) || (this.prefs.paidApiFallback && isPaidStandIn(account, true) && isUsable(account, now));
+      canStandIn(account, now, waitModel, this.usage.get(account.id)) ||
+      (this.prefs.paidApiFallback && isPaidStandIn(account, true) && isUsable(account, now, waitModel, this.usage.get(account.id)));
     if (this.availability.get(family)?.ok === false || !accountsOf(state, family).some(open)) return false;
     const info = await lookUp(agentId);
     // Paseo couldn't say: it's asked again at the next upkeep.
@@ -3426,8 +3450,8 @@ export class Service {
     let target = findAccount(state, on);
     let handOff = false;
     if (!roomy(target)) {
-      // A Claude agent is moved first (see above). A ChatGPT task carries on in its tab for an account with room.
-      if (this.adapters[family].portable || !HAND_OFF[family]) return false;
+      // A portable or transferable agent is moved first by alignment (or on open when closed). A ChatGPT task carries on in its tab for an account with room.
+      if (this.canMoveInPlace(family) || !HAND_OFF[family]) return false;
       const scoped = this.agentState(state, agentId);
       const out = new Set([on ?? wait.accountId]);
       target =
@@ -3715,11 +3739,13 @@ export class Service {
         if (reason === "pacing") {
           // Turning either preference off stops a pass that's already running.
           if (!this.prefs.balanceNewAgents || !this.prefs.autoSwitch || !this.paced(findAccount(latest, accountId), now)) return;
+          if (!this.paced(findAccount(latest, accountId), now, this.agentModels.get(agentId) ?? null)) continue;
           // Only to an account with room in both windows that stays under the gate with this agent.
           const fits = (other: StoredAccount) => {
             const usage = this.usage.get(other.id);
-            if (headroomScore(usage, now) >= 100) return false;
-            const pace = paceScore(usage, this.pendingOn(other.id, now) + 1, now);
+            const model = this.agentModels.get(agentId);
+            if (headroomScore(usage, now, model) >= 100) return false;
+            const pace = paceScore(usage, this.pendingOn(other.id, now) + 1, now, model);
             return !pace.gated && !pace.weekHeld;
           };
           // The user's order ranks ahead of the gate (see `mostAvailable`): a numbered account that
@@ -4713,36 +4739,140 @@ export class Service {
       : state.sessions[agentId]?.accountId ?? binding?.accountId ?? this.runningOn(state, agentId, family);
   }
 
+  /** Conversations of this family can move between accounts in place (shared on disk or snapshotted on switch). */
+  private canMoveInPlace(family: Family): boolean {
+    return this.adapters[family].portable || family === "antigravity";
+  }
+
+  /** All homes that may hold an Antigravity conversation DB (CLI home, managed homes, and pending removals). */
+  private antigravityHomes(state: StoredState): (string | null)[] {
+    const homes: (string | null)[] = [null];
+    for (const account of accountsOf(state, "antigravity")) homes.push(this.homeNow(account));
+    for (const [home, pending] of Object.entries(state.cleanup)) {
+      if (pending.family === "antigravity") homes.push(home);
+    }
+    return homes;
+  }
+
+  /** Extracts an Antigravity native conversation UUID from a Paseo agent snapshot, rejecting mismatched or non-UUID IDs. */
+  private antigravityNativeId(snap: AgentSnapshot | undefined, options: { requireLive?: boolean } = {}): string | null {
+    if (!snap) return null;
+    const isUuid = (value: string | null): string | null =>
+      value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : null;
+    const runtimeRaw = snap.runtimeInfo?.sessionId?.trim() || null;
+    const runtimeId = isUuid(runtimeRaw ? antigravityConversationId(runtimeRaw) : null);
+    const persistence = (snap as { persistence?: { provider?: string | null; sessionId?: string | null } | null }).persistence;
+    const persistedRaw = persistence?.provider === snap.provider ? (persistence.sessionId?.trim() || null) : null;
+    const persistedId = isUuid(persistedRaw ? antigravityConversationId(persistedRaw) : null);
+    if (runtimeRaw && persistedRaw && (!runtimeId || !persistedId || runtimeId !== persistedId)) return null;
+    if (options.requireLive) return snap.status === "closed" || snap.status === "error" ? null : runtimeId;
+    return snap.status === "closed"
+      ? persistedId
+      : snap.status === "error"
+        ? (runtimeId ?? persistedId)
+        : runtimeId ?? persistedId;
+  }
+
+  /** Signed-in surviving Antigravity account to receive migrated conversations (if any). */
+  private antigravityMigrationTarget(state: StoredState, excludeId?: string): StoredAccount | undefined {
+    const remaining = excludeId ? { ...state, accounts: state.accounts.filter((entry) => entry.id !== excludeId) } : state;
+    const pref = defaultAccount(remaining, "antigravity");
+    if (pref?.signedIn) return pref;
+    return accountsOf(remaining, "antigravity").find((entry) => entry.signedIn);
+  }
+
+  /**
+   * Ensures `decision.account`'s Antigravity home holds the freshest copy of `agentId`'s SQLite DB
+   * and `brain/<id>/` before Paseo launches the resumed/refreshed session. Falls back to the account
+   * already holding the DB (or unrouted CLI home if no `antigravity-main` row exists) when the
+   * snapshot cannot be made, so `agy acp` never opens an empty session.
+   */
+  private async transferAntigravityForOpen(
+    paseo: PaseoApi,
+    state: StoredState,
+    agentId: string,
+    decision: RouteDecision,
+  ): Promise<RouteDecision | undefined> {
+    const previousId = state.sessions[agentId]?.accountId ?? state.bindings[agentId]?.accountId ?? mainAccount(state, "antigravity")?.id;
+    const snap = await Promise.race([snapshot(paseo, agentId).catch(() => undefined), delay(3_000).then(() => undefined)]);
+    const nativeId = this.antigravityNativeId(snap) ?? this.agentNativeIds.get(agentId) ?? null;
+    if (nativeId) {
+      this.agentNativeIds.set(agentId, nativeId);
+      const transfer = await ensureAntigravityConversation(nativeId, this.homeNow(decision.account), this.antigravityHomes(state)).catch((error: unknown) => {
+        log(`could not transfer Antigravity conversation for ${agentId} on open`, error);
+        return { ok: false as const, freshestHome: undefined };
+      });
+      if (transfer.ok) return decision;
+      let fallback: StoredAccount | undefined;
+      if (transfer.freshestHome !== undefined) {
+        for (const account of accountsOf(state, "antigravity")) {
+          if (await sameAntigravityHome(this.homeNow(account), transfer.freshestHome)) {
+            fallback = account;
+            break;
+          }
+        }
+        if (!fallback && transfer.freshestHome === null) {
+          // The freshest DB lives in the CLI home and there is no `antigravity-main` row: leave unrouted.
+          console.warn(`[ZeroSub] leaving ${agentId} on CLI home: could not transfer Antigravity conversation to ${decision.account.label}`);
+          return undefined;
+        }
+      }
+      if (!fallback && previousId && previousId !== decision.account.id) fallback = findAccount(state, previousId);
+      if (fallback && fallback.family === "antigravity") {
+        console.warn(`[ZeroSub] keeping ${agentId} on ${fallback.label}: could not transfer Antigravity conversation to ${decision.account.label}`);
+        return { account: fallback, bind: null, skipped: null };
+      }
+      return decision;
+    }
+    if (previousId && previousId !== decision.account.id) {
+      const mayHaveHistory =
+        !snap ||
+        Boolean(snap.lastUserMessageAt || (snap as { lastSettledTurnId?: string | null }).lastSettledTurnId || snap.activeTurn || snap.lastUsage) ||
+        Boolean(state.sessions[agentId]);
+      if (mayHaveHistory) {
+        const previous = findAccount(state, previousId);
+        if (previous?.family === "antigravity") return { account: previous, bind: null, skipped: null };
+      }
+    }
+    return decision;
+  }
+
   private async switchAntigravityInPlace(
-    paseo: PaseoApi, agentId: string, from: StoredAccount, to: StoredAccount, source: "auto" | "user",
+    paseo: PaseoApi, agentId: string, from: StoredAccount | undefined, to: StoredAccount, source: "auto" | "user", allowLimited = false, pin = true,
   ): Promise<"reopened" | "closed" | false> {
     const initial = await snapshot(paseo, agentId);
     if (!initial || initial.archivedAt || (source === "auto" && initial.status === "closed")) return false;
     const before = await waitForSource(paseo, initial, source);
     if (source === "auto" && before.status === "closed") return false;
-    const nativeIdOf = (snap: AgentSnapshot | undefined): string | null => {
-      if (!snap) return null;
-      const runtimeRaw = snap.runtimeInfo?.sessionId?.trim() || null;
-      const runtimeId = runtimeRaw ? antigravityConversationId(runtimeRaw) : null;
-      const persistence = (snap as { persistence?: { provider?: string | null; sessionId?: string | null } | null }).persistence;
-      const persistedRaw = persistence?.provider === snap.provider ? (persistence.sessionId?.trim() || null) : null;
-      const persistedId = persistedRaw ? antigravityConversationId(persistedRaw) : null;
-      if (runtimeRaw && persistedRaw && (!runtimeId || !persistedId || runtimeId !== persistedId)) return null;
-      // Paseo resumes closed agents from persistence; live agents must report runtimeInfo, while
-      // error agents (e.g. after a failed teardown reload) may only retain persistence.
-      return snap.status === "closed"
-        ? persistedId
-        : snap.status === "error"
-          ? (runtimeId ?? persistedId)
-          : runtimeId;
-    };
+    const nativeIdOf = (snap: AgentSnapshot | undefined): string | null => this.antigravityNativeId(snap);
     const nativeId = nativeIdOf(before);
     if (!nativeId) return false;
-    const priorSession = (await this.store.read()).sessions[agentId];
-    const copied = await copyAntigravityConversation(nativeId, this.homeNow(from), this.homeNow(to)).catch((error: unknown) => {
-      log(`could not snapshot Antigravity conversation for ${agentId}`, error);
-      return false;
-    });
+    this.agentNativeIds.set(agentId, nativeId);
+    const stateBefore = await this.store.read();
+    const priorSession = stateBefore.sessions[agentId];
+    let copied = false;
+    const targetHome = this.homeNow(to);
+    if (!from || before.status === "closed") {
+      const homes = this.antigravityHomes(stateBefore);
+      const freshest = await freshestAntigravityHome(nativeId, homes).catch(() => undefined);
+      if (freshest !== undefined && (await sameAntigravityHome(freshest, targetHome))) {
+        for (const home of homes) await copyAntigravityBrain(nativeId, home, targetHome);
+        copied = true;
+      } else {
+        const sourceHome = freshest !== undefined ? freshest : (from ? this.homeNow(from) : undefined);
+        if (sourceHome !== undefined) {
+          copied = await copyAntigravityConversation(nativeId, sourceHome, targetHome).catch((error: unknown) => {
+            log(`could not snapshot Antigravity conversation for ${agentId}`, error);
+            return false;
+          });
+        }
+      }
+    } else {
+      copied = await copyAntigravityConversation(nativeId, this.homeNow(from), targetHome).catch((error: unknown) => {
+        log(`could not snapshot Antigravity conversation for ${agentId}`, error);
+        return false;
+      });
+    }
     if (!copied) return false;
     const current = await snapshot(paseo, agentId);
     const settledTurn = (snap: AgentSnapshot) => (snap as { lastSettledTurnId?: string | null }).lastSettledTurnId ?? null;
@@ -4753,7 +4883,8 @@ export class Service {
     const closed = current.status === "closed";
     if (source === "auto" && closed) return false;
     let previous: Binding | undefined;
-    const switched: Binding = { accountId: to.id, source, at: new Date().toISOString() };
+    const writesPin = source === "user" || pin;
+    const switched: Binding = { accountId: to.id, source, at: new Date().toISOString(), ...(allowLimited ? { allowLimited: true as const } : {}) };
     await this.store.update((draft) => {
       if (closed) {
         // Reject if Paseo started reopening this closed agent between snapshot() and store.update().
@@ -4763,14 +4894,18 @@ export class Service {
         }
       }
       const target = findAccount(draft, to.id);
-      const owner = closed || (current.status === "error" && !current.runtimeInfo?.sessionId)
-        ? this.nonPortableOwner(draft, agentId, "antigravity")
+      const detached = closed || (current.status === "error" && !current.runtimeInfo?.sessionId);
+      const owner = detached
+        ? (draft.sessions[agentId]?.accountId ?? draft.bindings[agentId]?.accountId)
         : this.runningOn(draft, agentId, "antigravity");
-      if (!target?.signedIn || target.disabled || target.identity !== to.identity || owner !== from.id) {
+      const ownerMismatch = from
+        ? (detached ? (owner !== undefined && owner !== from.id) : owner !== from.id)
+        : false;
+      if (!target?.signedIn || target.disabled || target.identity !== to.identity || ownerMismatch) {
         throw new Error("The Antigravity account changed during the switch. Check Accounts and try again.");
       }
       previous = draft.bindings[agentId];
-      draft.bindings[agentId] = switched;
+      if (writesPin) draft.bindings[agentId] = switched;
       if (closed) delete draft.sessions[agentId];
     });
     if (closed) {
@@ -4782,26 +4917,29 @@ export class Service {
     try {
       result = await this.reopenAgent(paseo, agentId, { settle: source === "auto", sameConversation: true });
       const after = result.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
-      landed = after?.status !== "closed" && after?.status !== "error" && nativeIdOf(after) === nativeId &&
+      landed = this.antigravityNativeId(after, { requireLive: true }) === nativeId &&
         (await this.store.read()).sessions[agentId]?.accountId === to.id;
       if (landed) return "reopened";
     } finally {
       if (!landed) {
         this.deferred.delete(agentId);
         await this.store.update((draft) => {
-          if (!sameBinding(draft.bindings[agentId], switched)) return;
-          draft.bindings[agentId] = previous ?? { accountId: from.id, source: "thread", at: new Date().toISOString() };
+          if (writesPin ? !sameBinding(draft.bindings[agentId], switched) : !sameBinding(draft.bindings[agentId], previous)) return;
+          if (previous) draft.bindings[agentId] = previous;
+          else if (from && defaultAccount(draft, "antigravity")?.id !== from.id) {
+            draft.bindings[agentId] = { accountId: from.id, source: "auto", at: new Date().toISOString() };
+          } else delete draft.bindings[agentId];
         });
       }
     }
     if (result?.outcome === "failed" && result.timedOut) {
       throw new Error("Paseo did not confirm the Antigravity reload. Check the original tab before retrying.");
     }
-    if (result?.outcome === "reopened" || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
+    if (from && (result?.outcome === "reopened" || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id)) {
       const restored = await this.reopenAgent(paseo, agentId, { sameConversation: true });
       const original = restored.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
       if (restored.outcome === "deferred") this.deferred.delete(agentId);
-      if (nativeIdOf(original) !== nativeId || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
+      if (this.antigravityNativeId(original, { requireLive: true }) !== nativeId || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
         throw new Error("Paseo could not restore the original Antigravity session. Check that tab before retrying.");
       }
     }
@@ -4874,6 +5012,7 @@ export class Service {
       paidApi: this.prefs.paidApiFallback,
       autoRedeem: this.prefs.autoRedeem,
       portable: this.adapters[family].portable,
+      transferable: family === "antigravity",
       usageOf: (id) => this.usage.get(id),
       current,
       pendingOf: (id) => this.pendingOn(id, now),
@@ -4898,6 +5037,7 @@ export class Service {
         paidApi: this.prefs.paidApiFallback,
         autoRedeem: this.prefs.autoRedeem,
         portable: this.adapters[family].portable,
+        transferable: family === "antigravity",
         usageOf: (id) => this.usage.get(id),
         pendingOf: (id) => this.pendingOn(id, now),
       });
@@ -4950,10 +5090,17 @@ export class Service {
     return now - Math.max(this.turnAt.get(agent.id) ?? 0, agent.lastMessageAt, agent.updatedAt);
   }
 
-  /** The account can still take agents but is projected past the 5-hour gate. */
-  private paced(account: StoredAccount | undefined, now: number): account is StoredAccount {
-    return !!account && canStandIn(account, now, null, this.usage.get(account.id)) &&
-      paceScore(this.usage.get(account.id), this.pendingOn(account.id, now), now).gated;
+  /** The account can still take agents but is projected past the 5-hour gate (for `model`, or any pool when omitted). */
+  private paced(account: StoredAccount | undefined, now: number, model?: string | null): account is StoredAccount {
+    if (!account) return false;
+    const usage = this.usage.get(account.id);
+    const pending = this.pendingOn(account.id, now);
+    if (model === undefined && account.family === "antigravity") {
+      return ["gemini", "claude"].some(
+        (scope) => canStandIn(account, now, scope, usage) && paceScore(usage, pending, now, scope).gated,
+      );
+    }
+    return canStandIn(account, now, model ?? null, usage) && paceScore(usage, pending, now, model ?? null).gated;
   }
 
   /** Accounts a pacing pass is moving agents off now. */
@@ -4970,7 +5117,7 @@ export class Service {
     void (async () => {
       const state = await this.store.read();
       const from = findAccount(state, accountId);
-      if (!this.paced(from, Date.now()) || !this.adapters[from.family].portable) return;
+      if (!this.paced(from, Date.now()) || !this.canMoveInPlace(from.family)) return;
       await this.moveIdleAgentsOff(paseo, accountId, from.family, "", "pacing");
     })()
       .catch((error: unknown) => log("moving idle agents off a busy account failed", error))
@@ -5013,7 +5160,7 @@ export class Service {
     // pinned to, which holds its history, so it reopens there.
     // A same-conversation reload already pinned this thread to the other account. This guard would
     // pin it back to the session it is leaving, so that one reload skips it.
-    if (!options.sameConversation && family && !this.adapters[family].portable && info.hasHistory && (state.sessions[agentId] || !state.bindings[agentId])) {
+    if (!options.sameConversation && family && !this.canMoveInPlace(family) && info.hasHistory && (state.sessions[agentId] || !state.bindings[agentId])) {
       // The thread gained history while waiting, so it can no longer change accounts: keep it put.
       const current = this.runningOn(state, agentId, family);
       if (current && findAccount(state, current)) {
@@ -5036,6 +5183,26 @@ export class Service {
     // doesn't count once Paseo can list it.
     const working = unattended && (await this.workingInBackground(paseo, latest)) !== null;
     if (busy(latest) || working || (background && this.recentlyActive(latest, now))) return this.defer(agentId, row, unattended);
+    // Pre-snapshot Antigravity conversations outside Paseo's 30s `agent.open.before` hook timeout.
+    if (family === "antigravity" && !options.sameConversation) {
+      const freshState = await this.store.read();
+      const current = this.runningOn(freshState, agentId, "antigravity");
+      const targetId = this.targetFor(freshState, agentId, "antigravity", current);
+      const targetAccount = targetId ? findAccount(freshState, targetId) : undefined;
+      if (targetAccount && targetId !== current) {
+        const snap = await snapshot(paseo, agentId).catch(() => undefined);
+        const nativeId = this.antigravityNativeId(snap) ?? this.agentNativeIds.get(agentId) ?? null;
+        if (nativeId) {
+          this.agentNativeIds.set(agentId, nativeId);
+          const transfer = await ensureAntigravityConversation(nativeId, this.homeNow(targetAccount), this.antigravityHomes(freshState)).catch(() => ({ ok: false as const, freshestHome: null }));
+          if (!transfer.ok) {
+            return { outcome: "failed", error: `Could not snapshot Antigravity conversation to ${targetAccount.label}.`, timedOut: false };
+          }
+        } else if (latest.hasHistory) {
+          return { outcome: "failed", error: "Could not read Antigravity conversation ID before reload.", timedOut: false };
+        }
+      }
+    }
     const reload: Reload = { opens: 0 };
     this.reloads.set(agentId, reload);
     if (family === "codex") this.codexReloads.add(agentId);
@@ -5331,7 +5498,7 @@ export class Service {
     if (current === undefined) return true;
     state = this.agentState(state, agent.id);
     const reason = this.driftReason(state, agent.id, current, target, now);
-    const stranded = !this.adapters[family].portable && agent.hasHistory;
+    const stranded = !this.canMoveInPlace(family) && agent.hasHistory;
     // A throttled paid stand-in (Bedrock) is no reason to move: the target can only be an account
     // that is out too, so the agent would just be reopened where it can't work.
     const from = findAccount(state, current);
@@ -5642,7 +5809,7 @@ export class Service {
             : undefined,
         pendingAccountId: pending,
         waiting: !pending ? null : this.movesWhen(state, agent, family, pending, accountId, canReopen, now),
-        movable: this.adapters[family].portable || !agent.hasHistory,
+        movable: this.canMoveInPlace(family) || !agent.hasHistory,
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Rows in its timeline stay as written: this says whether the wait still stands, one whose
         // agent was written to since included, before an upkeep finds that out.
@@ -5977,9 +6144,9 @@ export class Service {
     if (!account) throw new Error("That account no longer exists.");
     if (!account.signedIn) throw new Error(`${account.label} is signed out. Sign it in first.`);
     if (account.disabled) throw new Error(`${account.label} is disabled. Enable it before making it the default.`);
-    const portable = this.adapters[account.family].portable;
-    if (!portable) await this.pinThreads(paseo, account.family);
-    // Conversations that can't move (Codex threads) are pinned, so this only moves portable ones.
+    const movable = this.canMoveInPlace(account.family);
+    if (!movable) await this.pinThreads(paseo, account.family);
+    // Conversations that can't move (Codex threads) are pinned, so this only moves portable/transferable ones.
     let agentIds: string[] | undefined;
     let previous: string | null = null;
     this.pinning += 1;
@@ -5987,12 +6154,20 @@ export class Service {
       await this.store.update((draft) => {
         previous = draft.defaults[account.family] ?? null;
         draft.defaults[account.family] = account.id;
+        // Release legacy `"thread"` auto-pins on Antigravity so existing agents follow the new default.
+        if (account.family === "antigravity" && this.prefs.moveAgentsOnDefaultChange) {
+          for (const [id, binding] of Object.entries(draft.bindings)) {
+            if (binding.source === "thread" && findAccount(draft, binding.accountId)?.family === "antigravity") {
+              delete draft.bindings[id];
+            }
+          }
+        }
         // Explicitly choosing an Antigravity default can pair entries added before identity was available.
         const target = account.family === "antigravity" ? findAccount(draft, account.id) : undefined;
         const peer = target && subscriptionLoginPeer(draft, target);
-        if (target?.signedIn && !target.disabled && peer?.signedIn) preferSubscriptionLogin(draft, target, peer, portable);
+        if (target?.signedIn && !target.disabled && peer?.signedIn) preferSubscriptionLogin(draft, target, peer, this.adapters[account.family].portable);
       });
-      if (portable && !this.prefs.moveAgentsOnDefaultChange) {
+      if (movable && !this.prefs.moveAgentsOnDefaultChange) {
         // The new default is for what comes next: open agents stay on the account they run on. If they
         // can't be kept, the old default comes back, or alignment would move them all to the new one.
         const { kept, moving } = await this.keepOpenAgents(paseo, account.family, account.id, previous).catch(async (error: unknown) => {
@@ -6056,7 +6231,7 @@ export class Service {
     });
     console.log(`[ZeroSub] ${account.label} is ${enabled ? "enabled" : "disabled"}`);
     let stayed = 0;
-    if (!enabled && !this.adapters[account.family].portable) {
+    if (!enabled && !this.canMoveInPlace(account.family)) {
       // Threads with history can't move, so they stay whatever reconciling does.
       const families = await this.families.resolve(paseo);
       const latest = await this.store.read();
@@ -6219,7 +6394,7 @@ export class Service {
     if (accountId && target.disabled) throw new Error(`${target.label} is disabled. Enable it in Accounts first.`);
     // A thread that can't move in place is handed off to a new agent instead, which a pin past the
     // limit couldn't follow: refused rather than ignored.
-    if (allowLimited && !adapter.portable) throw new Error(`${FAMILY_LABEL[family]} agents can't be kept on an account past its limit.`);
+    if (allowLimited && !this.canMoveInPlace(family)) throw new Error(`${FAMILY_LABEL[family]} agents can't be kept on an account past its limit.`);
     if (accountId && this.prefs.autoSwitch) {
       const now = Date.now();
       if (!allowLimited && isLimited(target, now)) throw new Error(limitedPick(target.label));
@@ -6240,18 +6415,36 @@ export class Service {
     // ZeroSub's once an account has room (see `resumeWaiting`).
     await this.forgetWait(agentId);
 
-    if (!adapter.portable) {
+    if (!adapter.portable && !(family === "antigravity" && !accountId)) {
       if (info.status === "running" || info.status === "initializing") {
         throw new Error("This agent is working right now. Wait for its turn to finish, then switch.");
       }
       if (info.hasHistory) {
-        const current = this.nonPortableOwner(state, agentId, family);
-        if (current === target.id) return emptySummary();
+        const current = family === "antigravity"
+          ? (isLive(info.status)
+              ? this.runningOn(state, agentId, family)
+              : (state.sessions[agentId]?.accountId ?? state.bindings[agentId]?.accountId ?? this.targetFor(state, agentId, family, undefined)))
+          : this.nonPortableOwner(state, agentId, family);
+        if (current === target.id) {
+          if (family === "antigravity") {
+            await this.store.update((draft) => {
+              draft.bindings[agentId] = {
+                accountId: target.id,
+                source: "user",
+                at: new Date().toISOString(),
+                ...(allowLimited ? { allowLimited: true as const } : {}),
+              };
+            });
+          }
+          return emptySummary();
+        }
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
         const from = findAccount(state, current)?.label ?? null;
         const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
           const original = findAccount(state, current);
-          const switched = family === "antigravity" && original ? await this.switchAntigravityInPlace(on, agentId, original, target, "user") : false;
+          const switched = family === "antigravity" && (original || info.status === "closed")
+            ? await this.switchAntigravityInPlace(on, agentId, original, target, "user", allowLimited)
+            : false;
           if (switched) {
             await this.appendRow(on, agentId, {
               family, from, to: target.label, reason: "manual", resetsAt: null,
@@ -6311,7 +6504,7 @@ export class Service {
       if (accountId) {
         draft.bindings[agentId] = {
           accountId,
-          source: adapter.portable ? "user" : "thread",
+          source: this.canMoveInPlace(family) ? "user" : "thread",
           at: new Date().toISOString(),
           ...(allowLimited ? { allowLimited: true as const } : {}),
         };
@@ -6433,7 +6626,7 @@ export class Service {
     const on = await this.reach(paseo, options.permissions)(agentId);
     if (!on) return reply("refused", "not_allowed", "The caller isn't allowed to change this agent.");
     const family = (await this.families.resolve(paseo))[info.provider];
-    if (!family || !this.adapters[family].portable) return reply("refused", "unsupported_provider", "This agent's conversation can't change accounts in place.");
+    if (!family || !this.canMoveInPlace(family)) return reply("refused", "unsupported_provider", "This agent's conversation can't change accounts in place.");
     const state = await this.store.read();
     const current = this.runningOn(state, agentId, family);
     liveOn = current ?? null;
@@ -6595,15 +6788,16 @@ export class Service {
    */
   private async heldOn(paseo: PaseoApi, state: StoredState, account: StoredAccount, listed?: readonly AgentInfo[]): Promise<AgentInfo[]> {
     if (this.adapters[account.family].portable) return [];
+    if (account.family === "antigravity" && this.antigravityMigrationTarget(state, account.id)) return [];
     const families = await this.families.resolve(paseo);
     const agents = listed ?? (await listAgents(paseo, false)).agents;
-    return agents.filter(
-      (agent) =>
-        !agent.archived &&
-        families[agent.provider] === account.family &&
-        agent.hasHistory &&
-        (state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId) === account.id,
-    );
+    return agents.filter((agent) => {
+      if (agent.archived || families[agent.provider] !== account.family || !agent.hasHistory) return false;
+      const owner = state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId;
+      // When removing the last signed-in Antigravity account, closed default-following agents have no
+      // binding or live session on record, yet their conversation DBs live in this account's home.
+      return owner ? owner === account.id : account.family === "antigravity";
+    });
   }
 
   /** The conversations that keep an account from being removed (see `heldOn`), for the Remove dialog to offer archiving them. */
@@ -6712,7 +6906,23 @@ export class Service {
       throw new Error("Your CLI login can't be removed here. Sign out with `claude auth logout`, `codex logout`, `grok logout`, `cursor-agent logout`, `muse logout`, Antigravity's /logout, or Pi's /logout instead.");
     }
     let archived: string[] = [];
-    if (!this.adapters[account.family].portable) {
+    if (account.family === "antigravity" && account.home) {
+      const dest = this.antigravityMigrationTarget(state, accountId);
+      if (dest) {
+        const migrated = await migrateAllAntigravityConversations(account.home, this.homeNow(dest));
+        if (migrated.failed.length > 0) {
+          throw new Error(`Could not move ${migrated.failed.length} Antigravity conversation(s) off ${account.label}. Wait for any active turn to finish and try again.`);
+        }
+      } else {
+        const leftAlone = new Map<string, string>();
+        if (archive.length > 0) {
+          archived = await this.archiveHeld(paseo, account, new Set(archive), leftAlone);
+          state = await this.store.read();
+        }
+        const held = await this.heldOn(paseo, state, account);
+        if (held.length > 0) throw new Error(heldRefusal(account, held, archived.length, leftAlone));
+      }
+    } else if (!this.adapters[account.family].portable) {
       // These conversations can't move to another account, so removing theirs would strand them.
       const leftAlone = new Map<string, string>();
       if (archive.length > 0) {
