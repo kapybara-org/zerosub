@@ -8,6 +8,7 @@ import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
 import { antigravityBinary } from "./binaries";
+import { FIVE_HOUR_MINUTES, WEEK_MINUTES } from "./codex";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
@@ -172,11 +173,12 @@ export function parseAntigravityUsage(output: string): UsageWindow[] {
     const left = Number(remaining!.slice(0, -1));
     if (left > 100) continue;
     const span = period === "Weekly Limit Remaining" ? "Weekly" : "5-hour";
+    const minutes = period === "Weekly Limit Remaining" ? WEEK_MINUTES : FIVE_HOUR_MINUTES;
     const key = group.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     if (!key) continue;
     const id = `agy-${key}-${span.toLowerCase()}`;
     const resets = Date.parse(reset ?? "");
-    windows.set(id, { id, label: `${span} · ${group}`, usedPercent: 100 - left, resetsAt: Number.isFinite(resets) ? new Date(resets).toISOString() : null });
+    windows.set(id, { id, label: `${span} · ${group}`, usedPercent: 100 - left, resetsAt: Number.isFinite(resets) ? new Date(resets).toISOString() : null, minutes });
   }
   return [...windows.values()];
 }

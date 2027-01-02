@@ -1,4 +1,4 @@
-import { accountPeak, capsAccount, windowScope } from "../shared/format";
+import { capsAccount, peakUsage, windowScope } from "../shared/format";
 import { isAzureAccount, isBedrockAccount, onAnthropicApi, onCodexApiKey, OPENAI_API_IDENTITY, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
 import { FIVE_HOUR_MINUTES, WEEK_MINUTES } from "./codex";
 import {
@@ -57,34 +57,132 @@ function tokens(text: string): string[] {
 }
 
 /**
- * Whether a model limit's scope ("fable") covers a model id ("claude-fable-5-2"): every word of the
- * scope is a word of the model. An unknown or default model is covered by nothing, so it's never
- * kept off an account for a limit of one model.
+ * Splits a limit scope into alternative token branches: `"fable"` → `[["fable"]]`,
+ * `"gemini models"` → `[["gemini"]]`, `"claude and gpt models"` → `[["claude"], ["gpt"]]`.
+ * Only whitespace-separated trailing `model`/`models` is stripped so hyphenated model IDs like
+ * `"synthetic-model"` stay intact.
+ */
+function scopeBranches(scope: string): string[][] {
+  return scope
+    .trim()
+    .toLowerCase()
+    .replace(/\s+models?$/, "")
+    .split(/\s*,\s*(?:and|or)\s+|\s+(?:and|or)\s+|\s*[,&]\s*/)
+    .map((part) => tokens(part.replace(/\s+models?$/, "")))
+    .filter((branch) => branch.length > 0);
+}
+
+/**
+ * Whether a model or quota-pool limit's scope ("fable", "gemini", "claude and gpt") covers a model
+ * id ("claude-fable-5-2", "gemini-4-neon", "claude-opus-5-5-high"): every word of at least one
+ * branch of the scope is a word of the model. An unknown or default model is covered by nothing, so
+ * it's never kept off an account for a limit of one model.
  */
 export function scopeCoversModel(scope: string, model: string | null | undefined): boolean {
   if (!model || model.toLowerCase() === "default") return false;
-  const wanted = tokens(scope);
-  if (wanted.length === 0) return false;
+  const branches = scopeBranches(scope);
+  if (branches.length === 0) return false;
   const have = new Set(tokens(model));
-  return wanted.every((token) => have.has(token));
+  return branches.some((wanted) => wanted.every((token) => have.has(token)));
 }
 
-/** Omit model to check all windows, or pass null to check account-wide windows only. */
+/**
+ * Maps an Antigravity model ID (e.g. "gemini-4-neon", "claude-opus-5-5-high") to the quota-pool
+ * scope shared by its `/usage` windows ("gemini", "claude and gpt"). Checks the account's live
+ * usage windows first so any new pool Antigravity adds works automatically, then falls back to the
+ * known Gemini and Claude/GPT pools, returning null for unrecognized/synthetic models.
+ */
+export function antigravityQuotaScope(model: string, usage?: Usage | null): string | null {
+  for (const window of usage?.windows ?? []) {
+    if (!window.id.startsWith("agy-")) continue;
+    const scope = windowScope(window);
+    if (scopeCoversModel(scope, model)) return scope;
+  }
+  for (const scope of ["gemini", "claude and gpt"]) {
+    if (scopeCoversModel(scope, model)) return scope;
+  }
+  return null;
+}
+
+/**
+ * The usage windows that govern routing and pacing for an account: account-wide windows when the
+ * provider has them (Claude, Codex, Muse), else for Antigravity the quota pool covering `model`
+ * (defaulting to its Gemini pool when no model is specified). Narrower per-model windows of other
+ * providers (Claude's "Weekly · Opus") are excluded so they never skew account-wide headroom.
+ */
+export function routingWindows(windows: readonly UsageWindow[], model?: string | null): UsageWindow[] {
+  const wide = windows.filter(capsAccount);
+  if (wide.length > 0) return wide;
+  const agy = windows.filter((window) => window.id.startsWith("agy-"));
+  if (agy.length === 0) return [];
+  if (model && model.toLowerCase() !== "default") {
+    const matched = agy.filter((window) => scopeCoversModel(windowScope(window), model));
+    if (matched.length > 0) return matched;
+    // If the model explicitly belongs to a known pool whose windows are absent/disabled,
+    // leave its headroom unknown rather than scoring it with another pool's usage.
+    if (antigravityQuotaScope(model, null) !== null) return [];
+  }
+  const gemini = agy.filter((window) => window.id.startsWith("agy-gemini-"));
+  return gemini.length > 0 ? gemini : agy;
+}
+
+/**
+ * The model/scope evaluated for limit and ceiling checks: explicit model when given, else
+ * Antigravity's default Gemini pool when `model` is omitted/`null`/`"default"`.
+ */
+function effectiveModelFor(account: Pick<StoredAccount, "family">, model?: string | null): string | null {
+  if (model && model.toLowerCase() !== "default") return model;
+  return account.family === "antigravity" ? "gemini" : null;
+}
+
+function windowAtCeiling(account: StoredAccount, window: UsageWindow, now: number): boolean {
+  const ceiling = account.quotaCeilings?.[window.id];
+  return typeof ceiling === "number" && window.usedPercent >= ceiling && (!window.resetsAt || Date.parse(window.resetsAt) > now);
+}
+
+/** Omit model to check all windows, or pass null to check account-wide windows (and Antigravity's default Gemini pool). */
 export function quotaCeilingHit(account: StoredAccount, usage: Usage | null | undefined, now: number, model?: string | null): UsageWindow | undefined {
-  if (!account.quotaCeilings) return undefined;
-  return usage?.windows.find((window) => {
-    const ceiling = account.quotaCeilings?.[window.id];
-    return (model === undefined || capsAccount(window) || scopeCoversModel(windowScope(window), model)) &&
-      typeof ceiling === "number" && window.usedPercent >= ceiling &&
-      (!window.resetsAt || Date.parse(window.resetsAt) > now);
-  });
+  if (!account.quotaCeilings || !usage) return undefined;
+  if (model === undefined) return usage.windows.find((window) => windowAtCeiling(account, window, now));
+  const target = effectiveModelFor(account, model);
+  return usage.windows.find(
+    (window) => (capsAccount(window) || (target !== null && scopeCoversModel(windowScope(window), target))) && windowAtCeiling(account, window, now),
+  );
 }
 
-/** The account is at a limit of its own, or at the limit of a model window that covers `model`. */
+/**
+ * Whether a quota ceiling stops the whole account: an account-wide window for Claude/Codex/Muse, or
+ * every present quota pool for Antigravity. Used for account-level status/badges and `clearLimit`.
+ */
+export function accountQuotaCeilingHit(account: StoredAccount, usage: Usage | null | undefined, now: number): UsageWindow | undefined {
+  if (!account.quotaCeilings || !usage) return undefined;
+  if (account.family !== "antigravity") {
+    return usage.windows.find((window) => capsAccount(window) && windowAtCeiling(account, window, now));
+  }
+  const byScope = new Map<string, UsageWindow[]>();
+  for (const window of usage.windows) {
+    if (!window.id.startsWith("agy-")) continue;
+    const scope = windowScope(window);
+    const group = byScope.get(scope) ?? [];
+    group.push(window);
+    byScope.set(scope, group);
+  }
+  if (byScope.size === 0) return undefined;
+  const hits: UsageWindow[] = [];
+  for (const group of byScope.values()) {
+    const hit = group.find((window) => windowAtCeiling(account, window, now));
+    if (!hit) return undefined;
+    hits.push(hit);
+  }
+  return hits.sort((a, b) => (Date.parse(b.resetsAt ?? "") || 0) - (Date.parse(a.resetsAt ?? "") || 0))[0];
+}
+
+/** The account is at a limit of its own, or at the limit of a model/pool window that covers `model`. */
 export function isLimitedFor(account: StoredAccount, now: number, model?: string | null, usage?: Usage | null): boolean {
   if (isLimited(account, now) || quotaCeilingHit(account, usage, now, model ?? null)) return true;
+  const target = effectiveModelFor(account, model);
   return Object.entries(account.modelLimits ?? {}).some(
-    ([scope, limit]) => Date.parse(limit.until) > now && scopeCoversModel(scope, model),
+    ([scope, limit]) => Date.parse(limit.until) > now && scopeCoversModel(scope, target),
   );
 }
 
@@ -162,28 +260,34 @@ export function keyOnAnthropicApi(account: StoredAccount): boolean {
 /**
  * Lower is better. Unknown usage ranks in the middle so a known-quiet account wins over a mystery.
  * A full window of one model only, such as "Weekly · Opus", leaves the account its room for the rest.
+ * For Antigravity, scores the quota pool covering `model` (defaulting to its Gemini pool).
  * A window whose reset has passed since the reading starts again empty, so an account that just
  * reset ranks by what it has left, not by the full window its last reading showed.
  */
-export function headroomScore(usage: Usage | null | undefined, now = Date.now()): number {
-  const windows = usage?.windows.map((window) =>
-    window.resetsAt && Date.parse(window.resetsAt) <= now ? { ...window, usedPercent: 0 } : window);
-  const peak = windows ? accountPeak(windows) : null;
+export function headroomScore(usage: Usage | null | undefined, now = Date.now(), model?: string | null): number {
+  const windows = usage
+    ? routingWindows(usage.windows, model).map((window) =>
+        window.resetsAt && Date.parse(window.resetsAt) <= now ? { ...window, usedPercent: 0 } : window)
+    : null;
+  const peak = windows ? peakUsage(windows) : null;
   return peak ? peak.usedPercent : 50;
 }
 
-/** The 5-hour window: Codex says how long its windows are, Claude's is known by id. */
-export function fiveHourWindow(usage: Usage): UsageWindow | undefined {
-  return usage.windows.find((window) => window.minutes === FIVE_HOUR_MINUTES) ??
-    usage.windows.find((window) => window.minutes == null && (window.id === "five_hour" || window.id === "primary"));
+/** The 5-hour window: Codex and Antigravity say how long their windows are, Claude's is known by id. */
+export function fiveHourWindow(usage: Usage, model?: string | null): UsageWindow | undefined {
+  const windows = usage.windows.some((window) => window.id.startsWith("agy-"))
+    ? routingWindows(usage.windows, model)
+    : usage.windows;
+  return windows.find((window) => window.minutes === FIVE_HOUR_MINUTES) ??
+    windows.find((window) => window.minutes == null && (window.id === "five_hour" || window.id === "primary" || (window.id.startsWith("agy-") && window.id.endsWith("-5-hour"))));
 }
 
 /**
  * Whether the account has used `FIVE_HOUR_GATE_PERCENT` of its 5-hour window, and that window hasn't
  * reset yet. Unknown counts as under the gate.
  */
-export function fiveHourGated(usage: Usage | null | undefined, now: number): boolean {
-  const short = usage ? fiveHourWindow(usage) : undefined;
+export function fiveHourGated(usage: Usage | null | undefined, now: number, model?: string | null): boolean {
+  const short = usage ? fiveHourWindow(usage, model) : undefined;
   if (!short || !Number.isFinite(short.usedPercent)) return false;
   if (short.resetsAt && Date.parse(short.resetsAt) <= now) return false;
   return short.usedPercent >= FIVE_HOUR_GATE_PERCENT;
@@ -205,17 +309,20 @@ export interface PaceScore {
   weekHeld: boolean;
 }
 
-export function weeklyWindow(usage: Usage): UsageWindow | undefined {
-  return usage.windows.find((window) => window.minutes === WEEK_MINUTES) ??
-    usage.windows.find((window) => window.minutes == null && (window.id === "seven_day" || window.id === "secondary"));
+export function weeklyWindow(usage: Usage, model?: string | null): UsageWindow | undefined {
+  const windows = usage.windows.some((window) => window.id.startsWith("agy-"))
+    ? routingWindows(usage.windows, model)
+    : usage.windows;
+  return windows.find((window) => window.minutes === WEEK_MINUTES) ??
+    windows.find((window) => window.minutes == null && (window.id === "seven_day" || window.id === "secondary" || (window.id.startsWith("agy-") && window.id.endsWith("-weekly"))));
 }
 
 /** Lower is better. Combines the 5-hour projection and the weekly pace; see the README. */
-export function paceScore(usage: Usage | null | undefined, pending: number, now: number): PaceScore {
+export function paceScore(usage: Usage | null | undefined, pending: number, now: number, model?: string | null): PaceScore {
   const fiveCharge = PENDING_FIVE_HOUR_PERCENT * pending;
   const weekCharge = PENDING_WEEKLY_PERCENT * pending;
-  const short = usage ? fiveHourWindow(usage) : undefined;
-  const long = usage ? weeklyWindow(usage) : undefined;
+  const short = usage ? fiveHourWindow(usage, model) : undefined;
+  const long = usage ? weeklyWindow(usage, model) : undefined;
   if (!usage || usage.windows.length === 0 || (!short && !long)) {
     const fiveHour = UNKNOWN_SCORE + fiveCharge;
     return { fiveHour, weekly: 0, score: fiveHour, gated: fiveHour >= FIVE_HOUR_GATE_PERCENT, weekHeld: false };
@@ -247,7 +354,7 @@ export function paceScore(usage: Usage | null | undefined, pending: number, now:
     fiveHour,
     weekly,
     score: Math.max(fiveHour, weekly),
-    gated: fiveHourGated(usage, now) || fiveHour >= FIVE_HOUR_GATE_PERCENT,
+    gated: fiveHourGated(usage, now, model) || fiveHour >= FIVE_HOUR_GATE_PERCENT,
     weekHeld: !!long && Number.isFinite(long.usedPercent) && !expired(long) && long.usedPercent >= WEEK_NEARLY_USED_PERCENT,
   };
 }
@@ -262,8 +369,8 @@ export function paceScore(usage: Usage | null | undefined, pending: number, now:
  * counts, Claude Code's cached copy too, which is often all an idle account has; `null` when there
  * is none, or its reset has passed.
  */
-export function weeklyRoomScore(usage: Usage | null | undefined, pending: number, now: number, minLeft = WEEKLY_ROOM_MIN_LEFT_PERCENT): number | null {
-  const week = usage ? weeklyWindow(usage) : undefined;
+export function weeklyRoomScore(usage: Usage | null | undefined, pending: number, now: number, minLeft = WEEKLY_ROOM_MIN_LEFT_PERCENT, model?: string | null): number | null {
+  const week = usage ? weeklyWindow(usage, model) : undefined;
   if (!week || !Number.isFinite(week.usedPercent) || !week.resetsAt) return null;
   const reset = Date.parse(week.resetsAt);
   if (!Number.isFinite(reset) || reset <= now) return null;
@@ -273,10 +380,10 @@ export function weeklyRoomScore(usage: Usage | null | undefined, pending: number
 }
 
 /** `paceScore` broken into the parts an account card draws. */
-export function paceView(usage: Usage | null | undefined, pending: number, now: number): PaceView {
-  const pace = paceScore(usage, pending, now);
-  const short = usage ? fiveHourWindow(usage) : undefined;
-  const long = usage ? weeklyWindow(usage) : undefined;
+export function paceView(usage: Usage | null | undefined, pending: number, now: number, model?: string | null): PaceView {
+  const pace = paceScore(usage, pending, now, model);
+  const short = usage ? fiveHourWindow(usage, model) : undefined;
+  const long = usage ? weeklyWindow(usage, model) : undefined;
   const expired = (window: UsageWindow) => !!window.resetsAt && Date.parse(window.resetsAt) <= now;
   const used = (window: UsageWindow | undefined) =>
     window && Number.isFinite(window.usedPercent) ? (expired(window) ? 0 : window.usedPercent) : null;
@@ -339,21 +446,21 @@ export function mostAvailable(
   const candidates =
     subscriptions.length > 0 || !paidFallback ? subscriptions : open.filter((account) => isPaidStandIn(account, paidFallback) && isUsable(account, now, model, usageOf(account.id)));
   const pendingOf = (account: StoredAccount) => pacing?.pendingOf(account.id) ?? 0;
-  const rooms = weeklyRoom ? candidates.map((account) => weeklyRoomScore(usageOf(account.id), pendingOf(account), now)) : [];
+  const rooms = weeklyRoom ? candidates.map((account) => weeklyRoomScore(usageOf(account.id), pendingOf(account), now, undefined, model)) : [];
   const byRoom = rooms.length > 0 && rooms.every((room) => room !== null);
   const rank = (account: StoredAccount) => {
     const usage = usageOf(account.id);
-    const score = headroomScore(usage, now);
-    const pace = pacing ? paceScore(usage, pendingOf(account), now) : undefined;
+    const score = headroomScore(usage, now, model);
+    const pace = pacing ? paceScore(usage, pendingOf(account), now, model) : undefined;
     // Held back (a full window, past the 5-hour gate, or the week nearly used): it never ranks by its
     // week, so one about to run out doesn't win on it; these go by the room left, as without it.
-    const held = score >= 100 || (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now));
+    const held = score >= 100 || (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now, model));
     return [
       score >= 100 ? 1 : 0,
       account.priority ?? UNRANKED,
       // Only accounts without a full window rank by the gate: full ones go by the room left, gate or not.
-      score >= 100 ? 0 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now)) ? 1 : 0,
-      byRoom && !held ? -(weeklyRoomScore(usage, pendingOf(account), now) ?? 0) : 0,
+      score >= 100 ? 0 : (pace ? pace.gated || pace.weekHeld : fiveHourGated(usage, now, model)) ? 1 : 0,
+      byRoom && !held ? -(weeklyRoomScore(usage, pendingOf(account), now, undefined, model) ?? 0) : 0,
       pace ? pace.score : score,
       account.id === preferred ? 0 : 1,
       account.kind === "main" ? 0 : 1,

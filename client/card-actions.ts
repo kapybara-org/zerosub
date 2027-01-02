@@ -6,12 +6,13 @@ export type CardActionKey = "clear" | "next" | "default" | "priority" | "toggle"
 /** Which buttons an account's card shows, in order. The card gives each its icon, label and handler. */
 export function cardActions(
   account: Pick<AccountView, "family" | "kind" | "auth" | "plan" | "status" | "disabled" | "isDefault" | "nextAgentUntil" | "apiEditable" | "proxyEditable" | "azure" | "bedrock"> &
-    Partial<Pick<AccountView, "sessionsShared" | "ceilingHit">>,
+    Partial<Pick<AccountView, "sessionsShared" | "ceilingHit" | "modelLimits">>,
 ): CardActionKey[] {
   const disabled = isDisabled(account);
   const signedOut = account.status === "signed_out";
+  const hasModelLimits = !!account.modelLimits && Object.keys(account.modelLimits).length > 0;
   const keys: CardActionKey[] = [];
-  if (account.status === "limited" && !account.ceilingHit) keys.push("clear");
+  if (!account.ceilingHit && (account.status === "limited" || (!signedOut && !disabled && hasModelLimits))) keys.push("clear");
   // A pick waiting here can always be canceled, whatever has become of the account since.
   if (account.nextAgentUntil || (!signedOut && !disabled)) keys.push("next");
   if (!account.isDefault && !signedOut && !disabled) keys.push("default");

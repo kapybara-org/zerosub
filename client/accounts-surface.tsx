@@ -6,7 +6,7 @@ import { type ViewProps, type ViewStyle, Modal as Overlay, Platform, Pressable, 
 import { useCardDrag, type CardScroll } from "./card-drag";
 import { inOrder } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
-import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, isDisabled, paidStandIn, staleNotice, usageSummary } from "../shared/format";
+import { accountSubtitle, describeReopen, formatAge, formatCredits, formatExtraUsage, formatPlan, formatScopeName, isDisabled, paidStandIn, staleNotice, usageSummary } from "../shared/format";
 import { FAMILY_LABEL, HAND_OFF, shownFamilies, type AccountView, type Family, type StateView } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import {
@@ -847,6 +847,14 @@ function AccountCard({
         ) : null}
         {account.kind === "main" ? <Badge theme={theme} label="CLI login" /> : null}
         {account.status === "limited" ? <Badge theme={theme} label="Limit reached" tone="danger" /> : null}
+        {!signedOut && !disabled && account.status !== "limited" && account.modelLimits
+          ? Object.keys(account.modelLimits)
+              .map((scope) => ({ scope, label: formatScopeName(scope) }))
+              .filter(({ label }) => label.length > 0)
+              .map(({ scope, label }) => (
+                <Badge key={scope} theme={theme} label={`${label} limit`} tone="danger" />
+              ))
+          : null}
         {account.status === "signed_out" ? <Badge theme={theme} label="Signed out" tone="warning" /> : null}
         {account.pace?.gated ? <Badge theme={theme} label="Held back" tone="warning" /> : null}
         {fastUntil ? <Badge theme={theme} label={`Fast until ${fastUntil}`} tone="accent" /> : null}
@@ -903,7 +911,7 @@ function AccountCard({
               theme={theme}
               limit={limit}
               ceiling={account.quotaCeilings?.[limit.id] ?? 100}
-              onCeiling={account.family === "antigravity" ? undefined : async (percent) => {
+              onCeiling={async (percent) => {
                 try {
                   await store.rpc(setQuotaCeiling, { accountId: account.id, windowId: limit.id, percent });
                   await store.refresh();

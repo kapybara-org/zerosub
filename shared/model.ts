@@ -437,6 +437,8 @@ export const AccountViewSchema = z.object({
   /** Set while the next new agent of this family will start on this account (one-time pick). */
   nextAgentUntil: z.string().nullable().optional(),
   limitedUntil: z.string().nullable(),
+  /** Active per-model or quota-pool limits (scope → ISO reset time). Absent when none are active or from older servers. */
+  modelLimits: z.record(z.string(), z.string()).optional(),
   usage: UsageSchema.nullable(),
   agentCount: z.number(),
   home: z.string().nullable(),

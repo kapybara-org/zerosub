@@ -110,7 +110,7 @@ import { maskProxy, normalizeProxy } from "./proxy";
 import { Reopener, hostCanReload } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, pastReset, saveReadings, showLimit } from "./usage";
-import { canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
+import { accountQuotaCeilingHit, antigravityQuotaScope, canStandIn, chooseAccount, chooseCodexAccount, CodexModelUnavailable, fiveHourWindow, headroomScore, isLastResort, isLimited, isPaidStandIn, isLimitedFor, isUsable, keepsPastLimit, mostAvailable, paceScore, paceView, PENDING_MS, quotaCeilingHit, scopeCoversModel, weeklyRoomScore, weeklyWindow, withBankedReset, type Pacing, type RouteDecision, type RouteInput } from "./routing";
 import {
   ALL_SOURCES,
   MAIN_ACCOUNT_ID,
@@ -1843,11 +1843,11 @@ export class Service {
   }
 
   /** One log line per balanced placement: every candidate's pace scores (and a Claude account's weekly room) and recent 5-hour readings. */
-  private logPlacement(state: StoredState, family: Family, agentId: string, chosen: StoredAccount, now: number, why: string): void {
-    const parts = accountsOf(state, family).filter((account) => canStandIn(account, now, null, this.usage.get(account.id))).map((account) => {
-      const pace = paceScore(this.usage.get(account.id), this.pendingOn(account.id, now), now);
+  private logPlacement(state: StoredState, family: Family, agentId: string, chosen: StoredAccount, now: number, why: string, model?: string | null): void {
+    const parts = accountsOf(state, family).filter((account) => canStandIn(account, now, model ?? null, this.usage.get(account.id))).map((account) => {
+      const pace = paceScore(this.usage.get(account.id), this.pendingOn(account.id, now), now, model);
       const seen = (this.usageHistory.get(account.id) ?? []).slice(-4).map((entry) => entry.fiveHour ?? "?").join("/") || "none";
-      const room = family === "claude" ? weeklyRoomScore(this.usage.get(account.id), this.pendingOn(account.id, now), now) : null;
+      const room = family === "claude" ? weeklyRoomScore(this.usage.get(account.id), this.pendingOn(account.id, now), now, undefined, model) : null;
       return `${account.label} 5h ${pace.fiveHour.toFixed(1)} wk ${pace.weekly.toFixed(1)} score ${pace.score.toFixed(1)} gated ${pace.gated ? "yes" : "no"} pending ${this.pendingOn(account.id, now)} seen 5h ${seen}${family === "claude" ? ` week room ${room === null ? "?" : room.toFixed(2)}` : ""}`;
     });
     console.log(`[ZeroSub] placed ${agentId} on ${chosen.label} (${why}): ${parts.join("; ")}`);
@@ -1978,7 +1978,7 @@ export class Service {
       console.log(`[ZeroSub] ${request.provider} agent ${request.agentId} not routed: no account is signed in in ${shownPath(main)}`);
       return undefined;
     }
-    if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent");
+    if (first.bind?.source === "balance") this.logPlacement(state, family, request.agentId, first.account, now, first.bind.selectionReason ? `new agent, ${first.bind.selectionReason}` : "new agent", input.model);
     // Recorded before any await, so concurrent creates see each other's placements, and moved below
     // if the session opens elsewhere. Only the user's own agents count, not Paseo's helpers.
     const placement =
@@ -2242,7 +2242,9 @@ export class Service {
       const hit = azure || openAiKey ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
       if (hit && family === "antigravity") {
         const model = await this.modelOf(context.paseo, agentId);
-        if (model && model.toLowerCase() !== "default") hit.scope = model;
+        if (model && model.toLowerCase() !== "default") {
+          hit.scope = antigravityQuotaScope(model, accountId ? this.usage.get(accountId) : null) ?? model;
+        }
       }
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
       const refusal = azure
@@ -3199,7 +3201,7 @@ export class Service {
     const full = usage.windows.filter((window) => window.usedPercent >= 99 && window.resetsAt);
     // A limit of one model's own window is lifted by that window alone.
     if (scope) {
-      const own = full.filter((window) => !capsAccount(window) && scopeCoversModel(scope, windowScope(window)));
+      const own = full.filter((window) => !capsAccount(window) && (scopeCoversModel(scope, windowScope(window)) || scopeCoversModel(windowScope(window), scope)));
       return own.sort((a, b) => Date.parse(b.resetsAt ?? "") - Date.parse(a.resetsAt ?? ""))[0]?.resetsAt ?? null;
     }
     // A full window of one model's only is what the turn hit when none of the account's own is full,
@@ -3726,7 +3728,7 @@ export class Service {
           const next = mostAvailable(this.agentState(latest, agentId), family, (id) => this.usage.get(id), now, new Set([accountId, ...unfit]), false, this.pacing(now), this.agentModels.get(agentId));
           if (!next || !fits(next)) continue;
           move = { account: next, pin: true };
-          this.logPlacement(latest, family, agentId, next, now, "pacing move");
+          this.logPlacement(latest, family, agentId, next, now, "pacing move", this.agentModels.get(agentId));
         } else {
           move = this.nextAccount(latest, agentId, family, accountId);
         }
@@ -5469,14 +5471,19 @@ export class Service {
       // saved by a version that took any full window for the account's.
       const settled = account.limitedAt ? now - Date.parse(account.limitedAt) > LIMIT_TRUST_MS : true;
       const fromReading = account.limitSource === "reading";
-      const watched = usage.windows.filter(capsAccount);
-      const roomy = (creditsCover && fromReading) || Math.max(...watched.map((window) => window.usedPercent)) < 90;
+      const isRoomy = (window: UsageWindow) => window.usedPercent < 90 || (!!window.resetsAt && Date.parse(window.resetsAt) <= now);
+      const watched = usage.windows.some(capsAccount)
+        ? usage.windows.filter(capsAccount)
+        : usage.windows.filter((window) => window.id.startsWith("agy-"));
+      const roomy = (creditsCover && fromReading) || (watched.length > 0 && watched.every(isRoomy));
       if (!cutOff && account.limitedUntil && account.limitKind === "window" && settled && roomy) {
         await this.store.update((draft) => {
           const target = findAccount(draft, accountId);
           if (!target) return;
-          target.limitedUntil = null;
-          target.limitKind = null;
+          for (const slot of [target, ...sameSubscription(draft, target)]) {
+            slot.limitedUntil = null;
+            slot.limitKind = null;
+          }
         });
       }
       this.relieveIfPaced(accountId);
@@ -5486,12 +5493,21 @@ export class Service {
   }
 
   /**
-   * Keeps an account's model limits (see `modelLimits`) in step with a live reading: a model's own
-   * window at 100% limits that model until its reset, unless a limit still stands; one with room
-   * again (under 90%) lifts a limit a reading set, or a turn's once it has settled. Past ones are dropped.
+   * Keeps an account's model limits (see `modelLimits`) in step with a live reading: a model or
+   * quota pool's own window at 100% limits that scope until its latest full window resets, unless a
+   * limit still stands; once every window covering a scope has room again (under 90% or past reset),
+   * a reading-set limit lifts immediately and a turn-set limit lifts once settled. Past ones are dropped.
    */
   private async noteModelWindows(accountId: string, windows: readonly UsageWindow[], now: number): Promise<void> {
     const own = windows.filter((window) => !capsAccount(window));
+    const isRoomy = (window: UsageWindow) => window.usedPercent < 90 || (!!window.resetsAt && Date.parse(window.resetsAt) <= now);
+    const byScope = new Map<string, UsageWindow[]>();
+    for (const window of own) {
+      const scope = windowScope(window);
+      const group = byScope.get(scope) ?? [];
+      group.push(window);
+      byScope.set(scope, group);
+    }
     const apply = (limits: StoredAccount["modelLimits"]): boolean => {
       let changed = false;
       for (const [scope, limit] of Object.entries(limits)) {
@@ -5499,26 +5515,49 @@ export class Service {
         delete limits[scope];
         changed = true;
       }
-      for (const window of own) {
-        const scope = windowScope(window);
+      for (const [scope, group] of byScope) {
+        const fullUntil = group
+          .filter((window) => window.usedPercent >= 100 && window.resetsAt && Date.parse(window.resetsAt) > now)
+          .sort((a, b) => Date.parse(b.resetsAt!) - Date.parse(a.resetsAt!))[0]?.resetsAt;
+        if (!fullUntil) continue;
         const held = limits[scope];
-        if (window.usedPercent >= 100 && window.resetsAt && Date.parse(window.resetsAt) > now) {
-          if (held) continue;
-          limits[scope] = { until: window.resetsAt, at: new Date(now).toISOString(), source: "reading" };
+        if (!held) {
+          limits[scope] = { until: fullUntil, at: new Date(now).toISOString(), source: "reading" };
           changed = true;
-        } else if (held && window.usedPercent < 90 && (held.source === "reading" || now - Date.parse(held.at) > LIMIT_TRUST_MS)) {
-          delete limits[scope];
+        } else if (Date.parse(fullUntil) > Date.parse(held.until)) {
+          held.until = fullUntil;
+          changed = true;
+        } else if (
+          held.source === "reading" &&
+          Date.parse(fullUntil) < Date.parse(held.until) &&
+          group.every((window) => isRoomy(window) || !window.resetsAt || Date.parse(window.resetsAt) <= Date.parse(fullUntil))
+        ) {
+          held.until = fullUntil;
+          changed = true;
+        }
+      }
+      for (const [entryScope, held] of Object.entries(limits)) {
+        const covering = own.filter((window) => {
+          const scope = windowScope(window);
+          return scope === entryScope || scopeCoversModel(scope, entryScope);
+        });
+        if (covering.length === 0) continue;
+        if (covering.every(isRoomy) && (held.source === "reading" || now - Date.parse(held.at) > LIMIT_TRUST_MS)) {
+          delete limits[entryScope];
           changed = true;
         }
       }
       return changed;
     };
     // Most readings change nothing, so the registry is only written when one does.
-    const seen = findAccount(await this.store.read(), accountId);
-    if (!seen || !apply(structuredClone(seen.modelLimits))) return;
+    const current = await this.store.read();
+    const seen = findAccount(current, accountId);
+    const slots = seen ? [seen, ...sameSubscription(current, seen)] : [];
+    if (!slots.some((slot) => apply(structuredClone(slot.modelLimits)))) return;
     await this.store.update((draft) => {
       const account = findAccount(draft, accountId);
-      if (account) apply(account.modelLimits);
+      if (!account) return;
+      for (const slot of [account, ...sameSubscription(draft, account)]) apply(slot.modelLimits);
     });
   }
 
@@ -5681,8 +5720,19 @@ export class Service {
       account.family !== "antigravity" || account.kind !== "main" || account.signedIn || account.priority !== undefined || (counts.get(account.id) ?? 0) > 0,
     );
     const accounts: AccountView[] = visibleAccounts.map((account) => {
-      const ceiling = quotaCeilingHit(account, this.usage.get(account.id), now, null);
+      const usage = this.usage.get(account.id);
+      const ceiling = accountQuotaCeilingHit(account, usage, now);
       const limited = isLimited(account, now) || !!ceiling;
+      const activeModelLimits = Object.fromEntries(
+        Object.entries(account.modelLimits ?? {})
+          .filter(([, limit]) => Date.parse(limit.until) > now)
+          .map(([scope, limit]) => [scope, limit.until]),
+      );
+      const activeScopes = Object.keys(activeModelLimits);
+      const modelLimitsBlockedByCeiling =
+        !isLimited(account, now) &&
+        activeScopes.length > 0 &&
+        activeScopes.every((scope) => !!quotaCeilingHit(account, usage, now, scope));
       const proxy = proxies.get(account.id);
       return {
         id: account.id,
@@ -5697,10 +5747,11 @@ export class Service {
         isDefault: defaultAccount(state, account.family)?.id === account.id,
         nextAgentUntil: nextPickUntil(state, account.id, account.family, now),
         limitedUntil: isLimited(account, now) ? account.limitedUntil : ceiling?.resetsAt ?? null,
+        ...(activeScopes.length > 0 ? { modelLimits: activeModelLimits } : {}),
         quotaCeilings: account.quotaCeilings,
         ...(account.priority ? { priority: account.priority } : {}),
         codexFastUntil: account.codexFastUntil,
-        ceilingHit: !!ceiling,
+        ceilingHit: !!ceiling || modelLimitsBlockedByCeiling,
         usage: this.usage.get(account.id) ?? null,
         agentCount: counts.get(account.id) ?? 0,
         home: account.home,
@@ -6106,9 +6157,15 @@ export class Service {
 
   async clearLimit(accountId: string): Promise<void> {
     const state = await this.store.update((draft) => {
-      if (this.atQuotaCeiling(draft, accountId, Date.now(), null)) throw new Error("Raise the quota maximum before marking this account available.");
+      const now = Date.now();
       const account = findAccount(draft, accountId);
       if (!account) return;
+      const usage = this.usage.get(accountId);
+      if (accountQuotaCeilingHit(account, usage, now)) throw new Error("Raise the quota maximum before marking this account available.");
+      const activeScopes = Object.keys(account.modelLimits ?? {}).filter((scope) => Date.parse(account.modelLimits[scope]!.until) > now);
+      if (!isLimited(account, now) && activeScopes.length > 0 && activeScopes.every((scope) => !!quotaCeilingHit(account, usage, now, scope))) {
+        throw new Error("Raise the quota maximum before marking this account available.");
+      }
       for (const slot of [account, ...sameSubscription(draft, account)]) {
         slot.limitedUntil = null;
         slot.limitKind = null;
@@ -6266,7 +6323,6 @@ export class Service {
     await this.store.update((draft) => {
       const account = findAccount(draft, accountId);
       if (!account) throw new Error("That account no longer exists.");
-      if (account.family === "antigravity") throw new Error("Antigravity usage is display-only.");
       const ceilings = { ...account.quotaCeilings };
       if (percent === 100) delete ceilings[windowId];
       else ceilings[windowId] = percent;

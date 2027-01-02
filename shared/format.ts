@@ -115,17 +115,31 @@ export function capsAccount(window: UsageWindow): boolean {
 }
 
 /**
- * The model or surface a narrower window belongs to, lowercase: "fable" for "Weekly · Fable", else
- * the window's id. It names the key of an account's `modelLimits`.
+ * The model or quota pool a narrower window belongs to, lowercase: "fable" for "Weekly · Fable",
+ * "gemini" for "Weekly · Gemini Models" or "5-hour · Gemini Models", "claude and gpt" for
+ * "Weekly · Claude and GPT models", else the window's id. It names the key of an account's `modelLimits`.
  */
 export function windowScope(window: UsageWindow): string {
-  const named = window.label.match(/^Weekly\s*·\s*(.+)$/i)?.[1]?.trim();
-  return (named || window.id).toLowerCase();
+  const named = window.label.match(/^(?:Weekly|\d+-(?:hour|day|minute))\s*·\s*(.+)$/i)?.[1]?.trim();
+  return (named || window.id).toLowerCase().replace(/\s+models?$/, "");
 }
 
-/** The busiest window that caps the whole account: how much room it has left for any model. */
+/** Human-friendly name for a model or quota-pool limit scope ("gemini" → "Gemini", "claude and gpt" → "Claude and GPT"). */
+export function formatScopeName(scope: string): string {
+  const trimmed = scope.trim();
+  if (!trimmed) return "";
+  const cased = trimmed.replace(/\bgpt\b/gi, "GPT");
+  return cased.charAt(0).toUpperCase() + cased.slice(1);
+}
+
+/** The busiest window that caps the whole account (or, for Antigravity, its Gemini quota pool). */
 export function accountPeak(windows: readonly UsageWindow[]): UsageWindow | null {
-  return peakUsage(windows.filter(capsAccount));
+  const wide = windows.filter(capsAccount);
+  if (wide.length > 0) return peakUsage(wide);
+  const gemini = windows.filter((window) => window.id.startsWith("agy-gemini-"));
+  if (gemini.length > 0) return peakUsage(gemini);
+  const agy = windows.filter((window) => window.id.startsWith("agy-"));
+  return peakUsage(agy);
 }
 
 /** The busiest of `windows`, whatever it caps. */
@@ -231,7 +245,7 @@ export function limitedPick(label: string): string {
 
 /** Why an agent can't be moved onto an account whose limit for its model is reached, while others can run there. */
 export function limitedModelPick(label: string, scope: string): string {
-  const name = scope.charAt(0).toUpperCase() + scope.slice(1);
+  const name = formatScopeName(scope);
   return `${label} has reached its ${name} limit, so this agent's model can't run there now. Pick another account or another model.`;
 }
 
@@ -289,12 +303,12 @@ export function isDisabled(account: Pick<AccountView, "status" | "disabled">): b
 }
 
 /**
- * The provider reports usage windows (5-hour, weekly) for this account: a Claude, ChatGPT or Muse
- * subscription account's. Not an API account, billed per use, nor a Grok or Cursor account, whose
- * providers never send windows, nor any Pi account, whose CLI reports none.
+ * The provider reports usage windows (5-hour, weekly) for this account: a Claude, ChatGPT, Muse or
+ * Antigravity subscription account's. Not an API account, billed per use, nor a Grok or Cursor
+ * account, whose providers never send windows, nor any Pi account, whose CLI reports none.
  */
 export function reportsUsage(account: Pick<AccountView, "auth" | "family">): boolean {
-  return account.auth !== "api" && (account.family === "claude" || account.family === "codex" || account.family === "muse");
+  return account.auth !== "api" && (account.family === "claude" || account.family === "codex" || account.family === "muse" || account.family === "antigravity");
 }
 
 /**

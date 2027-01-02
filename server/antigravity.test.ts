@@ -812,7 +812,7 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it("shows quota buckets as usage and ignores disabled and malformed windows", () => {
+  it("shows quota buckets as usage with window durations and ignores disabled and malformed windows", () => {
     expect(parseAntigravityUsage(JSON.stringify({ response: [
       "Gemini Models\tWeekly Limit Remaining\t25%\t2026-11-30T19:58:00Z",
       "Claude and GPT models\tFive Hour Limit Remaining\t99.5%\t",
@@ -820,10 +820,146 @@ describe("Antigravity accounts", () => {
       "invalid",
       "Other\tWeekly Limit Remaining\t101%",
     ].join("\n") }))).toEqual([
-      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 75, resetsAt: "2026-11-30T19:58:00.000Z" },
-      { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0.5, resetsAt: null },
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 75, resetsAt: "2026-11-30T19:58:00.000Z", minutes: 10_080 },
+      { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0.5, resetsAt: null, minutes: 300 },
     ]);
     expect(parseAntigravityUsage("<error>")).toEqual([]);
+  });
+
+  it.skipIf(!supported)("tracks Antigravity pool modelLimits across 5-hour/weekly windows, lifts stale limits, enforces ceilings on clearLimit, and exposes UI state", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-pool-limits-"));
+    vi.stubEnv("PASEO_HOME", root);
+    vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    const store = new StateStore();
+    const adapter = new AntigravityAdapter();
+    Object.assign(adapter, { usageSpacingMs: 0 });
+    vi.spyOn(adapter, "available").mockResolvedValue({ ok: true, detail: null });
+    vi.spyOn(adapter, "identity").mockResolvedValue({ signedIn: true, email: "person@example.test", identity: "antigravity|person@example.test", organization: null, plan: null });
+    const futureWeek = new Date(Date.now() + 5 * 86_400_000).toISOString();
+    const futureHour = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    let windows = [
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 100, resetsAt: futureWeek, minutes: 10_080 },
+      { id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 12, resetsAt: futureHour, minutes: 300 },
+      { id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 0, resetsAt: null, minutes: 10_080 },
+      { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0, resetsAt: null, minutes: 300 },
+    ];
+    const usageSpy = vi.spyOn(adapter, "usage").mockImplementation(async () => ({
+      fetchedAt: new Date().toISOString(), windows, error: null, cached: false, resets: null,
+    }));
+    const paseo = {
+      config: { get: async () => ({ config: { agents: { providers: {} } } }) },
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({ get: async () => null }),
+      },
+    } as never;
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: adapter }, store);
+    try {
+      await store.update((draft) => {
+        draft.accounts.push(StoredAccountSchema.parse({
+          id: "antigravity-main", family: "antigravity", kind: "main", auth: "subscription",
+          label: "Antigravity (CLI login)", home: null, signedIn: true,
+          email: "person@example.test", identity: "antigravity|person@example.test",
+          createdAt: new Date().toISOString(),
+        }));
+      });
+      await service.refreshUsage("antigravity-main", true);
+      // Full weekly Gemini window must set modelLimits["gemini"] and NOT be cleared by the roomy 12% 5-hour Gemini window.
+      const main = findAccount(await store.read(), "antigravity-main")!;
+      expect(main.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "reading" });
+      expect(main.modelLimits["claude and gpt"]).toBeUndefined();
+      expect(main.limitedUntil).toBeNull();
+
+      // view() exposes active modelLimits with ceilingHit: false so the card shows a badge and Mark as available.
+      let view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")).toMatchObject({
+        status: "ready",
+        ceilingHit: false,
+        modelLimits: { gemini: futureWeek },
+      });
+
+      // When a ceiling covers every active modelLimit scope, ceilingHit becomes true and clearLimit refuses.
+      await service.setQuotaCeiling("antigravity-main", "agy-gemini-models-weekly", 80);
+      expect(findAccount(await store.read(), "antigravity-main")?.quotaCeilings).toEqual({ "agy-gemini-models-weekly": 80 });
+      view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")).toMatchObject({ status: "ready", ceilingHit: true });
+      await expect(service.clearLimit("antigravity-main")).rejects.toThrow("Raise the quota maximum");
+
+      // If EVERY present pool is at a ceiling, the whole account becomes status: "limited".
+      windows = windows.map((w) => w.id === "agy-claude-and-gpt-models-weekly" ? { ...w, usedPercent: 85 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      await service.setQuotaCeiling("antigravity-main", "agy-claude-and-gpt-models-weekly", 80);
+      view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")).toMatchObject({ status: "limited", ceilingHit: true });
+
+      // Raise ceilings back to 100%, lower usage so background refresh after clearLimit stays roomy, and clearLimit.
+      await service.setQuotaCeiling("antigravity-main", "agy-gemini-models-weekly", 100);
+      await service.setQuotaCeiling("antigravity-main", "agy-claude-and-gpt-models-weekly", 100);
+      windows = windows.map((w) => ({ ...w, usedPercent: w.id === "agy-gemini-models-5-hour" ? 12 : 2 }));
+      const callsBeforeClear = usageSpy.mock.calls.length;
+      await service.clearLimit("antigravity-main");
+      await vi.waitFor(() => expect(usageSpy.mock.calls.length).toBeGreaterThan(callsBeforeClear));
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits).toEqual({});
+      view = await service.view(paseo);
+      expect(view.accounts.find((a) => a.id === "antigravity-main")?.modelLimits).toBeUndefined();
+
+      // 5-hour at 100% + weekly at 12% sets until to futureHour; when weekly later hits 100%, until extends to futureWeek.
+      windows = windows.map((w) => w.id === "agy-gemini-models-5-hour" ? { ...w, usedPercent: 100 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureHour, source: "reading" });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 100 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "reading" });
+      // When weekly clears while 5-hour is still 100%, reading-set until shrinks cleanly back to futureHour.
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 10 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureHour, source: "reading" });
+
+      // A turn-set limit with a short fallback until extends when a live reading shows a longer 100% window.
+      const settledAt = new Date(Date.now() - 60 * 60_000).toISOString();
+      await store.update((draft) => {
+        findAccount(draft, "antigravity-main")!.modelLimits = {
+          gemini: { until: futureHour, at: settledAt, source: "turn" },
+        };
+      });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 100 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "turn" });
+
+      // A stale per-model limit from an older turn (e.g. "gemini-4-neon") stays while Gemini is >= 90% and lifts once both Gemini windows are < 90%.
+      await store.update((draft) => {
+        findAccount(draft, "antigravity-main")!.modelLimits = {
+          "gemini-4-neon": { until: futureWeek, at: settledAt, source: "turn" },
+        };
+      });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 95 } : w.id === "agy-gemini-models-5-hour" ? { ...w, usedPercent: 12 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits).toHaveProperty("gemini-4-neon");
+
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 2 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.modelLimits).toEqual({});
+
+      // Unscoped account-wide limitedUntil on Antigravity stays while any agy-* window is >= 90%, and clears once all are roomy.
+      await store.update((draft) => {
+        const mainSlot = findAccount(draft, "antigravity-main")!;
+        mainSlot.limitedUntil = futureWeek;
+        mainSlot.limitKind = "window";
+        mainSlot.limitedAt = settledAt;
+        mainSlot.limitSource = "turn";
+      });
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 95 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.limitedUntil).toBe(futureWeek);
+      windows = windows.map((w) => w.id === "agy-gemini-models-weekly" ? { ...w, usedPercent: 2 } : w);
+      await service.refreshUsage("antigravity-main", true);
+      expect(findAccount(await store.read(), "antigravity-main")?.limitedUntil).toBeNull();
+    } finally {
+      await service.stop();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("shares ~/.gemini/config (including dotfiles symlinks) and ~/.agents into fresh isolated homes and is idempotent", async () => {

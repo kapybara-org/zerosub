@@ -22,9 +22,15 @@ const claude: CardAccount = {
 const pi: CardAccount = { ...claude, family: "pi", auth: "api", apiEditable: true };
 
 describe("an account card's buttons", () => {
-  it("only offers Mark as available when the quota ceiling allows it", () => {
+  it("only offers Mark as available when the quota ceiling allows it, including per-model limits", () => {
     expect(cardActions({ ...claude, status: "limited" })).toContain("clear");
     expect(cardActions({ ...claude, status: "limited", ceilingHit: true })).not.toContain("clear");
+    expect(cardActions({ ...claude, family: "antigravity", status: "ready", modelLimits: { gemini: "2027-01-07T00:00:00Z" } })).toContain("clear");
+    expect(cardActions({ ...claude, status: "ready", modelLimits: { fable: "2027-01-07T00:00:00Z" } })).toContain("clear");
+    expect(cardActions({ ...claude, family: "antigravity", status: "ready", modelLimits: {} })).not.toContain("clear");
+    expect(cardActions({ ...claude, family: "antigravity", status: "ready", modelLimits: { gemini: "2027-01-07T00:00:00Z" }, ceilingHit: true })).not.toContain("clear");
+    expect(cardActions({ ...claude, family: "antigravity", status: "signed_out", modelLimits: { gemini: "2027-01-07T00:00:00Z" } })).not.toContain("clear");
+    expect(cardActions({ ...claude, family: "antigravity", status: "ready", disabled: true, modelLimits: { gemini: "2027-01-07T00:00:00Z" } })).not.toContain("clear");
   });
 
   it("offers Disable on an account another one can stand in for", () => {

@@ -417,6 +417,38 @@ it("automatically continues an Antigravity chat after its model hits a quota", a
   expect(t.notes.at(-1)?.row).toMatchObject({ reason: "limit", outcome: "continued" });
 });
 
+it("scopes an Antigravity Gemini quota hit to the Gemini pool, reads its reset from usage, and keeps Claude/GPT models usable", async () => {
+  const t = await setup("antigravity");
+  const root = t.agents.get("root")!;
+  root.model = "gemini-4-neon";
+  const futureWeek = new Date(Date.now() + 5 * 86_400_000).toISOString();
+  const adapter = new AntigravityAdapter();
+  vi.spyOn(adapter, "usage").mockResolvedValue({
+    fetchedAt: new Date().toISOString(),
+    windows: [
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 100, resetsAt: futureWeek, minutes: 10_080 },
+      { id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 10, resetsAt: null, minutes: 300 },
+      { id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 0, resetsAt: null, minutes: 10_080 },
+    ],
+    cached: false, resets: null, error: null,
+  });
+  const service = t.service(adapter);
+  await service.onTurnEnded({
+    agent: root, turnId: "quota-turn", timeline: [],
+    outcome: { kind: "failed", error: { message: "The quota has been exceeded." } },
+  } as never, { paseo: t.paseo } as never);
+  const state = await t.store.read();
+  expect(state.accounts[0]?.modelLimits.gemini).toMatchObject({ until: futureWeek, source: "turn" });
+  expect(state.accounts[0]?.modelLimits["gemini-4-neon"]).toBeUndefined();
+  // Another Gemini model is refused on account A, while a Claude/GPT model can switch to A.
+  const otherGemini = { ...root, id: "other-gemini", model: "gemini-helium", lastUserMessageAt: null };
+  const claudeAgent = { ...root, id: "other-claude", model: "claude-opus-5-5-high", lastUserMessageAt: null };
+  t.agents.set(otherGemini.id, otherGemini);
+  t.agents.set(claudeAgent.id, claudeAgent);
+  await expect(service.setAgentAccount(t.paseo, otherGemini.id, "a")).rejects.toThrow("reached its Gemini limit");
+  await expect(service.setAgentAccount(t.paseo, claudeAgent.id, "a")).resolves.toBeDefined();
+});
+
 describe("Codex account continuations", () => {
   it("starts a hand-off from ZeroSub's Fast at Standard and names its account for the create hook", async () => {
     const t = await setup();

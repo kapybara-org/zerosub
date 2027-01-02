@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   paceVerdict,
+  accountPeak,
   accountSubtitle,
   accountTitle,
   apiUsageLines,
@@ -16,7 +17,9 @@ import {
   formatPlan,
   formatResetAt,
   formatResetIn,
+  formatScopeName,
   isDisabled,
+  limitedModelPick,
   moveProblem,
   peakUsage,
   pillText,
@@ -25,6 +28,7 @@ import {
   shortWindowLabel,
   staleNotice,
   usageSummary,
+  windowScope,
 } from "./format";
 import { FAMILIES, onAnthropicApi, type AccountView } from "./model";
 
@@ -394,13 +398,37 @@ describe("paceVerdict", () => {
 });
 
 describe("reportsUsage", () => {
-  it("is a Claude or ChatGPT subscription account's, whose provider sends 5-hour and weekly windows", () => {
-    for (const family of ["claude", "codex"] as const) {
+  it("is a Claude, ChatGPT, Muse or Antigravity subscription account's, whose provider sends 5-hour and weekly windows", () => {
+    for (const family of ["claude", "codex", "muse", "antigravity"] as const) {
       expect(reportsUsage({ family, auth: "subscription" })).toBe(true);
       expect(reportsUsage({ family, auth: "api" })).toBe(false);
     }
     // Grok and Cursor never send windows, and Pi's CLI reports none.
     for (const family of ["grok", "cursor", "pi"] as const) expect(reportsUsage({ family, auth: "subscription" })).toBe(false);
+  });
+});
+
+describe("windowScope, formatScopeName, and Antigravity accountPeak", () => {
+  it("normalizes Antigravity 5-hour and weekly quota pool labels alongside Claude scopes", () => {
+    expect(windowScope({ id: "seven_day_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: null })).toBe("fable");
+    expect(windowScope({ id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 99, resetsAt: null })).toBe("gemini");
+    expect(windowScope({ id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 12, resetsAt: null })).toBe("gemini");
+    expect(windowScope({ id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 0, resetsAt: null })).toBe("claude and gpt");
+    expect(windowScope({ id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0, resetsAt: null })).toBe("claude and gpt");
+    expect(formatScopeName("gemini")).toBe("Gemini");
+    expect(formatScopeName("claude and gpt")).toBe("Claude and GPT");
+    expect(formatScopeName("gpt")).toBe("GPT");
+    expect(formatScopeName("  ")).toBe("");
+    expect(limitedModelPick("Work", "claude and gpt")).toContain("Claude and GPT limit");
+  });
+
+  it("picks the Gemini pool for Antigravity accountPeak while keeping Claude model-only windows out", () => {
+    expect(accountPeak([
+      { id: "agy-claude-and-gpt-models-weekly", label: "Weekly · Claude and GPT models", usedPercent: 100, resetsAt: null },
+      { id: "agy-gemini-models-weekly", label: "Weekly · Gemini Models", usedPercent: 24, resetsAt: null },
+      { id: "agy-gemini-models-5-hour", label: "5-hour · Gemini Models", usedPercent: 10, resetsAt: null },
+    ])?.id).toBe("agy-gemini-models-weekly");
+    expect(accountPeak([{ id: "weekly_fable", label: "Weekly · Fable", usedPercent: 90, resetsAt: null }])).toBeNull();
   });
 });
 
