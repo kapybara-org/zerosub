@@ -266,9 +266,10 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   if (existing) {
     const existingWal = await conversationFile(dest + "-wal");
     destFreshness = Math.max(existing.mtimeMs, existingWal && existingWal.size > 0 ? existingWal.mtimeMs : 0);
-    // utimes() writes millisecond precision (Math.floor), so compare at ms granularity so an
-    // immediate reverse switch (A -> B -> A) with no intervening turn is not rejected on sub-ms truncation.
-    if (!existing.isFile() || Math.floor(destFreshness) > Math.floor(freshness)) return false;
+    // utimes() writes millisecond precision with float64-seconds rounding (~0.0002ms drift in libuv),
+    // so write and compare Math.round(ms) to ensure an immediate reverse switch (A -> B -> A) is never
+    // rejected due to sub-ms truncation or rounding down by 1ms.
+    if (!existing.isFile() || Math.round(destFreshness) > Math.round(freshness)) return false;
   } else if (await conversationInUse(dest)) {
     return false;
   }
@@ -278,7 +279,7 @@ export async function copyAntigravityConversation(id: string, from: string | nul
     const backup = join(temporary, "conversation.db");
     if (!(await snapshotSqlite(src, backup))) return false;
     await chmod(backup, 0o600);
-    await utimes(backup, source.atime, new Date(Math.floor(freshness)));
+    await utimes(backup, source.atime, new Date(Math.round(freshness)));
     if (await conversationFile(dest + "-journal")) return false;
     if (existing) {
       const latest = await conversationFile(dest);
@@ -288,14 +289,14 @@ export async function copyAntigravityConversation(id: string, from: string | nul
         if (!(await releaseOrphanedWal(dest))) return false;
         releasedWal = true;
         if (await conversationInUse(dest)) {
-          await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
+          await utimes(dest, existing.atime, new Date(Math.round(destFreshness))).catch(() => undefined);
           return false;
         }
       }
       try {
         await renameAtomic(backup, dest);
       } catch (error) {
-        if (releasedWal) await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
+        if (releasedWal) await utimes(dest, existing.atime, new Date(Math.round(destFreshness))).catch(() => undefined);
         throw error;
       }
     } else {
